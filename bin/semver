@@ -20,8 +20,7 @@
 set -euf
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P) && cd "$ROOT"
 
-# axa-mssql is new, and has no release to compare with until its first.
-unpublished="axa-sqlite-sqlx axa-sqlite-seaorm axa-sqlite-diesel axa-mssql"
+unpublished="axa-sqlite-sqlx axa-sqlite-seaorm axa-sqlite-diesel"
 
 list=0
 if [ "${1:-}" = "--list" ]; then
