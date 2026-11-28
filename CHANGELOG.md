@@ -7,16 +7,24 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- The `mssql` feature of `axa` re-exports `axa-mssql` (below) as `axa::mssql`, and
+  answers its errors as for the other databases: `409` or `422` for a broken
+  constraint, `503` with `Retry-After` when the database cannot serve for now (ERR-23).
+  It is not a database feature: it adds no `axa::model` and is not `AppContext::db`.
+
+## Subcrates - 2026-11-28
+
+`axa-mssql` 0.1.0, a new crate, with no new `axa`: a service depends on it directly
+until the `axa` release that adds the `mssql` feature.
+
+### Added
+
 - `axa-mssql` 0.1.0, SQL Server pooling, migrations, and test resets, over the
   `mssql` driver, a maintained fork of Tiberius, and a `deadpool` pool, with TLS
   through `rustls`. It has the shape of the other database crates, with migrations of
   its own: a list of T-SQL migrations, each in a transaction, `GO` splitting batches,
   under a lock so services booting together take turns. Each connection gets
   `XACT_ABORT ON` and, when asked, a `LOCK_TIMEOUT` (MSS-1 to MSS-18, T-54).
-- The `mssql` feature of `axa` re-exports it as `axa::mssql` and answers its errors
-  as for the other databases: `409` or `422` for a broken constraint, `503` with
-  `Retry-After` when the database cannot serve for now (ERR-23). It is not a database
-  feature: it adds no `axa::model` and is not `AppContext::db`.
 
 ## [0.24.1] - 2026-11-27
 

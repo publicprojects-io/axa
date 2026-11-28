@@ -150,7 +150,8 @@ This document outlines the planned development path for axa. See
 ## Next
 
 Stages 1 to 3 are done. T-54, SQL Server, is built as `axa-mssql` over the `mssql` driver
-approved on 2026-11-28, and waits for the next release.
+approved on 2026-11-28. `axa-mssql` 0.1.0 is published; `axa`'s `mssql` feature waits for
+the next `axa` release.
 
 ---
 
@@ -160,7 +161,7 @@ approved on 2026-11-28, and waits for the next release.
 
 Each item waits until two services request it, or one has a compelling safety case:
 
-- **T-54**: SQL Server, as `axa-mssql` over `mssql`, a maintained fork of `tiberius`: built, not yet released
+- **T-54**: SQL Server, as `axa-mssql` over `mssql`, a maintained fork of `tiberius`: `axa-mssql` 0.1.0 published, the `axa` feature in the next release
 
 ---
 

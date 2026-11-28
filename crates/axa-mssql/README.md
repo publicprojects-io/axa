@@ -15,8 +15,9 @@ services booting together take turns. Each connection gets `XACT_ABORT ON` and, 
 asked, a `LOCK_TIMEOUT`, and a connection goes back into use with any transaction a
 caller left open rolled back.
 
-Enable it through the `mssql` feature of `axa`, which answers its errors as `409`,
-`422`, or `503` as for the other databases, or depend on this crate alone. It is not
+Depend on this crate alone, or, from the `axa` release after 0.24.1, enable it through
+the `mssql` feature of `axa`, which answers its errors as `409`, `422`, or `503` as
+for the other databases. It is not
 one of `axa`'s database features: it adds no `axa::model` and is not
 `AppContext::db`. See the crate documentation for usage.
 
