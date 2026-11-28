@@ -154,6 +154,38 @@ impl Gauge {
         }
     }
 
+    /// A handler whose first jobs each wait, up to two seconds, until `at_once` of
+    /// them run at the same time, so a test that loops run in parallel does not
+    /// depend on how soon a slow machine (or a coverage run) starts the second one.
+    /// Once a job has finished the rest run straight through.
+    fn meeting(
+        &self,
+        at_once: usize,
+    ) -> impl Fn(
+        serde_json::Value,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
+    + Send
+    + Sync
+    + 'static {
+        let gauge = self.clone();
+        move |_| {
+            let gauge = gauge.clone();
+            Box::pin(async move {
+                let now = gauge.now.fetch_add(1, Ordering::SeqCst) + 1;
+                gauge.most.fetch_max(now, Ordering::SeqCst);
+                for _ in 0_i32..200_i32 {
+                    if gauge.most() >= at_once || gauge.done() > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                gauge.now.fetch_sub(1, Ordering::SeqCst);
+                gauge.done.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    }
+
     fn most(&self) -> usize {
         self.most.load(Ordering::SeqCst)
     }
@@ -195,7 +227,7 @@ async fn a_limit_holds_one_job_type_and_the_rest_keep_the_loops() {
     let limited = Gauge::default();
     let free = Gauge::default();
     queue.handle("Limited", limited.handler(50));
-    queue.handle("Free", free.handler(50));
+    queue.handle("Free", free.meeting(2));
     queue.limit("Limited", 1);
     for _ in 0_i32..8_i32 {
         queue
