@@ -5,11 +5,16 @@ This document outlines the planned development path for axa. See
 
 ---
 
-## Current Version: 0.24.1
+## Current Version: 0.24.2
 
 ---
 
 ## Recently Completed
+
+### Version 0.24.2
+- SQL Server, T-54: the `mssql` feature, `axa::mssql` over `axa-mssql` 0.1.0, a pool,
+  migrations, and test resets on the `mssql` driver, with its errors answered as for the
+  other databases
 
 ### Version 0.24.1
 - `CursorPage::fill` and `next_link_at` through `axa::cursor_pagination`, which now asks
@@ -150,8 +155,8 @@ This document outlines the planned development path for axa. See
 ## Next
 
 Stages 1 to 3 are done. T-54, SQL Server, is built as `axa-mssql` over the `mssql` driver
-approved on 2026-11-28. `axa-mssql` 0.1.0 is published; `axa`'s `mssql` feature waits for
-the next `axa` release.
+approved on 2026-11-28, and is released: `axa-mssql` 0.1.0, and `axa`'s `mssql` feature in
+0.24.2.
 
 ---
 
@@ -161,7 +166,7 @@ the next `axa` release.
 
 Each item waits until two services request it, or one has a compelling safety case:
 
-- **T-54**: SQL Server, as `axa-mssql` over `mssql`, a maintained fork of `tiberius`: `axa-mssql` 0.1.0 published, the `axa` feature in the next release
+- **T-54**: SQL Server, as `axa-mssql` over `mssql`, a maintained fork of `tiberius`: released, as `axa-mssql` 0.1.0 and `axa` 0.24.2
 
 ---
 

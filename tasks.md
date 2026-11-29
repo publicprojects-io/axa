@@ -212,8 +212,7 @@ declined T-54's. On 2026-11-28 the maintainer approved the `mssql` crate, a main
 of `tiberius`, for T-54, with a pool on the `deadpool` the Diesel crates already use.
 
 T-54 is built, as `axa-mssql` and `axa`'s `mssql` feature (MSS-1 to MSS-18, ERR-23).
-`axa-mssql` 0.1.0 was published on 2026-11-28; the `mssql` feature waits for the next
-`axa` release.
+`axa-mssql` 0.1.0 was published on 2026-11-28, and the `mssql` feature in `axa` 0.24.2.
 
 T-38 is done, in 0.16.0, as `axa_prometheus_metrics::runtime::TokioMetrics`, behind the
 crate's `tokio` feature and `axa`'s `prometheus-tokio` (PRM-3). It reads only the runtime
@@ -248,7 +247,7 @@ T-40 is done, in 0.16.0, as `axa_test::openapi::Conformance`, behind `axa-test`'
 | T-40 | An OpenAPI conformance check in `axa-test`, testing real response bodies against the documented schema | `axa-test` | M | `jsonschema`, dev only | Poem |
 | T-41 | Captured logs and mail in `axa-test` | `axa-test` | S | None | Loco, tuwunel |
 | T-42 | A trailing-slash policy: a `308` to the mounted form, keeping the query, without getting around the auth crates' own checks | `src/routes.rs` | S | None | Topcoat, Poem |
-| T-54 | SQL Server: a crate with the usual shape (`Pool`, `PoolConfig`, `connect`, `ping`, `migrate`, `pending`, `truncate`, `dangerously_recreate`, `is_unique_violation`, `quote_identifier`), session settings, and `503` answers in `axa`. Only `tiberius` and its fork `mssql` reach SQL Server: sqlx dropped it in 0.7, SeaORM has it only in SeaORM X, and Diesel and Toasty have none. Asked for on 2026-11-15; `mssql` approved on 2026-11-28. `axa-mssql` 0.1.0 published 2026-11-28; the `axa` feature waits for the next release | New crate `axa-mssql` | M | `mssql`, on `deadpool` | — |
+| T-54 | SQL Server: a crate with the usual shape (`Pool`, `PoolConfig`, `connect`, `ping`, `migrate`, `pending`, `truncate`, `dangerously_recreate`, `is_unique_violation`, `quote_identifier`), session settings, and `503` answers in `axa`. Only `tiberius` and its fork `mssql` reach SQL Server: sqlx dropped it in 0.7, SeaORM has it only in SeaORM X, and Diesel and Toasty have none. Asked for on 2026-11-15; `mssql` approved on 2026-11-28. Released: `axa-mssql` 0.1.0 and `axa` 0.24.2 | New crate `axa-mssql` | M | `mssql`, on `deadpool` | — |
 
 ## Multi-tenancy
 

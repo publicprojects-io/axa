@@ -69,6 +69,7 @@ read. It needs Rust 1.98 or newer, on edition 2024.
 | Keep SeaORM. `AppContext::db` becomes a `DatabaseConnection` | `postgres-seaorm` |
 | Diesel, with no `libpq`. `AppContext::db` becomes a Diesel pool | `postgres-diesel` |
 | Toasty, before 1.0, with forward-only migrations. `AppContext::db` becomes a `toasty::Db` | `postgres-toasty` |
+| SQL Server: a pool, migrations, and test resets as `axa::mssql`, beside any database or none. It is not `AppContext::db` | `mssql` |
 | Keycloak bearer tokens and ABAC | `keycloak` |
 | PASETO bearer tokens and ABAC | `paseto` |
 | Browser sessions | `session` |

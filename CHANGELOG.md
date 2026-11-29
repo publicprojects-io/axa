@@ -5,6 +5,13 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.24.2] - 2026-11-29
+
+This covers `axa` 0.24.2, which adds the `mssql` feature over `axa-mssql` 0.1.0
+(below). Nothing else a service calls changes: a service upgrades by changing the
+version. The published `axa` still lacks the `sqlite-*` features, as their crates are
+held for RUSTSEC-2026-0459.
+
 ### Added
 
 - The `mssql` feature of `axa` re-exports `axa-mssql` (below) as `axa::mssql`, and
