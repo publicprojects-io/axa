@@ -3,7 +3,7 @@
 # own, across every test binary at once. It runs no doctests (use `cargo test --doc`),
 # and it cannot run a test binary with a custom harness, so `cli_exit` is left to
 # `cargo test --test cli_exit`. CI and `cargo test` remain the reference; coverage
-# (`cargo tarpaulin`) uses `cargo test`.
+# (`cargo llvm-cov`) uses `cargo test`.
 nextest-version = "0.9.84"
 
 [profile.default]

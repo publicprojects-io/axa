@@ -131,9 +131,9 @@ test-coverage:
 test-benchmarks:
 	bin/test-benchmarks
 
-# Test coverage, with cargo-tarpaulin, into the output-dir that tarpaulin.toml names.
+# Test coverage, with cargo-llvm-cov (bin/llvm-cov), into docs/coverage.
 coverage:
-	cargo tarpaulin
+	bin/llvm-cov
 
 # Mutation testing of one crate, with cargo-mutants: make mutants CRATE=axa-webhooks
 mutants:

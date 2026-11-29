@@ -120,16 +120,16 @@ AXA_TEST_S3_URL=http://axatest:axatestsecret@localhost:9000/axa-test \
   longer. Each target reads untrusted input: `X-Forwarded-For`, cursor queries, upload
   file names, `If-Match`, and webhook headers. A crash leaves its input in
   `fuzz/artifacts/`; turn it into a test before fixing it.
-- **Coverage**: `make coverage` runs `cargo tarpaulin`, with `cargo install
-  cargo-tarpaulin` first, set by [`tarpaulin.toml`](tarpaulin.toml), which names the
-  reports and the directory they go to. Its two sections, every feature and then `axa`
+- **Coverage**: `make coverage` runs `cargo llvm-cov` through [`bin/llvm-cov`](bin/llvm-cov), with
+  `cargo install cargo-llvm-cov` first; the script names the reports and the directory
+  they go to. Its two sections, every feature and then `axa`
   with no database, are merged into one report. It covers the tests that need no
-  server; add `-- --include-ignored --test-threads=1` with the database and S3 URLs set
+  server; add `--include-ignored --test-threads=1` with the database and S3 URLs set
   to include the rest, as CI runs them. `bin/test-coverage` does the same and commits the
   report in [`docs/coverage/`](docs/coverage/). CI's coverage job runs the tests that
-  need no server and fails when a section of `tarpaulin.toml` measures under 52% of lines.
+  need no server and fails when the merged report measures under 52% of lines.
   No one run shows the real figure, as the server tests, the no-database section, and
-  the rest each cover what the others cannot. Run each into its own `--output-dir`, and
+  the rest each cover what the others cannot. Run each into its own output directory, and
   give every `lcov.info` to `bin/coverage-union`, which counts a line covered when any
   run covered it and leaves out lines inside `tracing::` macro calls, which read as
   uncovered in a process where no subscriber was on. `--files N` lists the worst files.

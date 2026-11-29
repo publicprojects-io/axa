@@ -701,7 +701,7 @@ jobs:
           cargo test --config 'patch.crates-io.axa.path="../.."'
 
   coverage:
-    name: coverage floor (cargo-tarpaulin, no database servers)
+    name: coverage floor (cargo-llvm-cov, no database servers)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -713,12 +713,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
-          tool: cargo-tarpaulin
-      # Tarpaulin holds each section of tarpaulin.toml to the floor on its own, and the
-      # narrower one, `axa` with no database, measures 54% of lines on 21 November 2026
-      # with no server, against 68% for all of them merged and 95% with the database and
+          tool: cargo-llvm-cov
+      # The floor holds the merged report of bin/llvm-cov's two sections. On 21 November 2026
+      # `axa` with no database measured 54% of lines with no server, against 68% for all of them merged and 95% with the database and
       # S3 suites. The floor stops coverage falling; raise it as coverage rises.
-      - run: cargo tarpaulin --config tarpaulin.toml --fail-under 52
+      - run: FAIL_UNDER=52 bin/llvm-cov
 
   mutants:
     name: mutation test of the changed lines (cargo-mutants)

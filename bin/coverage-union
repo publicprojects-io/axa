@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Merge tarpaulin lcov reports into one line-coverage figure.
+"""Merge cargo-llvm-cov lcov reports into one line-coverage figure.
 
     bin/coverage-union [--files N] [--keep-tracing] REPORT.info [REPORT.info ...]
 
