@@ -89,19 +89,25 @@ with, so a held one is named in `bin/semver`'s `unpublished` list until it is pu
 
 ### Running Database Tests
 
-Database tests require a running PostgreSQL, MySQL, and Redis instance, and the S3
-tests an S3-compatible endpoint with a bucket.
+Database tests require a running PostgreSQL, MySQL, Redis, and SQL Server instance,
+and the S3 tests an S3-compatible endpoint with a bucket.
 Use the provided Podman Compose configuration:
 
 ```sh
-# Start the containers
-podman-compose -f podman-compose.yml up -d
+# Start the containers, then make the `axa_test` database in each server
+make up
+make test-databases
 
-# Run database tests
-AXA_TEST_DB_URL=postgres://axa:axa@localhost:5432/axa_test \
-  AXA_TEST_MYSQL_URL=mysql://axa:axa@localhost:3307/axa_test \
-  AXA_TEST_REDIS_URL=redis://localhost:6379 \
-  cargo test --all-features -- --ignored
+# Run database tests (the URLs are in the Makefile)
+make test-ignored
+```
+
+SQL Server listens on port 1434, so it can run beside another SQL Server on 1433. Its
+image is built for x86-64 only: on Apple silicon, turn on Rosetta in the Podman machine
+(`rosetta = true` under `[machine]` in `~/.config/containers/containers.conf`, then
+`podman machine stop` and `podman machine start`), or it crashes under emulation.
+
+```sh
 
 # Make the S3 test bucket once, then run the S3 tests
 curl --aws-sigv4 "aws:amz:us-east-1:s3" --user axatest:axatestsecret \

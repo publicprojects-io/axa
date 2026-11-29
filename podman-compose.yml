@@ -9,6 +9,10 @@ version: '3.8'
 # - MySQL: localhost:3307, user=axa, password=axa, database=axa_development
 # - Redis: localhost:6379
 # - S3 (RustFS): localhost:9000, access key=axatest, secret key=axatestsecret
+# - SQL Server: localhost:1434, user=sa, password=Axa_test_2026x (1434, not 1433, so it
+#   runs beside another project's SQL Server)
+#
+# `make test-databases` then makes the `axa_test` database the tests use in each.
 # - SQLite: files created locally in ./data.sqlite
 
 services:
@@ -39,6 +43,9 @@ services:
       MYSQL_USER: axa
       MYSQL_PASSWORD: axa
       MYSQL_DATABASE: axa_development
+    # The MySQL job queue's migrations create triggers, which a user without SUPER may
+    # only create, with binary logging on, when this is set.
+    command: ["--log-bin-trust-function-creators=1"]
     ports:
       - "3307:3306"
     volumes:
@@ -76,8 +83,29 @@ services:
       - s3_data:/data
     restart: unless-stopped
 
+  mssql:
+    # The same image as CI's SQL Server job. It is built for x86-64 only, so on Apple
+    # silicon it runs under emulation.
+    image: mcr.microsoft.com/mssql/server:2022-latest@sha256:4525e3efac9f3e241cb003bb2ff2a82818b502f37e12049d788b1a9fa7e13b7f
+    platform: linux/amd64
+    container_name: axa-mssql
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: Axa_test_2026x
+    ports:
+      - "1434:1433"
+    volumes:
+      - mssql_data:/var/opt/mssql
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Axa_test_2026x -b -Q 'SELECT 1'"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
 volumes:
   postgres_data:
   mysql_data:
   redis_data:
   s3_data:
+  mssql_data:

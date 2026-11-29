@@ -1,7 +1,7 @@
 # Makefile for axa development
 # Provides common commands for building, testing, and development
 
-.PHONY: test-coverage test-benchmarks semver test-fast all build test lint doc clean fmt check ci-minimum-supported-rust-version fuzz bench coverage mutants mutants-diff
+.PHONY: test-ignored test-databases test-coverage test-benchmarks semver test-fast all build test lint doc clean fmt check ci-minimum-supported-rust-version fuzz bench coverage mutants mutants-diff
 
 # Default target
 all: check
@@ -31,12 +31,24 @@ test-fast:
 	cargo test --workspace --all-features --doc
 	cargo test --test cli_exit --all-features
 
-# Run ignored tests (requires running containers)
+MSSQL_URL = server=tcp:localhost,1434;user=sa;password=Axa_test_2026x;database=axa_test;TrustServerCertificate=true
+
+# Run ignored tests (requires `make up` and `make test-databases`), one at a time, as CI
+# runs them: tests that share a database would collide.
 test-ignored:
 	AXA_TEST_DB_URL=postgres://axa:axa@localhost:5432/axa_test \
 	AXA_TEST_MYSQL_URL=mysql://axa:axa@localhost:3307/axa_test \
 	AXA_TEST_REDIS_URL=redis://localhost:6379 \
-	cargo test --all-features -- --ignored
+	AXA_TEST_MSSQL_URL='$(MSSQL_URL)' \
+	cargo test --all-features -- --ignored --test-threads=1
+	AXA_TEST_MSSQL_URL='$(MSSQL_URL)' cargo test -p axa-mssql -- --ignored --test-threads=1
+
+# Make the `axa_test` database in each server `make up` starts, if it is not there.
+test-databases:
+	podman exec axa-postgres psql -U axa -d axa_development -tAc "SELECT 1 FROM pg_database WHERE datname = 'axa_test'" | grep -q 1 || \
+	  podman exec axa-postgres psql -U axa -d axa_development -c "CREATE DATABASE axa_test"
+	podman exec axa-mysql mysql -uroot -paxa -e "CREATE DATABASE IF NOT EXISTS axa_test; GRANT ALL ON axa_test.* TO 'axa'@'%'"
+	podman exec axa-mssql /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Axa_test_2026x -b -Q "IF DB_ID('axa_test') IS NULL CREATE DATABASE axa_test"
 
 # The public API of every published crate against its last release on crates.io
 # (cargo install cargo-semver-checks). CI checks only the crates a change touches: run
