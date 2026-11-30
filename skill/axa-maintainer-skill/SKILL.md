@@ -151,6 +151,18 @@ path.
 other Axa crate, and states the source of each copy. A fix to the original does not
 reach a copy, so check both ways, including `axa-paseto-auth`, which shares its shape.
 
+## Make targets, workspace and roadmap
+
+The repository is a Cargo workspace (`members = ["crates/*"]`, 39 `axa-*` crates plus the
+root `axa` crate; current version 0.24.2). `make check` runs fmt, lint, test and doc;
+`make test-fast` uses nextest; `make test-ignored` and `make test-databases` run the
+`#[ignore]` suites against podman-composed services (`podman-compose.yml`, never
+Docker Desktop); `make semver`, `make audit`, `make supply-chain`, `make mutants`,
+`make coverage` (cargo-llvm-cov, via `bin/llvm-cov`) and `make ci-minimum-supported-rust-version`
+cover the rest, and `just` has equivalent recipes. Open work is in `plan.md`, `tasks.md`
+(T-numbered) and `ROADMAP.md`. The `axa-sqlite-*` crates are held out of the published
+`axa` for RUSTSEC-2026-0459.
+
 ## Dependencies
 
 - `rust-version` is two releases behind stable, N-2, the same in every manifest, and
