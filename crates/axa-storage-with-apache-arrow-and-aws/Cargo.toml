@@ -13,18 +13,18 @@ categories = ["filesystem", "web-programming"]
 
 [features]
 default = []
-# TLS key exchange with the hybrid `X25519MLKEM768`, on aws-lc-rs in place of ring, which
-# needs a C compiler. `axa/post-quantum-cryptography` turns it on.
-post-quantum-cryptography = ["rustls/aws-lc-rs", "rustls/prefer-post-quantum"]
+# TLS key exchange prefers the hybrid `X25519MLKEM768`, offering it first.
+# `axa/post-quantum-cryptography` turns it on.
+post-quantum-cryptography = ["rustls/prefer-post-quantum"]
 
 [dependencies]
 bytes = "1"
-# Not the `aws` feature, which builds rustls with aws-lc-rs: beside the ring that the
-# other crates build it with, rustls then has no provider of its own and panics. So the
-# S3 store with ring, and reqwest's TLS with no provider of its own, so it takes ring's.
-object_store = { version = "0.14", default-features = false, features = ["fs", "aws-base", "reqwest", "ring"] }
+# Not the `aws` feature, which gives `reqwest` a provider of its own choosing. `aws-base`
+# and these build the same S3 store on aws-lc-rs, and reqwest's TLS with no provider of
+# its own, so it takes the one installed.
+object_store = { version = "0.14", default-features = false, features = ["fs", "aws-base", "reqwest", "aws-lc-rs"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 
 # The local store: `openat` and its kin through a safe API, and the file work run off
 # the async threads. Unix only, as the local store is.

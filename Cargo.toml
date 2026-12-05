@@ -198,11 +198,9 @@ tracing = ["dep:axa-tracing"]
 versioning = ["dep:axa-accepts-version-negotiation"]
 # Bounded multipart uploads, files spooled to temporary files, as `axa::upload`.
 upload = ["dep:tempfile", "tokio/fs", "tokio/io-util"]
-# TLS key exchange with the hybrid `X25519MLKEM768`, for the connections that take the
-# process's rustls provider: `axa::tls` then installs aws-lc-rs in place of ring. Off
-# by default, as it builds AWS-LC with a C compiler. sqlx connections stay classical.
+# TLS key exchange prefers the hybrid `X25519MLKEM768`, offering it first. Off by
+# default; without it the hybrid is still offered, after `X25519`.
 post-quantum-cryptography = [
-  "rustls/aws-lc-rs",
   "rustls/prefer-post-quantum",
   "axa-http-client?/post-quantum-cryptography",
   "axa-mysql-diesel?/post-quantum-cryptography",
@@ -277,17 +275,17 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4"] }
 validator = { version = "0.21", optional = true }
 
-sea-orm = { version = "2.0", default-features = false, features = ["runtime-tokio-rustls"], optional = true }
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "json", "uuid"], optional = true }
-# The one TLS crypto provider every connection shares (`axa::tls`): ring, as every Axa
-# crate uses, or aws-lc-rs with `post-quantum-cryptography`. Already in the build
-# through sqlx and the others.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+sea-orm = { version = "2.0", default-features = false, features = ["runtime-tokio"], optional = true }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "json", "uuid"], optional = true }
+# The one TLS crypto provider every connection shares (`axa::tls`): aws-lc-rs, which
+# builds AWS-LC, so a C compiler is needed. Already in the build through sqlx and the
+# others.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 
 [dev-dependencies]
 # A throwaway certificate for the handshake in `axa::tls`'s tests, so no private key is
 # kept in the repository. Already in the build through the OpenTelemetry crate's tests.
-rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 validator = { version = "0.21", features = ["derive"] }
 # `html!` names the `maud` crate, so the `maud` feature's test depends on it as a service does.

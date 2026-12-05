@@ -28,10 +28,6 @@ allow = [
 
 [bans]
 multiple-versions = "warn"
-deny = [
-    { name = "aws-lc-rs", reason = "Axa uses ring as its one rustls provider" },
-    { name = "aws-lc-sys", reason = "Axa uses ring as its one rustls provider" },
-]
 
 [sources]
 unknown-registry = "deny"

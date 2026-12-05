@@ -311,9 +311,8 @@ impl Cache {
     )]
     pub async fn connect(config: &CacheConfig) -> Result<Self, Error> {
         ttl_millis(config.default_ttl)?;
-        // With ring and aws-lc-rs both built, rustls picks neither, and `redis` would
-        // panic on a `rediss://` URL with none installed.
-        #[cfg(feature = "post-quantum-cryptography")]
+        // `redis` takes the process's provider, and would panic on a `rediss://` URL
+        // where rustls could not pick one by itself.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let client = redis::Client::open(config.url.as_str())?;
         let manager = redis::aio::ConnectionManagerConfig::new()

@@ -1,9 +1,9 @@
-//! Diesel pooling, migrations, and test resets for MySQL, in pure Rust.
+//! Diesel pooling, migrations, and test resets for MySQL, with no C client library.
 //!
 //! This has the same shape as `axa-postgres-diesel` and the other Axa database
 //! crates, so a service can move between them by changing names. It uses
-//! `diesel-async` over `mysql_async`, so there is no `libmysqlclient` to link,
-//! no OpenSSL, and no C in the database path. It holds the operations every
+//! `diesel-async` over `mysql_async`, so there is no `libmysqlclient` to link
+//! and no OpenSSL. It holds the operations every
 //! service repeats, and a service writes its own queries with Diesel as usual.
 //!
 //! ```ignore
@@ -33,7 +33,7 @@
 //!
 //! # TLS
 //!
-//! Connections use TLS through `rustls` with `ring`, trusting the standard web
+//! Connections use TLS through `rustls` with `aws-lc-rs`, trusting the standard web
 //! roots. The connection URL takes the same `ssl-mode` query parameter as
 //! `sqlx`, so one URL works with every Axa MySQL crate. This crate reads it
 //! from the URL itself and sets `mysql_async`'s TLS to match:
@@ -61,8 +61,7 @@
 //! encrypted.
 //!
 //! `mysql_async` builds its TLS settings from the process's default `rustls`
-//! provider, which is `ring` when that is the only one built in. A service that
-//! also builds in `aws-lc-rs` must install a default provider itself.
+//! provider. [`pool`] installs aws-lc-rs as that, unless one is installed already.
 
 use std::{borrow::Cow, path::PathBuf, time::Duration};
 
@@ -355,9 +354,8 @@ async fn establish(target: Target) -> ConnectionResult<AsyncMysqlConnection> {
 ///
 /// Fails when the URL cannot be read or the pool's settings are invalid.
 pub fn pool(config: &PoolConfig) -> Result<Pool, Error> {
-    // With ring and aws-lc-rs both built, rustls picks neither, and `mysql_async` would
-    // panic on its first TLS connection with none installed.
-    #[cfg(feature = "post-quantum-cryptography")]
+    // `mysql_async` takes the process's provider, and would panic on its first TLS
+    // connection where rustls could not pick one by itself.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let target = Target {
         setup: config.session_statement(),

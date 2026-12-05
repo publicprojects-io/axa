@@ -98,7 +98,7 @@ sqlx, then SeaORM, Diesel, and Toasty.
 - [`axa-web-session`](crates/axa-web-session): web sessions over `axum_session`, signed and encrypted in production, with form tokens, and ended a week after sign-in however busy. Nothing is stored for a visitor until they sign in
 - [`axa-transactional-outbox`](crates/axa-transactional-outbox): a transactional outbox and relay on Postgres that keeps a record of what it delivered and refused, with the broker client left in the service. Brings in `axa-postgres-job-queue`
 - [`axa-cursor-pagination`](crates/axa-cursor-pagination): signed cursor pages with `Link: rel="next"` and no total, and `LIKE` escaping
-- `post-quantum-cryptography`: TLS key exchange with the hybrid `X25519MLKEM768`, on aws-lc-rs in place of ring. Off by default, needs a C compiler, and does not reach sqlx connections, or SQL Server below `Encrypt=strict`: see [the guide](help/post-quantum-cryptography/index.md)
+- `post-quantum-cryptography`: TLS key exchange that prefers the hybrid `X25519MLKEM768`. Off by default; without it the hybrid is still offered, second. It does not reach SQL Server below `Encrypt=strict`: see [the guide](help/post-quantum-cryptography/index.md)
 - `zstd`: Zstd response compression and request decompression, beside gzip, Brotli, and deflate. Off by default, as it builds the C zstd library
 - `upload`, as `axa::upload`: bounded multipart uploads, with limits on the total, each file, each field, and the number of parts, and files written to temporary files
 - [`axa-http-client`](crates/axa-http-client): an outbound HTTP client that refuses private, loopback, link-local, and metadata addresses, after DNS and on every redirect
@@ -815,6 +815,7 @@ boot, and `Operator::or` holds a second while one is rotated.
 ## Requirements
 
 - Rust 1.98 or newer, on edition 2024
+- A C compiler: TLS runs on aws-lc-rs, which builds AWS-LC
 - PostgreSQL for the `queue`, `outbox`, and `postgres-seaorm` features
 
 ## Development

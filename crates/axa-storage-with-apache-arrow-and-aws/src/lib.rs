@@ -41,12 +41,11 @@
 //!
 //! # TLS
 //!
-//! S3 is reached over rustls with ring, as the other axa crates reach their servers, or,
-//! with the `post-quantum-cryptography` feature, with aws-lc-rs, which offers the hybrid
-//! `X25519MLKEM768` first. Where this section says ring, read aws-lc-rs with the feature.
-//! `reqwest` then needs rustls's process-wide provider installed before it builds a
-//! client: [`Storage::from_url`] installs ring's when none is, and a service that builds
-//! its own [`AmazonS3`] for [`Storage::s3`] calls [`install_ring_provider`] first. A
+//! S3 is reached over rustls on aws-lc-rs, as the other axa crates reach their servers.
+//! With the `post-quantum-cryptography` feature it offers the hybrid `X25519MLKEM768`
+//! first. `reqwest` needs rustls's process-wide provider installed before it builds a
+//! client: [`Storage::from_url`] installs aws-lc-rs when none is, and a service that
+//! builds its own [`AmazonS3`] for [`Storage::s3`] calls [`install_provider`] first. A
 //! provider the service installed itself is kept.
 //!
 //! # Keys
@@ -200,19 +199,19 @@ pub struct Meta {
     pub modified: std::time::SystemTime,
 }
 
-/// Install ring as rustls's process-wide crypto provider, unless one is installed, so
-/// that the S3 client can be built: see [TLS](crate#tls). With the
-/// `post-quantum-cryptography` feature it installs aws-lc-rs instead. Safe to call more
-/// than once.
-pub fn install_ring_provider() {
+/// Install aws-lc-rs as rustls's process-wide crypto provider, unless one is installed,
+/// so that the S3 client can be built: see [TLS](crate#tls). Safe to call more than once.
+pub fn install_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         // Another thread may install one first, which is as good.
-        #[cfg(feature = "post-quantum-cryptography")]
-        let provider = rustls::crypto::aws_lc_rs::default_provider();
-        #[cfg(not(feature = "post-quantum-cryptography"))]
-        let provider = rustls::crypto::ring::default_provider();
-        let _ = provider.install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
+}
+
+/// The earlier name of [`install_provider`], from when the provider was ring.
+#[deprecated(note = "renamed to `install_provider`: the provider is aws-lc-rs")]
+pub fn install_ring_provider() {
+    install_provider();
 }
 
 /// Refuse an S3 store reached over plain `http`, by either endpoint setting or `allow_http`.
@@ -310,7 +309,7 @@ impl Storage {
             refuse_plain_http(&builder)?;
             builder = builder.with_allow_http(false);
         }
-        install_ring_provider();
+        install_provider();
         Ok(Self::s3(builder.build()?, prefix.as_ref()))
     }
 
@@ -358,7 +357,7 @@ impl Storage {
     }
 
     /// A store on `s3`, built as the service chooses, keeping its objects under `prefix`
-    /// when there is one. Call [`install_ring_provider`] before building `s3`, unless
+    /// when there is one. Call [`install_provider`] before building `s3`, unless
     /// the service installs a rustls provider of its own.
     #[must_use]
     pub fn s3(s3: AmazonS3, prefix: Option<&Key>) -> Self {
@@ -667,7 +666,7 @@ mod tests {
 
     #[tokio::test]
     async fn presigned_url_does_not_double_encode_prefix() {
-        install_ring_provider();
+        install_provider();
         let s3 = AmazonS3Builder::new()
             .with_bucket_name("files")
             .with_region("us-east-1")

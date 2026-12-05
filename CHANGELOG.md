@@ -7,19 +7,28 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- `post-quantum-cryptography` feature, off by default: `axa::tls::install_provider`
-  installs aws-lc-rs in place of ring, and TLS 1.3 connections that take the process's
-  provider offer the hybrid `X25519MLKEM768` first (SRV-23). `axa-http-client`,
+- `post-quantum-cryptography` feature, off by default: TLS 1.3 connections prefer the
+  hybrid `X25519MLKEM768` (SRV-23). `axa-http-client`,
   `axa-storage-with-apache-arrow-and-aws`, `axa-postgres-diesel`, `axa-mysql-diesel`,
-  and `axa-redis-cache` have a feature of the same name. Connections through sqlx stay
-  classical, and so does SQL Server unless it is reached with `Encrypt=strict`. See
-  `help/post-quantum-cryptography`.
+  and `axa-redis-cache` have a feature of the same name. SQL Server stays classical
+  unless it is reached with `Encrypt=strict`. See `help/post-quantum-cryptography`.
 - Parameterized `AppContext<D = Db>` and introduced `PingDb` in `axa::context` so
   services can hold an explicit database pool type without feature-unification
   conflicts while keeping existing `AppContext` signatures unchanged.
 
 ### Changed
 
+- Upgrading, TLS: aws-lc-rs replaces ring as the provider of every connection, sqlx
+  included (SRV-24). To upgrade:
+  - Build with a C compiler: aws-lc-rs builds AWS-LC.
+  - Replace `rustls::crypto::ring` where your own code installs or names a provider.
+  - A `cargo deny` policy that bans `aws-lc-rs` or `aws-lc-sys`, as the service template's
+    did, must drop those bans.
+  - Dependencies of your own that turn on a `ring` TLS feature of sqlx, such as
+    `sqlx/tls-rustls` or SeaORM's `runtime-tokio-rustls`, put sqlx back on ring.
+  - `axa::storage::install_ring_provider` is deprecated for `install_provider`.
+  `ring` is still built with the `keycloak`, `paseto`, `postgres-toasty`, and `mssql`
+  features, whose dependencies name it.
 - Upgrading, `axa-transactional-outbox`: `erase` fails with the new `Refused::InFlight`,
   writing nothing, while the event is being published, so that it no longer reports
   success while a publisher holds the payload (OBX-42). To upgrade:

@@ -291,6 +291,9 @@ impl KeycloakVerifier {
     /// [`VerifyError::Keycloak`] when [`KeycloakSettings::validate`] fails.
     pub fn new(settings: KeycloakSettings) -> Result<Self, VerifyError> {
         let server = settings.validate()?;
+        // The client that fetches the keys takes the process's rustls provider, and
+        // would panic with none installed: aws-lc-rs, unless one is installed already.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let instance = Arc::new(KeycloakAuthInstance::new(
             KeycloakConfig::builder()
                 .server(server)

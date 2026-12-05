@@ -12,7 +12,7 @@ keywords = ["mail", "smtp", "email", "lettre", "axum"]
 categories = ["email"]
 
 [dependencies]
-lettre = { version = "0.11.24", default-features = false, features = ["builder", "smtp-transport", "pool", "tokio1-rustls-tls", "file-transport"] }
+lettre = { version = "0.11.24", default-features = false, features = ["builder", "smtp-transport", "pool", "tokio1-rustls", "aws-lc-rs", "webpki-roots", "file-transport"] }
 
 [dev-dependencies]
 proptest = { version = "1.12", default-features = false, features = ["std"] }

@@ -29,8 +29,8 @@ runs as one.
 - [ ] HSTS is on (it is by default in production), once every host it covers serves
       HTTPS.
 - [ ] If post-quantum key exchange matters to you, read
-      [what it reaches](../post-quantum-cryptography/index.md): sqlx connections are
-      not covered.
+      [what it reaches](../post-quantum-cryptography/index.md): SQL Server below
+      `Encrypt=strict` is not covered.
 
 ## Proxies and clients
 

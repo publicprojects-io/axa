@@ -1,7 +1,6 @@
-//! Diesel pooling, migrations, and test resets, in pure Rust.
+//! Diesel pooling, migrations, and test resets, with no C client library.
 //!
-//! This uses `diesel-async`, so there is no `libpq` to link and no C in the
-//! database path. It holds the operations every service repeats, and a service
+//! This uses `diesel-async`, so there is no `libpq` to link. It holds the operations every service repeats, and a service
 //! writes its own queries with Diesel as usual.
 //!
 //! ```ignore
@@ -130,8 +129,8 @@ impl PoolConfig {
 
 /// TLS settings trusting the standard web roots, as [`connect`] uses. Pass them to
 /// [`pool_with_tls`] to build a pool that connects only when first used. They run on
-/// ring, or, with the `post-quantum-cryptography` feature, on aws-lc-rs, offering the
-/// hybrid `X25519MLKEM768` first.
+/// aws-lc-rs, and with the `post-quantum-cryptography` feature offer the hybrid
+/// `X25519MLKEM768` first.
 ///
 /// # Errors
 ///
@@ -141,10 +140,7 @@ pub fn web_tls() -> Result<rustls::ClientConfig, rustls::Error> {
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    #[cfg(feature = "post-quantum-cryptography")]
     let provider = rustls::crypto::aws_lc_rs::default_provider();
-    #[cfg(not(feature = "post-quantum-cryptography"))]
-    let provider = rustls::crypto::ring::default_provider();
     Ok(
         rustls::ClientConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()?

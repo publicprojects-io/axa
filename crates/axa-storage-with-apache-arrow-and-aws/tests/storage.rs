@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use axa_storage_with_apache_arrow_and_aws::{
-    Error, Key, Storage, install_ring_provider, object_store::aws::AmazonS3Builder,
+    Error, Key, Storage, install_provider, object_store::aws::AmazonS3Builder,
 };
 use bytes::Bytes;
 
@@ -273,7 +273,7 @@ async fn the_local_store_keeps_object_stores_names_and_reads_only_files() {
 
 #[tokio::test]
 async fn s3_signs_a_url_for_one_object_for_a_time() {
-    install_ring_provider();
+    install_provider();
     let s3 = AmazonS3Builder::new()
         .with_bucket_name("files")
         .with_region("eu-west-2")
@@ -319,7 +319,7 @@ async fn s3_signs_a_url_for_one_object_for_a_time() {
 async fn s3_over_tls_with_no_server_is_an_error_and_not_a_panic() {
     // rustls panics at the first connection when it has two providers and none chosen,
     // so this reaches the TLS client: nothing listens on the discard port.
-    install_ring_provider();
+    install_provider();
     let s3 = AmazonS3Builder::new()
         .with_bucket_name("files")
         .with_region("eu-west-2")
@@ -357,7 +357,7 @@ fn s3_endpoint() -> (String, String, String, String) {
 }
 
 fn s3_store(prefix: Option<&Key>) -> Storage {
-    install_ring_provider();
+    install_provider();
     let (endpoint, bucket, key_id, secret) = s3_endpoint();
     let s3 = AmazonS3Builder::new()
         .with_endpoint(endpoint)

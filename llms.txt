@@ -127,7 +127,7 @@
 - [server](src/server.rs): Serving, connection limits, and graceful shutdown
 - [store](src/store.rs): Shared in-process store
 - [task](src/task.rs): Command-line tasks
-- [tls](src/tls.rs): The one rustls crypto provider, ring, installed before a connection
+- [tls](src/tls.rs): The one rustls crypto provider, aws-lc-rs, installed before a connection
 - [validation](src/validation.rs): Validation helpers
 - [worker](src/worker.rs): Background jobs
 
@@ -186,7 +186,7 @@ Each of these gives the same things for its library:
 - [axa-opentelemetry](crates/axa-opentelemetry/README.md) (feature `opentelemetry`): OTLP export of traces and request metrics for Axum services, off until an endpoint is set
 - [axa-redis-cache](crates/axa-redis-cache/README.md) (feature `redis`): A Redis cache with mandatory expiry for Axum services
 - [axa-openapi-docs](crates/axa-openapi-docs/README.md) (feature `openapi`): OpenAPI documents, a pinned Swagger UI, route listing, and drift checks for Axum services
-- [tls](help/post-quantum-cryptography/index.md) (feature `post-quantum-cryptography`): Hybrid X25519MLKEM768 TLS key exchange through aws-lc-rs; sqlx connections, and SQL Server below Encrypt=strict, stay classical
+- [tls](help/post-quantum-cryptography/index.md) (feature `post-quantum-cryptography`): TLS key exchange that prefers the hybrid X25519MLKEM768; SQL Server below Encrypt=strict stays classical
 - `zstd` (feature `zstd`): Zstd response compression and request decompression beside gzip, Brotli, and deflate
 - [upload](src/upload.rs) (feature `upload`): Bounded multipart uploads, files spooled to temporary files
 - [model](src/model.rs) (feature `model`): Model errors and validation, enabled automatically by every database feature

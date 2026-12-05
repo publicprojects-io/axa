@@ -32,8 +32,8 @@
 //! [`Builder::allow_hosts`] limits where it may go at all, and [`Builder::allow_nets`]
 //! lets it reach private ranges a service does mean to reach.
 //!
-//! TLS is rustls on ring, or on aws-lc-rs with the `post-quantum-cryptography` feature,
-//! which offers the hybrid `X25519MLKEM768` first. [`Builder::build`] installs it as the
+//! TLS is rustls on aws-lc-rs. With the `post-quantum-cryptography` feature it offers
+//! the hybrid `X25519MLKEM768` first. [`Builder::build`] installs it as the
 //! process's provider unless the service installed one first. Certificates are checked against the
 //! system's trust store, so a container image needs its CA certificates.
 
@@ -455,14 +455,9 @@ impl Builder {
                 None => attempt.follow(),
             }
         });
-        // reqwest takes the process's rustls provider and has none of its own. Ring, or
-        // aws-lc-rs with `post-quantum-cryptography`, unless the service installed
-        // another first, which `install_default` keeps.
-        #[cfg(feature = "post-quantum-cryptography")]
-        let provider = rustls::crypto::aws_lc_rs::default_provider();
-        #[cfg(not(feature = "post-quantum-cryptography"))]
-        let provider = rustls::crypto::ring::default_provider();
-        let _ = provider.install_default();
+        // reqwest takes the process's rustls provider and has none of its own: aws-lc-rs,
+        // unless the service installed another first, which `install_default` keeps.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut inner = reqwest::Client::builder()
             .no_proxy()
             .referer(false)
@@ -861,7 +856,7 @@ mod tests {
             "the response body is longer than its limit"
         );
         assert!(std::error::Error::source(&BodyError::TooLarge).is_none());
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let unreadable = reqwest::Client::new().get("not a url").build().unwrap_err();
         let error = BodyError::Read(unreadable);
         assert!(

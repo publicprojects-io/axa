@@ -119,7 +119,7 @@ async fn export_to(endpoint: String, collector: &Collector, wait: Duration) -> b
 async fn child(dir: PathBuf) {
     // The test's collector names no provider, and rustls picks none by itself when a
     // workspace build has both ring and aws-lc-rs.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (trusted, received) = collector(&dir, "trusted").await;
     assert!(
         export_to(trusted, &received, Duration::from_secs(10)).await,

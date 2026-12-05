@@ -4,53 +4,56 @@ What Axa does about [the guidance](../../spec/post-quantum-cryptography/index.md
 does not do, and where cryptography is used. Written on 4 December 2026. No cryptographer
 has reviewed it, and nothing here makes a service "quantum-safe".
 
-## Turn on hybrid key exchange
+## Prefer hybrid key exchange
+
+Axa's TLS runs on aws-lc-rs, so a TLS 1.3 connection offers the hybrid `X25519MLKEM768`
+with or without this feature. Without it `X25519` comes first, and which one is agreed is
+the server's choice. To prefer the hybrid:
 
 ```toml
 axa = { version = "…", features = ["post-quantum-cryptography"] }
 ```
 
-`axa::tls::install_provider` then installs aws-lc-rs in place of ring, and TLS 1.3
-connections that take the process's provider offer `X25519MLKEM768` first. Classical groups
-are still accepted, so an old peer connects as before, with no error to tell you.
+Classical groups are still accepted, so an old peer connects as before, with no error to
+tell you.
 
-Call it as the first line of `main`:
+With the `mssql` or `postgres-toasty` features, `ring` is built too, and rustls then picks
+neither by itself. Call `axa::tls::install_provider()` as the first line of `main`, before
+anything else connects.
 
-```rust,ignore
-fn main() {
-    axa::tls::install_provider();
-    // then telemetry, clients, and the rest
-}
-```
-
-With both ring and aws-lc-rs built, rustls picks neither by itself. A connection made
-before a provider is installed either panics or falls back to ring, depending on the
-library.
-
-The feature builds AWS-LC, so the build machine needs a C compiler. It is off by default.
+aws-lc-rs builds AWS-LC, so the build machine needs a C compiler, with the feature or not.
 
 ## What it reaches
 
-| Connection | Hybrid with the feature | Note |
+| Connection | Hybrid preferred with the feature | Note |
 |---|---|---|
 | `axa::http_client`, `axa::storage` to S3 | Yes | |
 | `axa::redis`, MySQL Diesel, Postgres Diesel | Yes | |
+| Anything through sqlx: Postgres, MySQL, SeaORM, MySQL Toasty, job queues, outbox, idempotency keys, sessions, Postgres rate limit | Yes | sqlx names aws-lc-rs itself |
 | Redis rate limit, Keycloak key fetch, mail, OpenTelemetry export, Postgres Toasty | Yes, if the provider is installed first | They take the installed provider |
 | SQL Server with `Encrypt=strict` (TDS 8.0: SQL Server 2022 and Azure) | Yes, if the provider is installed first | |
 | **SQL Server otherwise**, `Encrypt=true` included | **No** | The driver offers TLS 1.2 alone, which has no hybrid |
-| **Anything through sqlx**: Postgres, MySQL, SeaORM, MySQL Toasty, job queues, outbox, idempotency keys, sessions, Postgres rate limit | **No** | sqlx 0.9 picks ring when it is built, whatever is installed |
 | Connections into the service | Not Axa's | Axa terminates no TLS: set up the proxy or load balancer |
-
-The `sqlx` row is the largest gap. Until it changes, protect database traffic that must
-stay secret for years by another means, such as a tunnel or proxy that offers the hybrid.
 
 [`tests/post_quantum.rs`](../../tests/post_quantum.rs) measures what each client offers: it
 connects to a local listener that speaks each protocol up to TLS, and notes what the
-`ClientHello` settles. The Redis rate limit alone is not measured; it takes a connection
-the service makes with the same `redis` library.
+`ClientHello` settles. It measures sqlx through Postgres. The Redis rate limit alone is not
+measured; it takes a connection the service makes with the same `redis` library.
 
 That shows the client's side only. Whether your server accepts the hybrid is for you to
 check, and no real server, SQL Server among them, was tried.
+
+## Where ring is still built
+
+| Feature | Library | What ring does there |
+|---|---|---|
+| `keycloak` | `jsonwebtoken` | Checks token signatures |
+| `paseto` | `rusty_paseto` | Checks and makes token signatures |
+| `postgres-toasty`, `mssql` | Toasty's Postgres driver, `mssql` | Built only: connections use the installed provider |
+
+None of the four lets a service choose otherwise. Without them, no `ring` is built. This is
+not a FIPS build: that needs the validated module, through the `fips` features of `rustls`
+and `aws-lc-rs`, which Axa does not turn on.
 
 ## Check what is negotiated
 
@@ -75,7 +78,7 @@ ssl_groups = 'X25519MLKEM768:X25519:prime256v1'
 
 | Use | Algorithm | Library | At risk |
 |---|---|---|---|
-| TLS key exchange | X25519, or the hybrid as above | `rustls`, `ring`, `aws-lc-rs` | Now: recorded traffic |
+| TLS key exchange | X25519, or the hybrid as above | `rustls`, `aws-lc-rs` | Now: recorded traffic |
 | Server certificates | RSA, ECDSA | `rustls-webpki`, `webpki-roots` | Later |
 | PASETO bearer tokens | Ed25519 | `rusty_paseto`, `ed25519-dalek` | Later. PASETO has no post-quantum version |
 | Keycloak bearer tokens | RSA, ECDSA, as Keycloak signs | `jsonwebtoken` | Later |

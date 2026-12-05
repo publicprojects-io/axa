@@ -64,12 +64,13 @@ allow = [
 
 [bans]
 multiple-versions = "warn"
-# One TLS crypto provider by default, ring, which `axa::tls` installs. aws-lc-rs comes
-# only through rustls, with the `post-quantum-cryptography` feature, so any other crate
-# that picks it is refused. CI also checks that a build without the feature has none.
+# One TLS crypto provider, aws-lc-rs, which `axa::tls` installs. `ring` stays only
+# where a dependency names it: for token signatures in `jsonwebtoken` and
+# `rusty_paseto`, and through `rustls`, which Toasty's Postgres driver and `mssql` ask
+# for it. A new crate that depends on it is refused. CI also checks that a build without
+# those four features has none.
 deny = [
-    { name = "aws-lc-rs", wrappers = ["rustls", "rustls-webpki"], reason = "only for post-quantum-cryptography, through rustls" },
-    { name = "aws-lc-sys", wrappers = ["aws-lc-rs"], reason = "only for post-quantum-cryptography, through aws-lc-rs" },
+    { name = "ring", wrappers = ["jsonwebtoken", "rusty_paseto", "rustls", "rustls-webpki"], reason = "Axa's provider is aws-lc-rs" },
 ]
 # The subcrates are path dependencies of a published crate, which cargo-deny
 # reports as wildcards.

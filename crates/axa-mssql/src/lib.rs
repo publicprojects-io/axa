@@ -1,10 +1,9 @@
-//! SQL Server pooling, migrations, and test resets, in pure Rust.
+//! SQL Server pooling, migrations, and test resets.
 //!
 //! This has the same shape as `axa-postgres-diesel` and the other Axa database
 //! crates, so a service can move between them by changing names. It uses the
 //! [`mssql`] driver, a maintained fork of Tiberius, over Tokio, with TLS through
-//! `rustls` and `ring`, so there is no ODBC, no OpenSSL, and no C in the database
-//! path. A service writes its own queries with [`mssql`] as usual, on a
+//! `rustls` on `aws-lc-rs`, so there is no ODBC and no OpenSSL in the database path. A service writes its own queries with [`mssql`] as usual, on a
 //! [`Connection`] from the [`Pool`].
 //!
 //! ```no_run
@@ -311,6 +310,9 @@ impl managed::Manager for Manager {
 /// Fails when the connection string cannot be read or the pool's settings are
 /// invalid.
 pub fn pool(config: &PoolConfig) -> Result<Pool, Error> {
+    // The driver takes the process's rustls provider. It builds ring too, so rustls
+    // would pick neither by itself.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut parsed = parse_connection_string(&config.connection_string)?;
     parsed.command_timeout(config.command_timeout);
     let manager = Manager {

@@ -242,13 +242,17 @@ jobs:
       - name: Doctests, idempotency and paseto
         run: cargo test --doc --features idempotency,paseto
 
-      # `--all-features` builds `post-quantum-cryptography`, so check the default, ring,
-      # on its own: no aws-lc-rs with every other feature, and the provider's tests.
-      - name: Ring alone without post-quantum-cryptography
+      # `ring` comes only with the four features whose dependencies name it (SRV-24), so
+      # no other feature may build it. `--all-features` builds `post-quantum-cryptography`,
+      # so the provider's tests run here too, without it.
+      - name: No ring without keycloak, paseto, postgres-toasty, or mssql
         run: |
-          features=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "axa") | .features | keys[] | select(. != "post-quantum-cryptography") | "axa/" + .' | paste -sd, -)
-          cargo tree -p axa -p axa-test --features "$features" --target all -e normal,build,dev > ring-tree.txt
-          if grep aws-lc ring-tree.txt; then exit 1; fi
+          features=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "axa") | .features | keys[] | select(IN("keycloak", "paseto", "postgres-toasty", "mssql") | not) | "axa/" + .' | paste -sd, -)
+          cargo tree -p axa --features "$features" --target all -e normal,build > ring-tree.txt
+          if grep -E ' ring v' ring-tree.txt; then exit 1; fi
+          # sqlx takes ring over aws-lc-rs when any crate in the workspace asks for both.
+          cargo tree --workspace --all-features --target all -e features -i sqlx-core > ring-tree.txt
+          if grep '_tls-rustls-ring' ring-tree.txt; then exit 1; fi
           cargo test --lib tls::
           cargo test -p axa-http-client --test tls
 

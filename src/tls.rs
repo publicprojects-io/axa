@@ -1,42 +1,32 @@
 //! The TLS crypto provider every connection a service makes shares.
 //!
-//! rustls needs one process-wide crypto provider. A crate built with no provider of its
-//! own, such as reqwest's `rustls-no-provider`, panics with "No rustls crypto provider
-//! is configured" on its first connection unless one is installed. Axa installs its
-//! provider before it opens a connection: in `db::connect` and
-//! [`crate::AppContext::new`]. `axa-test` installs it before a test boots. A service's
-//! own code that runs earlier, such as a test that builds a client without booting,
-//! calls [`install_provider`] itself.
+//! The provider is aws-lc-rs. rustls needs one process-wide provider, and some
+//! libraries, such as reqwest's `rustls-no-provider`, panic on their first connection
+//! with none installed. Axa installs aws-lc-rs before it opens a connection: in
+//! `db::connect` and [`crate::AppContext::new`]. `axa-test` installs it before a test
+//! boots. A service's own code that runs earlier, such as a test that builds a client
+//! without booting, calls [`install_provider`] itself.
 //!
-//! The provider is ring, or aws-lc-rs with the `post-quantum-cryptography` feature.
+//! The `mssql` and `postgres-toasty` features build `ring` too, which their drivers
+//! name. rustls then picks neither by itself, so call [`install_provider`] as the first
+//! line of `main`, before anything else connects. The `keycloak` and `paseto` features
+//! also build `ring`, to check and make token signatures, not for TLS.
 //!
 //! # Post-quantum key exchange
 //!
-//! With the feature, a TLS 1.3 connection that takes the process's provider offers the
-//! hybrid group `X25519MLKEM768` first, and still accepts the classical groups, so an
-//! old peer connects as before. With both ring and aws-lc-rs built, rustls picks
-//! neither by itself, so call [`install_provider`] as the first line of `main`, before
-//! anything else connects.
+//! A TLS 1.3 connection offers the hybrid group `X25519MLKEM768`. With the
+//! `post-quantum-cryptography` feature it prefers it, offering it first, and still
+//! accepts the classical groups, so an old peer connects as before.
 //!
 //! It does **not** reach SQL Server unless the connection string says `encrypt=strict`,
-//! as the driver otherwise offers TLS 1.2 alone.
-//!
-//! It does **not** reach connections made through sqlx, which picks ring when it is
-//! built: the sqlx, SeaORM, and MySQL Toasty database features, the job queues, the
-//! outbox, idempotency keys, sessions, and the Postgres rate limit stay classical.
-//! Nor does it change any signature, token, or inbound TLS. See
-//! `help/post-quantum-cryptography` in the repository.
+//! as the driver otherwise offers TLS 1.2 alone. Nor does it change any signature,
+//! token, or inbound TLS. See `help/post-quantum-cryptography` in the repository.
 
-/// Install Axa's rustls crypto provider for the process, ring, or aws-lc-rs with the
-/// `post-quantum-cryptography` feature, unless one is already installed. Safe to call
-/// any number of times, from any thread.
+/// Install Axa's rustls crypto provider for the process, aws-lc-rs, unless one is
+/// already installed. Safe to call any number of times, from any thread.
 pub fn install_provider() {
-    #[cfg(feature = "post-quantum-cryptography")]
-    let provider = rustls::crypto::aws_lc_rs::default_provider();
-    #[cfg(not(feature = "post-quantum-cryptography"))]
-    let provider = rustls::crypto::ring::default_provider();
     // An error means another provider is installed already, which is what we want.
-    let _ = provider.install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 /// Whether a rustls crypto provider is installed for the process, Axa's or another.
@@ -104,10 +94,16 @@ mod tests {
 
     #[cfg(not(feature = "post-quantum-cryptography"))]
     #[test]
-    fn the_provider_is_ring_and_installing_it_twice_is_harmless() {
+    fn the_provider_is_aws_lc_rs_and_installing_it_twice_is_harmless() {
         install_provider();
         install_provider();
         assert!(super::is_installed());
+        let installed = rustls::crypto::CryptoProvider::get_default().expect("installed");
+        let ours = rustls::crypto::aws_lc_rs::default_provider();
+        assert_eq!(
+            format!("{:?}", installed.kx_groups),
+            format!("{:?}", ours.kx_groups)
+        );
         assert_eq!(negotiated_group(), "X25519");
     }
 

@@ -359,7 +359,7 @@
     },
     {
       "name": "tls",
-      "purpose": "The one rustls crypto provider, ring, installed before a connection"
+      "purpose": "The one rustls crypto provider, aws-lc-rs, installed before a connection"
     },
     {
       "name": "validation",

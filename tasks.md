@@ -13,8 +13,9 @@ tree, unreleased. What it covers is in [the guide](help/post-quantum-cryptograph
 | Id | Status | Effort | Work and acceptance criteria |
 |---|---|---|---|
 | T-95 | Done, unreleased | M | The `post-quantum-cryptography` feature, off by default, an inventory, and a test that keeps its crate list current (SRV-23). |
-| T-96 | Open, gated on sqlx | M | sqlx picks ring at build time whenever a ring TLS feature is on, so database connections stay classical. Ask upstream for it to use the installed provider, then drop the gap from the guide. |
-| T-97 | Open | S | Before publishing (with T-81): release the five subcrates that gained the feature, and require those versions in [`Cargo.toml`](Cargo.toml), which names them as `crate?/post-quantum-cryptography`. |
+| T-101 | Done, unreleased | M | aws-lc-rs replaces ring as the TLS provider everywhere it can (SRV-24). ring stays only where `jsonwebtoken`, `rusty_paseto`, Toasty's Postgres driver, and `mssql` name it. |
+| T-96 | Done, unreleased | M | sqlx names aws-lc-rs itself since T-101, so database connections can prefer the hybrid (SRV-23). |
+| T-97 | Open | S | Before publishing (with T-81): release the subcrates that gained the feature or moved to aws-lc-rs, and require those versions in [`Cargo.toml`](Cargo.toml), which names them as `crate?/post-quantum-cryptography`. |
 | T-98 | Client side done, unreleased; real servers open | M | `tests/post_quantum.rs` measures each client against a local listener, and runs in the all-features CI job. It found that SQL Server stays on TLS 1.2 below `Encrypt=strict`, now stated. Still open: real servers (does each accept the hybrid), and the Redis rate limit. |
 | T-99 | Open, yearly | S | Review the guidance and inventory, and when a standard or runtime changes. Signatures (PASETO, JWT, webhooks) move only when every verifier can. |
 | T-100 | Done, unreleased | Medium | M | A process forced to exit while the database refused the review write left the job `running`, and stale recovery could run it again (WRK-12). The database cannot tell that from a crash, so, by the owner's choice, stale recovery now marks every lost job `needs_review` unless it was queued as `safe_to_repeat` (WRK-45), in all three queues. Breaking: upgrade notes are in the changelog. |

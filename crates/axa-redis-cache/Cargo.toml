@@ -11,9 +11,9 @@ license = "MIT OR Apache-2.0 OR BSD-3-Clause OR GPL-2.0-only OR GPL-3.0-only OR 
 
 [features]
 default = []
-# TLS key exchange with the hybrid `X25519MLKEM768`, on aws-lc-rs in place of ring, which
-# needs a C compiler. `axa/post-quantum-cryptography` turns it on.
-post-quantum-cryptography = ["dep:rustls", "rustls/aws-lc-rs", "rustls/prefer-post-quantum"]
+# TLS key exchange prefers the hybrid `X25519MLKEM768`, offering it first.
+# `axa/post-quantum-cryptography` turns it on.
+post-quantum-cryptography = ["rustls/prefer-post-quantum"]
 
 [dependencies]
 redis = { version = "1.8", default-features = false, features = ["tokio-comp", "tokio-rustls-comp", "connection-manager", "tls-rustls-webpki-roots"] }
@@ -22,8 +22,8 @@ serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["time"] }
 tracing = "0.1"
-# Only to install aws-lc-rs before connecting, with `post-quantum-cryptography`.
-rustls = { version = "0.23", default-features = false, features = ["std"], optional = true }
+# To install aws-lc-rs as the process's TLS provider before connecting.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }

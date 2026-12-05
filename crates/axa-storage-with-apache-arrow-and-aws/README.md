@@ -55,7 +55,7 @@ presigned `PUT` does not limit the size of what is sent.
 
 ## TLS
 
-S3 is reached over rustls with ring, as the other axa crates reach their servers.
-`Storage::from_url` installs ring as rustls's process-wide provider when none is
+S3 is reached over rustls with aws-lc-rs, as the other axa crates reach their servers.
+`Storage::from_url` installs it as rustls's process-wide provider when none is
 installed. A service that builds its own `AmazonS3` for `Storage::s3` calls
-`install_ring_provider()` first.
+`install_provider()` first.

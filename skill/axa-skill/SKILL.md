@@ -74,7 +74,7 @@ read. It needs Rust 1.98 or newer, on edition 2024.
 | SQLite through sqlx, SeaORM, or Diesel (held from crates.io for RUSTSEC-2026-0459) | `sqlite-sqlx`, `sqlite-seaorm`, `sqlite-diesel` |
 | Opaque API tokens kept as SHA-256 hashes, with scopes and expiry | `api-tokens` |
 | Zstd response compression and request decompression (builds C zstd) | `zstd` |
-| Hybrid `X25519MLKEM768` TLS (builds AWS-LC). Call `axa::tls::install_provider()` first in `main`. Not for sqlx connections, or SQL Server below `Encrypt=strict` | `post-quantum-cryptography` |
+| TLS that prefers the hybrid `X25519MLKEM768`. Not for SQL Server below `Encrypt=strict` | `post-quantum-cryptography` |
 | Keycloak bearer tokens and ABAC | `keycloak` |
 | PASETO bearer tokens and ABAC | `paseto` |
 | Browser sessions | `session` |
@@ -603,7 +603,7 @@ To boot with settings of the test's own rather than the process environment, imp
 `request_with::<App, _, _>(&[("HTTP_COMPRESSION", "false")], |server, ctx| ...)`: no
 `set_var`, and no tests run one at a time. A test whose service reads state once per
 process, such as a `OnceLock`, starts with `axa_test::own_process!();` and runs alone in a
-fresh process. Every `axa-test` boot installs ring as the rustls provider first, so a
+fresh process. Every `axa-test` boot installs aws-lc-rs as the rustls provider first, so a
 client built with reqwest's `rustls-no-provider` works in a test; a test that builds one
 without booting calls `axa::tls::install_provider()`. Since 0.21.
 

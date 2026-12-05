@@ -386,10 +386,9 @@ async fn sql_server_without_strict_encryption_stays_on_tls_12() {
     assert_ne!(group, Some(HYBRID));
 }
 
-/// The gap the guide states: sqlx picks ring when it is built. When this fails, sqlx
-/// has changed, and the guide, SRV-23, and `axa::tls` should say so.
+/// sqlx names its provider itself, aws-lc-rs, so its connections agree the hybrid too.
 #[tokio::test(flavor = "multi_thread")]
-async fn sqlx_stays_classical() {
+async fn sqlx_agrees_the_hybrid() {
     use axa::postgres_sqlx::{PoolConfig, connect};
 
     let listener = Listener::start(Before::Postgres);
@@ -402,5 +401,5 @@ async fn sqlx_stays_classical() {
             let _ = connect(&PoolConfig::new(uri)).await;
         })
         .await;
-    assert_eq!(agreed, (ProtocolVersion::TLSv1_3, Some(NamedGroup::X25519)));
+    assert_eq!(agreed, HYBRID_OVER_TLS_13);
 }

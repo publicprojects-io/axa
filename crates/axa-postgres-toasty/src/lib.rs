@@ -279,6 +279,8 @@ fn percent_encode(value: &str) -> String {
 ///
 /// Fails when the URL is not one Toasty reads, or the database cannot be reached.
 pub async fn connect(config: &PoolConfig, models: ModelSet) -> Result<Pool, Error> {
+    // The driver takes the process's rustls provider, and ring with none installed.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let driver = Retiring(toasty::db::Connect::new(&config.connection_uri()?).await?);
     let db = config.builder(models)?.build(driver).await?;
     ping(&db).await?;

@@ -12,11 +12,13 @@ license = "MIT OR Apache-2.0 OR BSD-3-Clause OR GPL-2.0-only OR GPL-3.0-only OR 
 [dependencies]
 cruet = "1"
 heck = "0.5"
-sea-orm = { version = "2.0", default-features = false, features = ["sqlx-mysql", "runtime-tokio-rustls"] }
-sea-orm-migration = { version = "2.0", default-features = false, features = ["sqlx-mysql", "runtime-tokio-rustls"] }
+sea-orm = { version = "2.0", default-features = false, features = ["sqlx-mysql", "runtime-tokio"] }
+sea-orm-migration = { version = "2.0", default-features = false, features = ["sqlx-mysql", "runtime-tokio"] }
+# SeaORM's own TLS feature builds `ring`, so sqlx's is chosen here instead.
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs"] }
 
 [dev-dependencies]
-sea-orm = { version = "2.0", default-features = false, features = ["macros", "sqlx-mysql", "runtime-tokio-rustls"] }
+sea-orm = { version = "2.0", default-features = false, features = ["macros", "sqlx-mysql", "runtime-tokio"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [lints]

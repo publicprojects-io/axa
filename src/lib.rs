@@ -46,7 +46,7 @@
 //! | `queue` | The Postgres job queue in `axa::queue` |
 //! | `postgres-seaorm` | A SeaORM-backed [`AppContext`] on Postgres, with `axa-postgres-seaorm` as `axa::postgres_seaorm` |
 //! | `redis` | A Redis cache with mandatory expiry, as `axa::redis` |
-//! | `postgres-diesel` | Diesel on Postgres in pure Rust, as `axa::postgres_diesel` |
+//! | `postgres-diesel` | Diesel on Postgres with no `libpq`, as `axa::postgres_diesel` |
 //! | `postgres-toasty` | Toasty on Postgres, as `axa::postgres_toasty` |
 //! | `tera` | Tera templates with safe escaping, as `axa::tera` |
 //! | `maud` | Maud compile-time templates with safe escaping, as `axa::maud` |
@@ -56,7 +56,7 @@
 //! | `postgres-sqlx` | sqlx on Postgres: pooling, migrations, and test resets, as `axa::postgres_sqlx` |
 //! | `mysql-sqlx` | sqlx on MySQL: pooling, migrations, and test resets, as `axa::mysql_sqlx` |
 //! | `mysql-seaorm` | A SeaORM-backed [`AppContext`] on MySQL, as `axa::mysql_seaorm` |
-//! | `mysql-diesel` | Diesel on MySQL in pure Rust, as `axa::mysql_diesel` |
+//! | `mysql-diesel` | Diesel on MySQL with no `libmysqlclient`, as `axa::mysql_diesel` |
 //! | `mysql-toasty` | Toasty on MySQL, as `axa::mysql_toasty` |
 //! | `sqlite-sqlx` | sqlx on SQLite: pooling, migrations, and test resets, as `axa::sqlite_sqlx` |
 //! | `sqlite-seaorm` | A SeaORM-backed [`AppContext`] on SQLite, as `axa::sqlite_seaorm` |
@@ -83,7 +83,7 @@
 //! | `ratelimit` | In-process request limits and failed-login lockout, as `axa::ratelimit` |
 //! | `ratelimit-postgres`, `ratelimit-redis` | `ratelimit`, with `shared::SharedLimiter`, a limit shared across replicas, counted in Postgres or Redis |
 //! | `versioning` | `Accepts-version` negotiation, as `axa::versioning` |
-//! | `post-quantum-cryptography` | Hybrid `X25519MLKEM768` TLS key exchange through aws-lc-rs, for connections that take the process's provider, not sqlx's (builds AWS-LC) |
+//! | `post-quantum-cryptography` | TLS key exchange that prefers the hybrid `X25519MLKEM768` |
 //! | `zstd` | Zstd response compression and request decompression (opt-in; builds the C zstd library) |
 //!
 //! # Origin
