@@ -161,6 +161,22 @@ fn a_short_key_is_refused_not_a_panic() {
 }
 
 #[test]
+fn keys_that_differ_only_past_what_is_used_are_the_same_key() {
+    let mut first = vec![7_u8; 64];
+    let mut second = first.clone();
+    first.push(1);
+    second.extend([2, 3]);
+    assert!(matches!(
+        SessionOptions::production(&first, &second),
+        Err(Error::SameKey)
+    ));
+    assert!(matches!(
+        SessionOptions::production(&first[..64], &second),
+        Err(Error::SameKey)
+    ));
+}
+
+#[test]
 fn the_two_keys_must_differ() {
     assert!(matches!(
         SessionOptions::production(&SIGNING, &SIGNING),
@@ -232,6 +248,14 @@ async fn a_busy_session_ends_at_its_sign_in_lifetime() {
         browser.get(&app, "/read").await,
         "ada",
         "signing in again starts afresh"
+    );
+    // Signing in directly while still presenting an expired cookie must also succeed.
+    tokio::time::sleep(lifetime).await;
+    browser.get(&app, "/put").await;
+    assert_eq!(
+        browser.get(&app, "/read").await,
+        "ada",
+        "direct sign-in on an expired cookie starts a fresh session"
     );
 }
 
@@ -573,4 +597,37 @@ fn a_lifetime_too_long_to_keep_is_refused_not_a_panic() {
     ] {
         assert!(matches!(options.config(), Err(Error::LifetimeTooLong)));
     }
+}
+
+#[tokio::test]
+async fn unsigned_store_cookie_cannot_force_session_persistence() {
+    let options = production();
+    let store = memory_store(&options).await.unwrap();
+    let app = Router::new()
+        .route("/read", get(read))
+        .layer(layer(store.clone(), &options));
+    for cookie_header in [
+        "store=true",
+        "%73tore=true",
+        "session=forged-garbage; store=true",
+    ] {
+        let request = Request::builder()
+            .uri("/read")
+            .header(header::COOKIE, cookie_header)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        for cookie in response.headers().get_all(header::SET_COOKIE) {
+            let cookie = cookie.to_str().unwrap();
+            assert!(
+                cookie.contains("Max-Age=0"),
+                "expected only deletion cookies for {cookie_header:?}, got {cookie:?}"
+            );
+        }
+    }
+    assert_eq!(
+        store.count().await.unwrap(),
+        0,
+        "unsigned store=true must not persist any session"
+    );
 }

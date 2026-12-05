@@ -119,6 +119,7 @@ ci-test:
 
 ci-doc:
 	cargo doc --workspace --no-deps --all-features
+	cargo doc --no-deps -p axa
 	cargo doc --workspace --no-deps --all-features --document-private-items
 
 ci: ci-fmt ci-clippy ci-test ci-doc
@@ -168,7 +169,7 @@ pre-commit:
 	pre-commit run --all-files
 
 # Help
-hhelp:
+help:
 	@echo "Available targets:"
 	@echo "  build          - Build the workspace"
 	@echo "  build-all      - Build with all features"

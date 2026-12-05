@@ -270,7 +270,9 @@ fn decode(fragment: &str) -> Option<String> {
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(index + 1..index + 3)?).ok()?;
+            let hex = std::str::from_utf8(bytes.get(index + 1..index + 3)?)
+                .ok()
+                .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))?;
             decoded.push(u8::from_str_radix(hex, 16).ok()?);
             index += 3;
         } else {

@@ -243,6 +243,10 @@ pub const SETUP_STATEMENTS: [&str; 2] = [SETUP, SETUP_INDEX];
 /// lease, so this keeps the heartbeat to at most one in 20 ms.
 const MIN_LEASE: Duration = Duration::from_millis(60);
 
+/// The longest `ttl` (and therefore lease), fitting comfortably in Postgres
+/// `make_interval(secs => float8)` and `TIMESTAMPTZ` (`i32::MAX` seconds, ~68 years).
+const MAX_TTL: Duration = Duration::from_secs(2_147_483_647);
+
 /// How many times a key is tried when the row it conflicted with goes away.
 const CLAIM_TRIES: usize = 3;
 
@@ -281,6 +285,8 @@ pub enum ConfigError {
     LeaseTooShort,
     /// The lease is longer than the `ttl`, which would hold a key past its life.
     LeaseAboveTtl,
+    /// The `ttl` is too long for Postgres interval arithmetic.
+    TtlTooLong,
 }
 
 impl std::fmt::Display for ConfigError {
@@ -294,6 +300,7 @@ impl std::fmt::Display for ConfigError {
             Self::LeaseAboveTtl => {
                 "rerun_abandoned_after cannot be longer than the idempotency ttl"
             }
+            Self::TtlTooLong => "an idempotency ttl is too long for Postgres intervals",
         })
     }
 }
@@ -377,12 +384,15 @@ impl Idempotency {
     ///
     /// # Errors
     ///
-    /// [`ConfigError`] when `ttl` is under 60 milliseconds, or shorter than the lease
-    /// given to [`Idempotency::rerun_abandoned_after`]. These are mistakes in code,
-    /// found at boot.
+    /// [`ConfigError`] when `ttl` is under 60 milliseconds, past Postgres's interval
+    /// bound, or shorter than the lease given to [`Idempotency::rerun_abandoned_after`].
+    /// These are mistakes in code, found at boot.
     pub fn ttl(mut self, ttl: Duration) -> Result<Self, ConfigError> {
         if ttl.as_nanos() < MIN_LEASE.as_nanos() {
             return Err(ConfigError::TtlTooShort);
+        }
+        if ttl > MAX_TTL {
+            return Err(ConfigError::TtlTooLong);
         }
         if let Some(lease) = self.rerun_abandoned_after
             && lease.as_nanos() > ttl.as_nanos()
@@ -567,11 +577,15 @@ impl Idempotency {
             )]
             let wait = self.lease() / 3;
             tokio::time::sleep(wait).await;
-            self.renew(run).await;
+            if !self.renew(run).await {
+                // Once our claim is gone it can never be regained; stop polling Postgres.
+                std::future::pending::<()>().await;
+            }
         }
     }
 
-    async fn renew(&self, run: &Run) {
+    /// Returns `false` when the claim is permanently lost (`rows_affected == 0`).
+    async fn renew(&self, run: &Run) -> bool {
         let renewed = sqlx::query(HEARTBEAT)
             .bind(&run.id.caller)
             .bind(&run.id.key)
@@ -582,9 +596,13 @@ impl Idempotency {
         match renewed {
             Ok(result) if result.rows_affected() == 0 => {
                 tracing::error!("idempotency_claim_lost");
+                false
             }
-            Ok(_) => {}
-            Err(error) => tracing::error!(%error, "idempotency_heartbeat_failed"),
+            Ok(_) => true,
+            Err(error) => {
+                tracing::error!(%error, "idempotency_heartbeat_failed");
+                true
+            }
         }
     }
 
@@ -691,12 +709,38 @@ pub async fn idempotent(State(keys): State<Idempotency>, request: Request, next:
         return refuse(StatusCode::UNAUTHORIZED, "idempotency_no_caller", None);
     };
     let (parts, body) = request.into_parts();
-    let Ok(bytes) = to_bytes(body, keys.max_request_bytes).await else {
+    if body.size_hint().lower() > u64::try_from(keys.max_request_bytes).unwrap_or(u64::MAX) {
         return refuse(
             StatusCode::PAYLOAD_TOO_LARGE,
             "idempotency_body_too_large",
             Some("the body is too large for a request with an Idempotency-Key"),
         );
+    }
+    let bytes = match to_bytes(body, keys.max_request_bytes).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let mut too_large = false;
+            let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+            while let Some(err) = current {
+                if err.to_string().contains("length limit exceeded") {
+                    too_large = true;
+                    break;
+                }
+                current = err.source();
+            }
+            if too_large {
+                return refuse(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "idempotency_body_too_large",
+                    Some("the body is too large for a request with an Idempotency-Key"),
+                );
+            }
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                "idempotency_body_unreadable",
+                Some("the request body could not be read"),
+            );
+        }
     };
     let id = Id {
         fingerprint: fingerprint(
@@ -779,12 +823,16 @@ impl Stored {
         let mut response = Response::new(Body::from(self.body.clone()?));
         *response.status_mut() = StatusCode::from_u16(status).ok()?;
         // Appended, so a header sent more than once, such as two `link`s, comes back
-        // as many times.
+        // as many times. Filter against `KEPT_HEADERS` on read too so tampered rows
+        // cannot inject unexpected response headers.
         for (name, value) in headers {
-            response.headers_mut().append(
-                HeaderName::try_from(name).ok()?,
-                HeaderValue::try_from(value).ok()?,
-            );
+            let header_name = HeaderName::try_from(name).ok()?;
+            if !KEPT_HEADERS.contains(&header_name) {
+                continue;
+            }
+            response
+                .headers_mut()
+                .append(header_name, HeaderValue::try_from(value).ok()?);
         }
         response
             .headers_mut()
@@ -1316,6 +1364,9 @@ mod tests {
                 .to_string()
                 .contains("ttl must be at least 60 milliseconds")
         );
+        let too_long = keys().ttl(Duration::MAX).unwrap_err();
+        assert_eq!(too_long, ConfigError::TtlTooLong);
+        assert!(too_long.to_string().contains("too long"));
     }
 
     #[tokio::test]
@@ -1357,5 +1408,30 @@ mod tests {
         let text = format!("{keys:?}");
         assert!(text.contains("ttl"));
         assert!(!text.contains("secret"), "{text}");
+    }
+
+    #[test]
+    fn replay_ignores_unexpected_headers_from_store() {
+        let stored = Stored {
+            fingerprint: "fp".to_string(),
+            state: "done".to_string(),
+            status: Some(200_i32),
+            headers: Some(
+                r#"[["content-type","application/json"],["set-cookie","evil=1"],["location","/ok"]]"#
+                    .to_string(),
+            ),
+            body: Some(b"{}".to_vec()),
+            expired: false,
+            running_for: 0.0_f64,
+            lease_left: 60.0_f64,
+        };
+        let response = stored.replay().unwrap();
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+        assert_eq!(response.headers().get(header::LOCATION).unwrap(), "/ok");
+        assert!(response.headers().get(header::SET_COOKIE).is_none());
+        assert_eq!(response.headers().get(REPLAYED).unwrap(), "true");
     }
 }

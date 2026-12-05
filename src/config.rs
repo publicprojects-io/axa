@@ -216,10 +216,11 @@ pub struct Database {
     pub read_only: bool,
 }
 
-/// A timeout for the routes ending in one path suffix.
+/// A timeout for the route at one path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimeoutOverride {
-    /// The path suffix, such as `/import`.
+    /// The whole path, such as `/api/import`, matched exactly, trailing slashes aside:
+    /// `/import` does not cover `/api/import`. The name is from when it was a suffix.
     pub path_suffix: String,
     /// The timeout, in seconds. `0` turns it off for these routes.
     pub seconds: u64,
@@ -342,46 +343,92 @@ fn redact_userinfo(value: &str) -> String {
     let Some((scheme, rest)) = value.split_once("://") else {
         return value.to_string();
     };
-    let Some(at) = rest.rfind('@') else {
+    let tail_start = rest.find(['?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(tail_start);
+    let Some(at) = authority.rfind('@') else {
         return value.to_string();
     };
-    let (userinfo, host) = rest.split_at(at);
+    let (userinfo, host) = authority.split_at(at);
     match userinfo.split_once(':') {
-        Some((user, _)) => format!("{scheme}://{user}:{REDACTED}{host}"),
-        None => format!("{scheme}://{REDACTED}{host}"),
+        Some((user, _)) => format!("{scheme}://{user}:{REDACTED}{host}{tail}"),
+        None => format!("{scheme}://{REDACTED}{host}{tail}"),
     }
 }
 
-/// Hide the value of any secret-shaped `key=value` pair, as in a URL's query
-/// or a keyword connection string.
+/// Hide the value of any secret-shaped `key=value` pair, as in a URL's query,
+/// a keyword connection string, or a semicolon-delimited ADO.NET connection string.
 fn redact_pairs(value: &str) -> String {
+    let semicolon_delimited = value.contains(';');
     let mut out = String::new();
     let mut rest = value;
-    loop {
-        let end = rest.find(['?', '&', ';', ',', ' ']).unwrap_or(rest.len());
-        let (piece, tail) = rest.split_at(end);
-        match piece.split_once('=') {
-            Some((key, _)) if secret_shaped(key) => {
+    while !rest.is_empty() {
+        let sep_len = rest
+            .find(|c: char| !c.is_ascii_whitespace() && !matches!(c, '?' | '&' | ';' | ','))
+            .unwrap_or(rest.len());
+        let (sep, after_sep) = rest.split_at(sep_len);
+        out.push_str(sep);
+        rest = after_sep;
+        if rest.is_empty() {
+            break;
+        }
+        let tok_end = rest
+            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '?' | '&' | ';' | ','))
+            .unwrap_or(rest.len());
+        let (token, after_tok) = rest.split_at(tok_end);
+        if let Some((key, _)) = token.split_once('=') {
+            if secret_shaped(key) {
                 out.push_str(key);
                 out.push('=');
                 out.push_str(REDACTED);
+                if semicolon_delimited {
+                    let extra_end = after_tok.find(['?', '&', ';']).unwrap_or(after_tok.len());
+                    let (_, tail) = after_tok.split_at(extra_end);
+                    rest = tail;
+                    continue;
+                }
+            } else {
+                out.push_str(token);
             }
-            _ => out.push_str(piece),
+            rest = after_tok;
+            continue;
         }
-        let Some(separator) = tail.chars().next() else {
-            return out;
-        };
-        let Some(after) = tail.strip_prefix(separator) else {
-            return out;
-        };
-        out.push(separator);
-        rest = after;
+        let ws_len = after_tok
+            .find(|c: char| c != ' ' && c != '\t')
+            .unwrap_or(after_tok.len());
+        let (ws, after_ws) = after_tok.split_at(ws_len);
+        if let Some(after_eq) = after_ws.strip_prefix('=') {
+            let rhs_ws_len = after_eq
+                .find(|c: char| c != ' ' && c != '\t')
+                .unwrap_or(after_eq.len());
+            let (rhs_ws, rhs) = after_eq.split_at(rhs_ws_len);
+            let val_end = rhs
+                .find(|c: char| {
+                    (!semicolon_delimited && c.is_ascii_whitespace())
+                        || matches!(c, '?' | '&' | ';' | ',')
+                })
+                .unwrap_or(rhs.len());
+            let (val, tail) = rhs.split_at(val_end);
+            out.push_str(token);
+            out.push_str(ws);
+            out.push('=');
+            out.push_str(rhs_ws);
+            if secret_shaped(token) {
+                out.push_str(REDACTED);
+            } else {
+                out.push_str(val);
+            }
+            rest = tail;
+        } else {
+            out.push_str(token);
+            rest = after_tok;
+        }
     }
+    out
 }
 
 /// `value` as it is safe to print for the setting `name`. A secret-shaped name
 /// hides the whole value. Otherwise a password in a URL, and any secret-shaped
-/// `key=value` pair, are hidden. A quoted value could hold a separator, so one
+/// `key=value` pair, are hidden. A quoted or braced value could hold a separator, so one
 /// that mentions a secret at all is hidden whole.
 ///
 /// # Examples
@@ -398,7 +445,7 @@ fn redact_pairs(value: &str) -> String {
 /// ```
 #[must_use]
 pub fn redact(name: &str, value: &str) -> String {
-    if secret_shaped(name) || (value.contains(['\'', '"']) && secret_shaped(value)) {
+    if secret_shaped(name) || (value.contains(['\'', '"', '{', '}']) && secret_shaped(value)) {
         return REDACTED.to_string();
     }
     redact_pairs(&redact_userinfo(value))
@@ -458,22 +505,33 @@ fn application_name<F: Fn(&str) -> Option<String>>(vars: &Settings<F>, stem: &st
 
 /// A statement timeout or read-only mode works only on Postgres and `MySQL`, so asking
 /// for either with `SQLite` is a problem, rather than a setting silently ignored.
+#[cfg(any(
+    axa_db = "sqlite_sqlx",
+    axa_db = "sqlite_seaorm",
+    axa_db = "sqlite_diesel"
+))]
 fn session_settings_need_postgres_or_mysql<F: Fn(&str) -> Option<String>>(
     vars: &Settings<F>,
     database: &Database,
 ) {
-    let sqlite = cfg!(any(
-        axa_db = "sqlite_sqlx",
-        axa_db = "sqlite_seaorm",
-        axa_db = "sqlite_diesel"
-    ));
-    if sqlite && (database.statement_timeout_ms > 0 || database.read_only) {
+    if database.statement_timeout_ms > 0 || database.read_only {
         vars.problem(
             "DB_STATEMENT_TIMEOUT_MS and DB_READ_ONLY work only with a Postgres or MySQL \
              database"
                 .to_string(),
         );
     }
+}
+
+#[cfg(not(any(
+    axa_db = "sqlite_sqlx",
+    axa_db = "sqlite_seaorm",
+    axa_db = "sqlite_diesel"
+)))]
+fn session_settings_need_postgres_or_mysql<F: Fn(&str) -> Option<String>>(
+    _vars: &Settings<F>,
+    _database: &Database,
+) {
 }
 
 /// Settings `axa` once read under another name, and the name it reads now, or `None`
@@ -810,6 +868,36 @@ fn worker_mode(name: &str) -> Option<WorkerMode> {
     }
 }
 
+/// Decode percent-escapes in a query key or value, returning `None` on malformed `%`
+/// sequences or invalid UTF-8 so security checks fail closed.
+fn decode_query_component(raw: &str) -> Option<String> {
+    if !raw.contains('%') {
+        return Some(raw.to_string());
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0_usize;
+    while let Some(&byte) = bytes.get(index) {
+        if byte == b'%' {
+            let hi = bytes.get(index.checked_add(1)?).copied()?;
+            let lo = bytes.get(index.checked_add(2)?).copied()?;
+            if !(hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit()) {
+                return None;
+            }
+            let hex = [hi, lo];
+            let decoded = std::str::from_utf8(&hex)
+                .ok()
+                .and_then(|s| u8::from_str_radix(s, 16).ok())?;
+            out.push(decoded);
+            index = index.checked_add(3)?;
+        } else {
+            out.push(byte);
+            index = index.checked_add(1)?;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// Whether a connection string keeps its traffic private: it demands TLS, or it goes
 /// no further than this machine. An address that cannot be read, or a database this
 /// does not know, counts as neither, so it fails closed.
@@ -826,39 +914,98 @@ fn stays_private(uri: &str) -> bool {
     {
         return true;
     }
+    // Strip any fragment before parsing authority or query parameters.
+    let uri = uri.split_once('#').map_or(uri, |(before, _)| before);
     let Some((scheme, rest)) = uri.split_once("://") else {
         return false;
     };
-    let demanding: &[&str] = match scheme.to_ascii_lowercase().as_str() {
-        "postgres" | "postgresql" => &["require", "verify-ca", "verify-full"],
-        "mysql" | "mariadb" => &["required", "verify_ca", "verify_identity"],
+    let is_postgres = match scheme.to_ascii_lowercase().as_str() {
+        "postgres" | "postgresql" => true,
+        "mysql" | "mariadb" => false,
         _ => return false,
     };
     let (location, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let mut parsed_params: Vec<(String, String)> = Vec::new();
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let Some((raw_name, raw_value)) = pair.split_once('=') else {
+            continue;
+        };
+        let (Some(name), Some(value)) = (
+            decode_query_component(raw_name),
+            decode_query_component(raw_value),
+        ) else {
+            return false;
+        };
+        parsed_params.push((name, value));
+    }
     // The last of a repeated parameter wins, as it does in the driver.
     let parameter = |names: &[&str]| {
-        query
-            .split('&')
-            .filter_map(|pair| pair.split_once('='))
-            .filter(|(name, _)| names.contains(name))
-            .map(|(_, value)| value)
-            .next_back()
+        parsed_params
+            .iter()
+            .rev()
+            .find(|(name, _)| names.contains(&name.as_str()))
+            .map(|(_, value)| value.as_str())
     };
-    if parameter(&["sslmode", "ssl-mode"])
+    let (ssl_params, demanding): (&[&str], &[&str]) = if is_postgres {
+        (&["sslmode"], &["require", "verify-ca", "verify-full"])
+    } else {
+        (&["ssl-mode"], &["required", "verify_ca", "verify_identity"])
+    };
+    if parameter(ssl_params)
         .is_some_and(|mode| demanding.iter().any(|safe| mode.eq_ignore_ascii_case(safe)))
     {
         return true;
     }
     let authority = location.split('/').next().unwrap_or("");
     let address = authority.rsplit('@').next().unwrap_or("");
-    let host = match address.strip_prefix('[') {
-        Some(bracketed) => bracketed.split(']').next().unwrap_or(""),
-        None => address.split(':').next().unwrap_or(""),
-    };
-    let host = parameter(&["host", "hostaddr"]).unwrap_or(host);
-    host.starts_with('/')
-        || host.starts_with("%2F")
-        || matches!(host, "localhost" | "127.0.0.1" | "::1")
+    if is_postgres {
+        let hostaddr = parameter(&["hostaddr"]).filter(|value| !value.is_empty());
+        let host = parameter(&["host"]).filter(|value| !value.is_empty());
+        if hostaddr.is_some() || host.is_some() {
+            // `hostaddr` always overrides `host` for TCP in libpq/sqlx-postgres; fail
+            // closed if either parameter names a non-local host.
+            let addr_ok = hostaddr.is_none_or(|list| {
+                list.split(',')
+                    .all(|entry| matches!(entry, "127.0.0.1" | "::1"))
+            });
+            let host_ok = host.is_none_or(|list| list.split(',').all(is_local_postgres_host));
+            return addr_ok && host_ok;
+        }
+        // Multi-host Postgres URIs (`host1:5432,host2:5432`) must keep every host local.
+        return !address.is_empty()
+            && address
+                .split(',')
+                .all(|entry| authority_host(entry).is_some_and(is_loopback_host));
+    }
+    // MySQL/MariaDB ignore Postgres `host`/`hostaddr`; only a local authority or a local
+    // Unix `socket` with an empty host stays private.
+    if address.is_empty() {
+        return parameter(&["socket"]).is_some_and(|socket| socket.starts_with('/'));
+    }
+    !address.contains(',') && authority_host(address).is_some_and(is_loopback_host)
+}
+
+/// Extract the host part of a single `host[:port]` or `[ipv6][:port]` authority entry.
+fn authority_host(entry: &str) -> Option<&str> {
+    if let Some(bracketed) = entry.strip_prefix('[') {
+        let (host, tail) = bracketed.split_once(']')?;
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return None;
+        }
+        Some(host)
+    } else {
+        Some(entry.split(':').next().unwrap_or(""))
+    }
+}
+
+/// Whether `host` names this machine over loopback.
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "::1")
+}
+
+/// Whether a Postgres `host` query entry stays on this machine (loopback or Unix socket).
+fn is_local_postgres_host(host: &str) -> bool {
+    host.starts_with('/') || is_loopback_host(host)
 }
 
 /// The connection string. Fail closed: a production service must never fall
@@ -898,23 +1045,36 @@ fn database_uri<F: Fn(&str) -> Option<String>>(
 
 /// The database a development or test build uses when `DB_URL` is unset: one on this
 /// machine, for the database `AppContext::db` holds.
+#[cfg(any(
+    axa_db = "mysql_sqlx",
+    axa_db = "mysql_seaorm",
+    axa_db = "mysql_diesel",
+    axa_db = "mysql_toasty"
+))]
 fn local_database_uri(database: &str, environment: &Environment) -> String {
-    if cfg!(any(
-        axa_db = "mysql_sqlx",
-        axa_db = "mysql_seaorm",
-        axa_db = "mysql_diesel",
-        axa_db = "mysql_toasty"
-    )) {
-        format!("mysql://root@localhost:3306/{database}_{environment}")
-    } else if cfg!(any(
-        axa_db = "sqlite_sqlx",
-        axa_db = "sqlite_seaorm",
-        axa_db = "sqlite_diesel"
-    )) {
-        format!("sqlite://{database}_{environment}.sqlite3?mode=rwc")
-    } else {
-        format!("postgres://postgres:postgres@localhost:5432/{database}_{environment}")
-    }
+    format!("mysql://root@localhost:3306/{database}_{environment}")
+}
+
+#[cfg(any(
+    axa_db = "sqlite_sqlx",
+    axa_db = "sqlite_seaorm",
+    axa_db = "sqlite_diesel"
+))]
+fn local_database_uri(database: &str, environment: &Environment) -> String {
+    format!("sqlite://{database}_{environment}.sqlite3?mode=rwc")
+}
+
+#[cfg(not(any(
+    axa_db = "mysql_sqlx",
+    axa_db = "mysql_seaorm",
+    axa_db = "mysql_diesel",
+    axa_db = "mysql_toasty",
+    axa_db = "sqlite_sqlx",
+    axa_db = "sqlite_seaorm",
+    axa_db = "sqlite_diesel"
+)))]
+fn local_database_uri(database: &str, environment: &Environment) -> String {
+    format!("postgres://postgres:postgres@localhost:5432/{database}_{environment}")
 }
 
 /// The allowed origins. Development serves browser dev servers on other ports,
@@ -1435,22 +1595,29 @@ mod tests {
 
     #[test]
     fn the_local_database_is_the_database_the_context_holds_and_names_no_framework() {
-        let expected = if cfg!(any(
+        #[cfg(any(
             axa_db = "mysql_sqlx",
             axa_db = "mysql_seaorm",
             axa_db = "mysql_diesel",
             axa_db = "mysql_toasty"
-        )) {
-            "mysql://root@localhost:3306/svc_development"
-        } else if cfg!(any(
+        ))]
+        let expected = "mysql://root@localhost:3306/svc_development";
+        #[cfg(any(
             axa_db = "sqlite_sqlx",
             axa_db = "sqlite_seaorm",
             axa_db = "sqlite_diesel"
-        )) {
-            "sqlite://svc_development.sqlite3?mode=rwc"
-        } else {
-            "postgres://postgres:postgres@localhost:5432/svc_development"
-        };
+        ))]
+        let expected = "sqlite://svc_development.sqlite3?mode=rwc";
+        #[cfg(not(any(
+            axa_db = "mysql_sqlx",
+            axa_db = "mysql_seaorm",
+            axa_db = "mysql_diesel",
+            axa_db = "mysql_toasty",
+            axa_db = "sqlite_sqlx",
+            axa_db = "sqlite_seaorm",
+            axa_db = "sqlite_diesel"
+        )))]
+        let expected = "postgres://postgres:postgres@localhost:5432/svc_development";
         let dev = with(&[], &Environment::Development).unwrap();
         assert_eq!(dev.database.uri, expected);
     }
@@ -1471,6 +1638,15 @@ mod tests {
             "postgres://localhost:pw@db.internal/app",
             "postgres://localhost/app?hostaddr=10.0.0.5",
             "postgres://db.internal/app?hostaddr=127.0.0.1&host=db.internal",
+            "postgres://db.internal/app?hostaddr=10.0.0.5&host=localhost",
+            "postgres://localhost:5432,db.internal:5432/app",
+            "postgres://[::1]:5432,db.internal:5432/app",
+            "postgres:///app?host=/var/run/postgresql,db.internal",
+            "postgres://db.internal/app#?sslmode=require",
+            "mysql://me:pw@db.internal/app?host=localhost",
+            "mysql://me:pw@db.internal/app?hostaddr=127.0.0.1",
+            "mysql://me:pw@db.internal/app?sslmode=REQUIRED",
+            "mysql://me:pw@db.internal/app#?ssl-mode=REQUIRED",
             "postgres:///app",
             "not a url",
         ] {
@@ -1668,11 +1844,13 @@ mod tests {
         for uri in [
             "postgres://me:pw@db.internal/app?sslmode=require",
             "postgres://me:pw@db.internal/app?sslmode=VERIFY-FULL",
-            "postgresql://db.internal/app?application_name=x&ssl-mode=verify-ca",
+            "postgresql://db.internal/app?application_name=x&sslmode=verify-ca",
             "postgres://me:pw@localhost:5432/app",
             "postgres://127.0.0.1/app",
             "postgres://[::1]:5432/app",
             "postgres:///app?host=/var/run/postgresql",
+            "postgres:///app?host=%2fvar%2frun%2fpostgresql",
+            "postgres://localhost:5432,127.0.0.1:5433/app",
             "postgres://db.internal/app?hostaddr=127.0.0.1",
         ] {
             assert!(
@@ -1689,6 +1867,8 @@ mod tests {
             "mysql://me:pw@db.internal/app?ssl-mode=verify_identity",
             "mariadb://db.internal/app?ssl-mode=VERIFY_CA",
             "mysql://me:pw@localhost:3306/app",
+            "mysql://me:pw@/app?socket=/var/run/mysqld/mysqld.sock",
+            "mysql://me:pw@/app?socket=%2fvar%2frun%2fmysqld%2fmysqld.sock",
             "sqlite://var/lib/app/data.sqlite3",
             "sqlite::memory:",
             "SQLITE://app.db",
@@ -1704,7 +1884,12 @@ mod tests {
             "mysql://me:pw@db.internal/app?ssl-mode=DISABLED",
             // Postgres's spelling means nothing to MySQL, and MySQL's nothing to Postgres.
             "mysql://me:pw@db.internal/app?sslmode=require",
+            "mysql://me:pw@db.internal/app?socket=/var/run/mysqld/mysqld.sock",
+            "mysql://me:pw@/app?socket=relative.sock",
             "postgres://me:pw@db.internal/app?sslmode=REQUIRED",
+            "postgres://me:pw@db.internal/app?ssl-mode=require",
+            "postgres://me:pw@db.internal/app?sslmode=%zz",
+            "postgres:///app?host=%2fvar%2frun%zz",
             "oracle://me:pw@db.internal/app?sslmode=require",
         ] {
             let error = with(&[("DB_URL", uri)], &Environment::Production).unwrap_err();
@@ -1852,6 +2037,8 @@ mod tests {
         };
         let production = Environment::Production;
         assert!(Config::from_lookup(&production, &defaults, listener).is_err());
+        assert_eq!(listener("CORS_ALLOWED_ORIGINS").as_deref(), Some("*"));
+        assert_eq!(listener("PORT").as_deref(), Some("nope"));
         let config = Config::for_task_from_lookup(&production, &defaults, listener).unwrap();
         assert_eq!(config.server.port, defaults.port);
         assert_eq!(config.http.cors_origins, Vec::<String>::new());
@@ -2368,7 +2555,24 @@ mod tests {
                 "host=h password=pw dbname=db",
                 "host=h password=[redacted] dbname=db",
             ),
+            (
+                "host=h\tpassword=pw\ndbname=db",
+                "host=h\tpassword=[redacted]\ndbname=db",
+            ),
             ("host=h password='a b' dbname=db", REDACTED),
+            (
+                "host=h password = pw dbname=db",
+                "host=h password = [redacted] dbname=db",
+            ),
+            (
+                "Server=db; Pwd = s e c r e t; Database=app",
+                "Server=db; Pwd = [redacted]; Database=app",
+            ),
+            ("Pwd={my;pw}", REDACTED),
+            (
+                "postgres://h/db?email=a@example.com",
+                "postgres://h/db?email=a@example.com",
+            ),
             ("sslmode=require", "sslmode=require"),
         ];
         for (value, want) in cases {
@@ -2595,5 +2799,70 @@ mod tests {
             .to_string();
         assert!(error.contains("DB_URL and DB_URL_FILE"), "{error}");
         assert!(!error.contains("hunter2"), "{error}");
+    }
+
+    #[test]
+    fn for_task_and_authority_host_and_timeout_overrides_settings_work() {
+        let defaults = Defaults {
+            database: "",
+            ..Defaults::default()
+        };
+        let mut cfg = Config::for_task(&Environment::Test, &defaults).unwrap();
+        cfg.server.internal_port = Some(9090);
+        cfg.http.timeout_overrides = vec![TimeoutOverride {
+            path_suffix: "/slow".to_string(),
+            seconds: 120,
+        }];
+        let pairs = cfg.settings();
+        let entry = pairs.iter().find(|(k, _)| *k == "timeout_overrides");
+        assert_eq!(entry.map(|(_, v)| v.as_str()), Some("/slow:120"));
+        let internal = pairs.iter().find(|(k, _)| *k == "INTERNAL_PORT");
+        assert_eq!(internal.map(|(_, v)| v.as_str()), Some("9090"));
+
+        assert_eq!(authority_host("[::1"), None);
+        assert_eq!(authority_host("[::1]junk"), None);
+        assert_eq!(authority_host("[::1]:5432"), Some("::1"));
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+
+    use super::{decode_query_component, redact};
+
+    proptest! {
+        #[test]
+        fn redact_hides_secrets_in_urls_and_keyword_pairs(
+            scheme in "(postgres|postgresql|mysql|redis|https)",
+            user in "[a-zA-Z][a-zA-Z0-9_-]{0,12}",
+            host in "[a-z0-9.-]{1,20}",
+            secret in "[A-Za-z0-9_!%^*]{8,24}",
+        ) {
+            let url = format!("{scheme}://{user}:{secret}@{host}/app?sslmode=require");
+            let url_out = redact("DB_URL", &url);
+            prop_assert!(!url_out.contains(&secret), "{}", url_out);
+
+            let kw = format!("host={host} password = {secret} dbname=app");
+            let kw_out = redact("DB_URL", &kw);
+            prop_assert!(!kw_out.contains(&secret), "{}", kw_out);
+
+            let braced = format!("Server={host};Pwd={{{secret}}};Database=app");
+            let braced_out = redact("DB_URL", &braced);
+            prop_assert!(!braced_out.contains(&secret), "{}", braced_out);
+        }
+
+        #[test]
+        fn decode_query_component_round_trips_safe_ascii_and_rejects_bad_escapes(
+            raw in "[a-zA-Z0-9._~-]{0,32}",
+            bad_hex in "[^0-9a-fA-F]",
+        ) {
+            let decoded = decode_query_component(&raw);
+            prop_assert_eq!(decoded.as_deref(), Some(raw.as_str()));
+            let incomplete = format!("{raw}%a");
+            prop_assert!(decode_query_component(&incomplete).is_none());
+            let invalid = format!("{raw}%{bad_hex}0");
+            prop_assert!(decode_query_component(&invalid).is_none());
+        }
     }
 }

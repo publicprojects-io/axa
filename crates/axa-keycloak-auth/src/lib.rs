@@ -14,7 +14,7 @@
 //! |---|---|
 //! | A public path | Allowed |
 //! | No token, or a bad one | `401` |
-//! | Valid token, policy denies | `403`, with the reason |
+//! | Valid token, policy denies | `403`, with detail `forbidden` (cause in log) |
 //! | Valid token, policy allows | Allowed |
 //!
 //! A refusal is an RFC 9457 problem. A `401`'s `detail` says only `invalid token`. The cause goes to the log at `debug`, because
@@ -122,7 +122,7 @@ pub use abac::{
 };
 pub use guard::{
     Allowed, AuthUser, Guard, GuardConfig, PasetoVerifier, Rejection, bearer_token, derive_action,
-    middleware,
+    middleware, parse_bool,
 };
 pub use keycloak::{KeycloakSettings, KeycloakVerifier, settings_from_lookup};
 pub use tenant::{
@@ -230,7 +230,7 @@ pub fn verifier_from_env(prefix: &str) -> Result<Option<KeycloakVerifier>, Verif
 /// | `<PREFIX>_KEYCLOAK_AUDIENCES` | Accepted audiences, comma-separated. Required |
 /// | `<PREFIX>_KEYCLOAK_ROLE_MAP_FILE` | JSON role map in a file. Wins over `_ROLE_MAP` |
 /// | `<PREFIX>_KEYCLOAK_ROLE_MAP` | JSON role map, `{"<role>": {"<attr>": ["<value>"]}}` |
-/// | `<PREFIX>_KEYCLOAK_REQUIRE_VERIFIED_EMAIL` | `false`, `0`, `no`, or `off` disables the check |
+/// | `<PREFIX>_KEYCLOAK_REQUIRE_VERIFIED_EMAIL` | `parse_bool` flag; default `true` |
 ///
 /// A client role is keyed `"<client>:<role>"`.
 ///

@@ -6,7 +6,7 @@
 //! reports it with its code. Ignored by default:
 //!
 //! ```sh
-//! AXA_TEST_DB_URL=postgres://... cargo test --all-features --test stale_plan -- --ignored --test-threads=1
+//! AXA_TEST_DB_URL=postgres://... cargo test --all-features --test main -- --ignored --test-threads=1 stale_plan::
 //! ```
 
 #![cfg(any(

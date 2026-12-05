@@ -195,20 +195,58 @@ fn session_uri(
     if params.is_empty() {
         return Ok(uri.to_string());
     }
-    let separator = if uri.contains('?') { '&' } else { '?' };
+    let (base, fragment) = uri
+        .split_once('#')
+        .map_or((uri, None), |(b, f)| (b, Some(f)));
+    let separator = if base.contains('?') { '&' } else { '?' };
     let query: Vec<String> = params
         .iter()
         .map(|(name, value)| format!("{name}={}", percent_encode(value)))
         .collect();
-    Ok(format!("{uri}{separator}{}", query.join("&")))
+    match fragment {
+        Some(fragment) => Ok(format!("{base}{separator}{}#{fragment}", query.join("&"))),
+        None => Ok(format!("{base}{separator}{}", query.join("&"))),
+    }
 }
 
-/// Whether the query of `uri` names `name`.
+/// Decode percent-escapes in a parameter name, failing closed (`None`) on invalid `%`.
+fn decode_param_name(raw: &str) -> Option<String> {
+    if !raw.contains('%') {
+        return Some(raw.to_string());
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0_usize;
+    while let Some(&byte) = bytes.get(index) {
+        if byte == b'%' {
+            let hi = bytes.get(index.checked_add(1)?).copied()?;
+            let lo = bytes.get(index.checked_add(2)?).copied()?;
+            if !(hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit()) {
+                return None;
+            }
+            let hex = [hi, lo];
+            let decoded = std::str::from_utf8(&hex)
+                .ok()
+                .and_then(|s| u8::from_str_radix(s, 16).ok())?;
+            out.push(decoded);
+            index = index.checked_add(3)?;
+        } else {
+            out.push(byte);
+            index = index.checked_add(1)?;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Whether the query of `uri` names `name`, treating percent-encoded keys equivalently and
+/// failing closed on malformed `%` escapes.
 fn has_param(uri: &str, name: &str) -> bool {
-    uri.split_once('?').is_some_and(|(_, query)| {
-        query
-            .split('&')
-            .any(|pair| pair.split('=').next() == Some(name))
+    let base = uri.split_once('#').map_or(uri, |(before, _)| before);
+    base.split_once('?').is_some_and(|(_, query)| {
+        query.split('&').any(|pair| {
+            let raw_key = pair.split('=').next().unwrap_or("");
+            decode_param_name(raw_key).is_none_or(|key| key == name)
+        })
     })
 }
 
@@ -389,9 +427,9 @@ fn epoch() -> Instant {
 }
 
 /// Whether `error` is Postgres refusing a statement this connection prepared before a
-/// migration changed what it returns: SQLSTATE `0A000` with "cached plan must not
-/// change result type". Each pooled connection that cached the statement fails so
-/// once, and a fresh connection does not.
+/// migration changed what it returns: SQLSTATE `0A000` from `RevalidateCachedQuery`
+/// (in English: "cached plan must not change result type"). Each pooled connection that
+/// cached the statement fails so once, and a fresh connection does not.
 #[must_use]
 pub fn is_stale_plan(error: &Error) -> bool {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
@@ -399,9 +437,10 @@ pub fn is_stale_plan(error: &Error) -> bool {
         if let Some(postgres) = current.downcast_ref::<tokio_postgres::Error>() {
             return postgres.as_db_error().is_some_and(|error| {
                 error.code().code() == "0A000"
-                    && error
-                        .message()
-                        .contains("cached plan must not change result type")
+                    && (error.routine() == Some("RevalidateCachedQuery")
+                        || error
+                            .message()
+                            .contains("cached plan must not change result type"))
             });
         }
         source = current.source();
@@ -893,6 +932,26 @@ mod tests {
         assert_eq!(
             session_uri(with_options, 0, "", false).unwrap(),
             with_options
+        );
+        // Percent-encoded names must be recognised too, and malformed escapes fail closed.
+        assert!(
+            session_uri(
+                "postgres://db/app?%6fptions=-c%20work_mem%3D64MB",
+                5000,
+                "",
+                false
+            )
+            .is_err()
+        );
+        assert_eq!(
+            session_uri(
+                "postgres://db/app?application%5fname=mine",
+                0,
+                "orders",
+                false
+            )
+            .unwrap(),
+            "postgres://db/app?application%5fname=mine"
         );
         for name in ["has space", "a&b=c", "é", &"a".repeat(64)] {
             assert!(

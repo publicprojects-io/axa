@@ -24,6 +24,15 @@
 //! | `file:///var/lib/service/files` | A directory on local disk, which must exist |
 //! | `memory:` | In memory, for tests |
 //!
+//! The local store needs Unix: elsewhere [`Storage::local`] fails. It opens its
+//! directory once, then opens each name in a key from the directory above it, never
+//! following a symlink, so another account or process that can write there cannot
+//! lead the service outside by putting one in, at any moment. One that can write there
+//! can still change or replace the objects, and can hard link a file it is allowed to
+//! into the directory, so give write access only to what may do that. If the directory
+//! is renamed or made again, the store stays with the one it opened until the service
+//! restarts.
+//!
 //! S3 credentials, region, and endpoint come from the environment, as
 //! [`AmazonS3Builder::from_env`] reads them: `AWS_ACCESS_KEY_ID`,
 //! `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_ENDPOINT` for an S3-compatible store, and
@@ -32,7 +41,9 @@
 //!
 //! # TLS
 //!
-//! S3 is reached over rustls with ring, as the other axa crates reach their servers.
+//! S3 is reached over rustls with ring, as the other axa crates reach their servers, or,
+//! with the `post-quantum-cryptography` feature, with aws-lc-rs, which offers the hybrid
+//! `X25519MLKEM768` first. Where this section says ring, read aws-lc-rs with the feature.
 //! `reqwest` then needs rustls's process-wide provider installed before it builds a
 //! client: [`Storage::from_url`] installs ring's when none is, and a service that builds
 //! its own [`AmazonS3`] for [`Storage::s3`] calls [`install_ring_provider`] first. A
@@ -60,15 +71,19 @@ use std::{fmt, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 pub use object_store;
+#[cfg(unix)]
+use object_store::local::LocalFileSystem;
 use object_store::{
-    ClientConfigKey, ObjectStore, ObjectStoreExt, PutPayload,
+    ClientConfigKey, GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutPayload,
     aws::{AmazonS3, AmazonS3Builder, AmazonS3ConfigKey},
-    local::LocalFileSystem,
     memory::InMemory,
     path::Path,
     prefix::PrefixStore,
     signer::{Method, Signer},
 };
+
+#[cfg(unix)]
+mod local;
 
 /// The longest key, in bytes, which S3 also allows.
 pub const MAX_KEY_BYTES: usize = 1024;
@@ -149,6 +164,7 @@ impl Key {
             && key
                 .split('/')
                 .all(|segment| !matches!(segment, "" | "." | ".."))
+            && !key.contains('%')
             && Path::parse(&key).is_ok_and(|path| path.as_ref() == key);
         if good {
             Ok(Self(key))
@@ -185,23 +201,42 @@ pub struct Meta {
 }
 
 /// Install ring as rustls's process-wide crypto provider, unless one is installed, so
-/// that the S3 client can be built: see [TLS](crate#tls). Safe to call more than once.
+/// that the S3 client can be built: see [TLS](crate#tls). With the
+/// `post-quantum-cryptography` feature it installs aws-lc-rs instead. Safe to call more
+/// than once.
 pub fn install_ring_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         // Another thread may install one first, which is as good.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        #[cfg(feature = "post-quantum-cryptography")]
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        #[cfg(not(feature = "post-quantum-cryptography"))]
+        let provider = rustls::crypto::ring::default_provider();
+        let _ = provider.install_default();
     }
 }
 
-/// Refuse an S3 store reached over plain `http`, by its endpoint or `allow_http`.
+/// Refuse an S3 store reached over plain `http`, by either endpoint setting or `allow_http`.
 fn refuse_plain_http(builder: &AmazonS3Builder) -> Result<(), Error> {
-    let endpoint = builder
-        .get_config_value(&AmazonS3ConfigKey::Endpoint)
-        .unwrap_or(String::new());
+    for key in [AmazonS3ConfigKey::Endpoint, AmazonS3ConfigKey::S3Endpoint] {
+        if let Some(endpoint) = builder.get_config_value(&key)
+            && !endpoint.is_empty()
+            && !endpoint.to_ascii_lowercase().starts_with("https://")
+        {
+            return Err(Error::Refused("S3 must be reached over https"));
+        }
+    }
+    // `object_store` treats `1`, `true`, `on`, `yes`, and `y` as true. Fail closed on
+    // any non-empty value that is not an explicit false.
     let allow_http = builder
         .get_config_value(&AmazonS3ConfigKey::Client(ClientConfigKey::AllowHttp))
-        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
-    if allow_http || endpoint.to_ascii_lowercase().starts_with("http://") {
+        .filter(|value| !value.trim().is_empty())
+        .is_some_and(|value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no" | "n"
+            )
+        });
+    if allow_http {
         Err(Error::Refused("S3 must be reached over https"))
     } else {
         Ok(())
@@ -220,6 +255,10 @@ struct S3Signer {
 pub struct Storage {
     store: Arc<dyn ObjectStore>,
     signer: Option<S3Signer>,
+    /// The local store's directory, which reads and writes go through in place of
+    /// `store`.
+    #[cfg(unix)]
+    local: Option<local::Root>,
     kind: &'static str,
 }
 
@@ -266,9 +305,10 @@ impl Storage {
         } else {
             Some(Key::new(prefix).map_err(|_| Error::Url)?)
         };
-        let builder = AmazonS3Builder::from_env().with_bucket_name(bucket);
+        let mut builder = AmazonS3Builder::from_env().with_bucket_name(bucket);
         if production {
             refuse_plain_http(&builder)?;
+            builder = builder.with_allow_http(false);
         }
         install_ring_provider();
         Ok(Self::s3(builder.build()?, prefix.as_ref()))
@@ -280,21 +320,41 @@ impl Storage {
         Self {
             store: Arc::new(InMemory::new()),
             signer: None,
+            #[cfg(unix)]
+            local: None,
             kind: "memory",
         }
     }
 
-    /// A store in the directory `dir` on local disk, which must exist.
+    /// A store in the directory `dir` on local disk, which must exist: see
+    /// [Stores](crate#stores).
     ///
     /// # Errors
     ///
     /// Fails with [`Error::Store`] when the directory cannot be used.
+    #[cfg(unix)]
     pub fn local(dir: impl AsRef<std::path::Path>) -> Result<Self, Error> {
+        let dir = std::fs::canonicalize(dir.as_ref()).map_err(local::failed)?;
         Ok(Self {
-            store: Arc::new(LocalFileSystem::new_with_prefix(dir)?),
+            store: Arc::new(LocalFileSystem::new_with_prefix(&dir)?),
             signer: None,
+            local: Some(local::Root::open(&dir)?),
             kind: "local",
         })
+    }
+
+    /// The local store needs Unix, to open files without following a symlink: see
+    /// [Stores](crate#stores).
+    ///
+    /// # Errors
+    ///
+    /// Always fails with [`Error::Store`].
+    #[cfg(not(unix))]
+    pub fn local(_dir: impl AsRef<std::path::Path>) -> Result<Self, Error> {
+        Err(Error::Store(object_store::Error::Generic {
+            store: "local",
+            source: "the local store needs Unix".into(),
+        }))
     }
 
     /// A store on `s3`, built as the service chooses, keeping its objects under `prefix`
@@ -313,12 +373,16 @@ impl Storage {
         Self {
             store,
             signer: Some(S3Signer { s3, prefix }),
+            #[cfg(unix)]
+            local: None,
             kind: "s3",
         }
     }
 
     /// The `object_store` store underneath, for what this crate does not cover, such as
-    /// listing or multipart uploads. Its paths are not checked as a [`Key`] is.
+    /// listing or multipart uploads. Its paths are not checked as a [`Key`] is, and on
+    /// the local store it follows symlinks, so use it there only on a directory that
+    /// nothing else can write.
     #[must_use]
     pub fn store(&self) -> &Arc<dyn ObjectStore> {
         &self.store
@@ -328,8 +392,13 @@ impl Storage {
     ///
     /// # Errors
     ///
-    /// Fails with [`Error::Store`] when the store refuses or cannot be reached.
+    /// Fails with [`Error::Store`] when the store refuses or cannot be reached, or with
+    /// [`Error::BadKey`] if a symlink lies along the local path.
     pub async fn put(&self, key: &Key, bytes: Bytes) -> Result<(), Error> {
+        #[cfg(unix)]
+        if let Some(local) = &self.local {
+            return local.put(key, bytes).await;
+        }
         self.store.put(&key.path(), PutPayload::from(bytes)).await?;
         Ok(())
     }
@@ -339,28 +408,59 @@ impl Storage {
     ///
     /// # Errors
     ///
-    /// Fails with [`Error::TooLarge`] for an object over the limit, and with
+    /// Fails with [`Error::TooLarge`] for an object over the limit, with
+    /// [`Error::BadKey`] if a symlink lies along the local path, and with
     /// [`Error::Store`] when the store refuses or cannot be reached.
     pub async fn get_limited(&self, key: &Key, max_bytes: u64) -> Result<Option<Bytes>, Error> {
-        let result = match self.store.get(&key.path()).await {
+        #[cfg(unix)]
+        if let Some(local) = &self.local {
+            return local.get_limited(key, max_bytes).await;
+        }
+        let path = key.path();
+        let options = max_bytes
+            .checked_add(1)
+            .map_or_else(GetOptions::default, |end| GetOptions {
+                range: Some(GetRange::Bounded(0..end)),
+                ..GetOptions::default()
+            });
+        let result = match self.store.get_opts(&path, options).await {
             Ok(result) => result,
             Err(object_store::Error::NotFound { .. }) => return Ok(None),
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                // Stores may reject `Bounded(0..end)` on a 0-byte file.
+                return match self.store.head(&path).await {
+                    Ok(meta) if meta.size == 0 => Ok(Some(Bytes::new())),
+                    Ok(meta) if meta.size > max_bytes => Err(Error::TooLarge { size: meta.size }),
+                    Err(object_store::Error::NotFound { .. }) => Ok(None),
+                    _ => Err(error.into()),
+                };
+            }
         };
-        if result.meta.size > max_bytes {
+        let total_size = result.meta.size;
+        if total_size > max_bytes {
+            return Err(Error::TooLarge { size: total_size });
+        }
+        let bytes = result.bytes().await?;
+        let actual = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if actual > max_bytes {
             return Err(Error::TooLarge {
-                size: result.meta.size,
+                size: total_size.max(actual),
             });
         }
-        Ok(Some(result.bytes().await?))
+        Ok(Some(bytes))
     }
 
     /// The size and time of `key`, or `None` when there is no such object.
     ///
     /// # Errors
     ///
-    /// Fails with [`Error::Store`] when the store refuses or cannot be reached.
+    /// Fails with [`Error::BadKey`] if a symlink lies along the local path, and with
+    /// [`Error::Store`] when the store refuses or cannot be reached.
     pub async fn head(&self, key: &Key) -> Result<Option<Meta>, Error> {
+        #[cfg(unix)]
+        if let Some(local) = &self.local {
+            return local.head(key).await;
+        }
         match self.store.head(&key.path()).await {
             Ok(meta) => Ok(Some(Meta {
                 size: meta.size,
@@ -375,8 +475,13 @@ impl Storage {
     ///
     /// # Errors
     ///
-    /// Fails with [`Error::Store`] when the store refuses or cannot be reached.
+    /// Fails with [`Error::BadKey`] if a symlink lies along the local path, and with
+    /// [`Error::Store`] when the store refuses or cannot be reached.
     pub async fn delete(&self, key: &Key) -> Result<(), Error> {
+        #[cfg(unix)]
+        if let Some(local) = &self.local {
+            return local.delete(key).await;
+        }
         match self.store.delete(&key.path()).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(error) => Err(error.into()),
@@ -414,7 +519,9 @@ impl Storage {
         let path = if signer.prefix.as_ref().is_empty() {
             key.path()
         } else {
-            Path::from(format!("{}/{}", signer.prefix, key.as_str()))
+            // Both `signer.prefix` and `key.path()` are already encoded `Path`s;
+            // `Path::parse` joins them without percent-encoding `%` a second time.
+            Path::parse(format!("{}/{}", signer.prefix, key.path())).map_err(|_| Error::BadKey)?
         };
         Ok(signer
             .s3
@@ -436,6 +543,7 @@ mod tests {
             "a/b/c.d",
             "x..y",
             ".hidden",
+            "org~1",
             &"k".repeat(MAX_KEY_BYTES),
         ] {
             assert_eq!(Key::new(good).unwrap().as_str(), good);
@@ -453,6 +561,8 @@ mod tests {
             "a//b",
             "a\\b",
             "..\\a",
+            "%2e%2e",
+            "a%2fb",
             "a\nb",
             "a\u{0}b",
             &"k".repeat(MAX_KEY_BYTES + 1),
@@ -486,6 +596,13 @@ mod tests {
             .with_bucket_name("b")
             .with_endpoint("http://minio.internal:9000");
         assert!(matches!(refuse_plain_http(&plain), Err(Error::Refused(_))));
+        let plain_s3 = AmazonS3Builder::new()
+            .with_bucket_name("b")
+            .with_config(AmazonS3ConfigKey::S3Endpoint, "http://minio.internal:9000");
+        assert!(matches!(
+            refuse_plain_http(&plain_s3),
+            Err(Error::Refused(_))
+        ));
         let allowed = AmazonS3Builder::new()
             .with_bucket_name("b")
             .with_allow_http(true);
@@ -493,6 +610,16 @@ mod tests {
             refuse_plain_http(&allowed),
             Err(Error::Refused(_))
         ));
+        for truthy in ["1", "yes", "on", "y", "TRUE"] {
+            let allowed = AmazonS3Builder::new().with_bucket_name("b").with_config(
+                AmazonS3ConfigKey::Client(ClientConfigKey::AllowHttp),
+                truthy,
+            );
+            assert!(
+                matches!(refuse_plain_http(&allowed), Err(Error::Refused(_))),
+                "{truthy}"
+            );
+        }
         let tls = AmazonS3Builder::new()
             .with_bucket_name("b")
             .with_endpoint("https://minio.internal:9000");
@@ -536,5 +663,62 @@ mod tests {
         assert!(store.to_string().starts_with("the store: "), "{store}");
         assert!(store.source().is_some());
         assert_eq!(Key::new("a/b").unwrap().to_string(), "a/b");
+    }
+
+    #[tokio::test]
+    async fn presigned_url_does_not_double_encode_prefix() {
+        install_ring_provider();
+        let s3 = AmazonS3Builder::new()
+            .with_bucket_name("files")
+            .with_region("us-east-1")
+            .with_access_key_id("AKIAIOSFODNN7EXAMPLE")
+            .with_secret_access_key("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+            .build()
+            .unwrap();
+        let prefix = Key::new("org~1").unwrap();
+        let key = Key::new("doc.txt").unwrap();
+        let storage = Storage::s3(s3, Some(&prefix));
+        let url = storage
+            .presigned_get(&key, Duration::from_secs(60))
+            .await
+            .unwrap();
+        // `Path::from("org~1")` stores `org%7E1`, which S3 URL-encodes once to `org%257E1`
+        // (matching `PrefixStore`). Running `Path::from` a second time would produce
+        // `org%25257E1` and sign a different object key than `put`/`get_limited`.
+        assert!(!url.contains("%25257E"), "prefix was double-encoded: {url}");
+        assert!(url.contains("/org%257E1/doc.txt"), "{url}");
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use object_store::path::Path;
+    use proptest::prelude::*;
+
+    use super::{Key, MAX_KEY_BYTES};
+
+    proptest! {
+        #[test]
+        fn accepted_keys_match_object_store_path_and_block_escapes(raw in "\\PC{0,80}") {
+            if let Ok(key) = Key::new(raw.clone()) {
+                let s = key.as_str();
+                prop_assert!(!s.is_empty() && s.len() <= MAX_KEY_BYTES);
+                prop_assert!(!s.contains(['\\', '%']));
+                prop_assert!(!s.chars().any(char::is_control));
+                prop_assert!(s.split('/').all(|seg| !matches!(seg, "" | "." | "..")));
+                let parsed = Path::parse(s).ok();
+                prop_assert_eq!(parsed.as_ref().map(Path::as_ref), Some(s));
+            }
+        }
+
+        #[test]
+        fn safe_segments_produce_valid_keys(
+            segments in prop::collection::vec("[a-zA-Z0-9._~-]{1,16}", 1..=5),
+        ) {
+            prop_assume!(segments.iter().all(|s| s != "." && s != ".."));
+            let raw = segments.join("/");
+            let key = Key::new(raw.clone()).unwrap();
+            prop_assert_eq!(key.as_str(), raw.as_str());
+        }
     }
 }

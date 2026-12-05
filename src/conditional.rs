@@ -109,6 +109,9 @@ use crate::{Error, Result, error::ErrorDetail};
 /// The largest body [`etag`] hashes, in bytes. A larger one passes through untagged.
 pub const MAX_BODY: usize = 8 * 1024 * 1024;
 
+/// [`MAX_BODY`] as `u64`, checked against `http_body::SizeHint::exact`.
+const MAX_BODY_U64: u64 = 8 * 1024 * 1024;
+
 /// What describes a body, which a `304` has none of. Everything else stays, as a
 /// header that would have been on the `200` still says what it said.
 const CONTENT_HEADERS: [HeaderName; 8] = [
@@ -377,12 +380,13 @@ fn should_tag(response: &Response) -> bool {
     response.status() == StatusCode::OK
         && !response.headers().contains_key(header::ETAG)
         && !response.headers().contains_key(header::CONTENT_ENCODING)
+        && !response.headers().contains_key(header::SET_COOKIE)
         && !is_no_store(response.headers())
         && response
             .body()
             .size_hint()
             .exact()
-            .is_some_and(|size| size > 0 && size <= u64::try_from(MAX_BODY).unwrap_or(u64::MAX))
+            .is_some_and(|size| size > 0 && size <= MAX_BODY_U64)
 }
 
 /// Give a `GET`'s `200` a weak `ETag` from a hash of its body.
@@ -595,5 +599,46 @@ mod tests {
         assert_eq!(digest(b"a"), digest(b"a"));
         assert_ne!(digest(b"a"), digest(b"b"));
         assert!(digest(b"abc").starts_with("3-"));
+    }
+
+    #[test]
+    fn a_response_setting_a_cookie_is_never_tagged() {
+        let mut response = Response::new(Body::from("hello"));
+        assert!(should_tag(&response));
+        response
+            .headers_mut()
+            .insert(header::SET_COOKIE, value("session=secret"));
+        assert!(!should_tag(&response));
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use axum::http::HeaderValue;
+    use proptest::prelude::*;
+
+    use super::{ETag, holds, strong_match, weak_match};
+
+    proptest! {
+        #[test]
+        fn etag_matching_respects_weak_vs_strong_rfc9110(
+            opaque in "[a-zA-Z0-9._-]{1,24}",
+            decoy in "[a-zA-Z0-9._-]{1,24}",
+        ) {
+            prop_assume!(opaque != decoy);
+            let strong = ETag::strong(&opaque).unwrap();
+            let weak = ETag::weak(&opaque).unwrap();
+            let strong_header = HeaderValue::from_str(&format!("\"{decoy}\", \"{opaque}\"")).unwrap();
+            let weak_header = HeaderValue::from_str(&format!("\"{decoy}\", W/\"{opaque}\"")).unwrap();
+            let star = HeaderValue::from_static("*");
+
+            prop_assert!(holds(&[&strong_header], strong.parsed(), strong_match));
+            prop_assert!(!holds(&[&weak_header], strong.parsed(), strong_match));
+            prop_assert!(!holds(&[&strong_header], weak.parsed(), strong_match));
+            prop_assert!(holds(&[&weak_header], weak.parsed(), weak_match));
+            prop_assert!(holds(&[&weak_header], strong.parsed(), weak_match));
+            prop_assert!(holds(&[&star], strong.parsed(), strong_match));
+            prop_assert!(holds(&[&star], weak.parsed(), weak_match));
+        }
     }
 }

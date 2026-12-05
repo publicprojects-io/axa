@@ -32,8 +32,9 @@
 //! [`Builder::allow_hosts`] limits where it may go at all, and [`Builder::allow_nets`]
 //! lets it reach private ranges a service does mean to reach.
 //!
-//! TLS is rustls on ring, which [`Builder::build`] installs as the process's provider
-//! unless the service installed one first. Certificates are checked against the
+//! TLS is rustls on ring, or on aws-lc-rs with the `post-quantum-cryptography` feature,
+//! which offers the hybrid `X25519MLKEM768` first. [`Builder::build`] installs it as the
+//! process's provider unless the service installed one first. Certificates are checked against the
 //! system's trust store, so a container image needs its CA certificates.
 
 use std::{
@@ -119,11 +120,27 @@ pub struct Net {
 
 impl Net {
     /// The range of `address` and the `prefix` bits after it, or `None` when the prefix
-    /// is longer than the address.
+    /// is longer than the address. An IPv4-mapped IPv6 range (`::ffff:a.b.c.d/96..=128`)
+    /// is canonicalised to IPv4 so [`Net::contains`] matches addresses in its own range.
     #[must_use]
     pub fn new(address: IpAddr, prefix: u8) -> Option<Self> {
-        let bits = if address.is_ipv4() { 32 } else { 128 };
-        (prefix <= bits).then_some(Self { address, prefix })
+        match address {
+            IpAddr::V4(_) => (prefix <= 32).then_some(Self { address, prefix }),
+            IpAddr::V6(v6) => {
+                if prefix > 128 {
+                    return None;
+                }
+                if let Some(v4) = v6.to_ipv4_mapped()
+                    && let Some(v4_prefix) = prefix.checked_sub(96)
+                {
+                    return Some(Self {
+                        address: IpAddr::V4(v4),
+                        prefix: v4_prefix,
+                    });
+                }
+                Some(Self { address, prefix })
+            }
+        }
     }
 
     /// Whether `address` is in the range. An IPv4 address inside IPv6 counts as IPv4.
@@ -227,6 +244,12 @@ fn is_public_v6(address: Ipv6Addr) -> bool {
             return is_public_v4(Ipv4Addr::new(a, b, c, d));
         }
         return false;
+    }
+    // ISATAP (RFC 5214) embeds an IPv4 address in the lower 32 bits after ::[0200:]5efe:.
+    if segments[4] & 0xfdff == 0 && segments[5] == 0x5efe {
+        let [a, b] = segments[6].to_be_bytes();
+        let [c, d] = segments[7].to_be_bytes();
+        return is_public_v4(Ipv4Addr::new(a, b, c, d));
     }
     match segments[0] {
         // IETF protocol assignments and Teredo, 2001::/23, which can hide any IPv4
@@ -354,9 +377,13 @@ impl Builder {
     /// is written there, without brackets. Every address is still checked.
     #[must_use]
     pub fn allow_hosts<S: Into<String>>(mut self, hosts: impl IntoIterator<Item = S>) -> Self {
-        let hosts = hosts
-            .into_iter()
-            .map(|host| host.into().trim_end_matches('.').to_ascii_lowercase());
+        let hosts = hosts.into_iter().map(|host| {
+            host.into()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.')
+                .to_ascii_lowercase()
+        });
         self.hosts = Some(hosts.collect());
         self
     }
@@ -428,11 +455,17 @@ impl Builder {
                 None => attempt.follow(),
             }
         });
-        // reqwest takes the process's rustls provider and has none of its own. Ring,
-        // unless the service installed another first, which `install_default` keeps.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // reqwest takes the process's rustls provider and has none of its own. Ring, or
+        // aws-lc-rs with `post-quantum-cryptography`, unless the service installed
+        // another first, which `install_default` keeps.
+        #[cfg(feature = "post-quantum-cryptography")]
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        #[cfg(not(feature = "post-quantum-cryptography"))]
+        let provider = rustls::crypto::ring::default_provider();
+        let _ = provider.install_default();
         let mut inner = reqwest::Client::builder()
             .no_proxy()
+            .referer(false)
             .dns_resolver(Arc::new(Resolver(policy.clone())))
             .redirect(redirect)
             .https_only(policy.https_only)
@@ -905,9 +938,11 @@ mod properties {
             let mapped = IpAddr::V6(address.to_ipv6_mapped());
             let nat64 = IpAddr::V6(Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, high, low));
             let six_to_four = IpAddr::V6(Ipv6Addr::new(0x2002, high, low, 0, 0, 0, 0, 1));
+            let isatap = IpAddr::V6(Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0x5efe, high, low));
             prop_assert_eq!(is_public(mapped), want);
             prop_assert_eq!(is_public(nat64), want);
             prop_assert_eq!(is_public(six_to_four), want);
+            prop_assert_eq!(is_public(isatap), want);
         }
 
         #[test]
@@ -918,8 +953,40 @@ mod properties {
                 || (first == 0x2001 && (second < 0x0200 || second == 0x0db8))
                 || first == 0x2002
                 || (first == 0x3fff && second < 0x1000);
-            prop_assume!(first != 0x2002 && address.to_ipv4_mapped().is_none());
+            prop_assume!(
+                first != 0x2002
+                    && address.to_ipv4_mapped().is_none()
+                    && !(segments[4] & 0xfdff == 0 && segments[5] == 0x5efe)
+            );
             prop_assert_eq!(is_public(IpAddr::V6(address)), !special);
         }
+    }
+
+    #[test]
+    fn isatap_ipv6_and_bracketed_allow_hosts_are_handled() {
+        assert!(!is_public("2000::5efe:127.0.0.1".parse().unwrap()));
+        assert!(!is_public(
+            "2001:470::200:5efe:169.254.169.254".parse().unwrap()
+        ));
+        assert!(is_public("2000::5efe:1.1.1.1".parse().unwrap()));
+
+        let client = crate::Client::builder()
+            .allow_hosts(["[2606:4700::1]"])
+            .build()
+            .unwrap();
+        assert!(
+            client
+                .policy
+                .check(&"https://[2606:4700::1]/".parse().unwrap())
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn an_ipv4_mapped_ipv6_net_matches_its_own_range() {
+        let net: Net = "::ffff:10.0.0.0/104".parse().unwrap();
+        assert!(net.contains("10.0.0.1".parse().unwrap()));
+        assert!(net.contains("::ffff:10.0.0.1".parse().unwrap()));
+        assert!(!net.contains("11.0.0.1".parse().unwrap()));
     }
 }

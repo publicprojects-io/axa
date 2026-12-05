@@ -9,8 +9,28 @@ mod conditional;
 mod constraint_errors;
 mod idempotency;
 mod maud_policy;
+mod metadata_sync;
 mod minijinja_policy;
 mod other_databases;
+#[cfg(all(
+    feature = "queue",
+    any(
+        feature = "postgres-sqlx",
+        not(any(
+            feature = "postgres-seaorm",
+            feature = "postgres-diesel",
+            feature = "postgres-toasty",
+            feature = "mysql-sqlx",
+            feature = "mysql-seaorm",
+            feature = "mysql-diesel",
+            feature = "mysql-toasty",
+            feature = "sqlite-sqlx",
+            feature = "sqlite-seaorm",
+            feature = "sqlite-diesel",
+        ))
+    )
+))]
+mod queue;
 mod ratelimit;
 mod request_tracking;
 mod row_security;

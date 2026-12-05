@@ -29,6 +29,8 @@ tracing-opentelemetry = "0.34"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 
 [dev-dependencies]
+# To name the provider of the test's own `https` collector.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 axum = "0.8"
 opentelemetry-proto = { version = "0.33", default-features = false, features = [
   "gen-tonic",

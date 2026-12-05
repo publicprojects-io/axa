@@ -145,10 +145,15 @@ fn tenant_of(parts: &Parts) -> Result<Tenant, TenantRejection> {
         // An audit line, as the guard writes for its own refusals. The subject is the
         // caller's id, and the attribute's values are not written, as they came from
         // the token.
+        let client = parts
+            .extensions
+            .get::<std::net::IpAddr>()
+            .map(ToString::to_string);
         tracing::warn!(
             status = 403_i32,
             subject = allowed.claims.sub.as_str(),
             reason = "no_tenant",
+            client = client.as_deref(),
             "auth_refused",
         );
     }
@@ -210,12 +215,23 @@ impl fmt::Debug for SuspendedCheck {
 /// ```
 ///
 /// A request with no tenant, as on a public path, passes on, for the handler's
-/// [`Tenant`] to refuse as it would.
+/// [`Tenant`] to refuse as it would. Mounting this middleware without [`crate::middleware`]
+/// fails closed with `500` so a misordered layer stack never skips suspension checks.
 pub async fn refuse_suspended(
     State(check): State<SuspendedCheck>,
     request: Request,
     next: Next,
 ) -> Response {
+    if request.extensions().get::<Arc<Guard>>().is_none()
+        && request.extensions().get::<Allowed>().is_none()
+    {
+        tracing::error!("refuse_suspended used on a route without the Keycloak middleware");
+        return problem_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal server error",
+            "internal_server_error",
+        );
+    }
     if let Ok(tenant) = Tenant::from_extensions(request.extensions())
         && check.is_suspended(&tenant)
     {
@@ -223,11 +239,16 @@ pub async fn refuse_suspended(
             .extensions()
             .get::<Allowed>()
             .map(|allowed| allowed.claims.sub.clone());
+        let client = request
+            .extensions()
+            .get::<std::net::IpAddr>()
+            .map(ToString::to_string);
         tracing::warn!(
             status = 403_i32,
             subject = subject.as_deref(),
             tenant = tenant.as_str(),
             reason = "tenant_suspended",
+            client = client.as_deref(),
             "auth_refused",
         );
         return problem_response(StatusCode::FORBIDDEN, "forbidden", "tenant_suspended");

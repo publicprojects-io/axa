@@ -452,6 +452,7 @@ Each feature adds dependencies. Here's the impact of each:
 | `ratelimit` | axa-request-rate-limit | |
 | `versioning` | axa-accepts-version-negotiation | |
 | `upload` | tempfile | Bounded multipart uploads, files in temporary files |
+| `post-quantum-cryptography` | aws-lc-rs, aws-lc-sys | Hybrid TLS key exchange; builds AWS-LC, so needs a C compiler. Not for sqlx connections, or SQL Server below `Encrypt=strict` |
 | `zstd` | zstd, zstd-sys | Zstd compression and decompression; builds the C zstd library, so needs a C compiler |
 | `webhooks` | axa-webhooks, hmac, ed25519-dalek | Standard Webhooks signing and verifying |
 | `http-client` | axa-http-client, reqwest | Outbound requests that cannot reach private addresses |

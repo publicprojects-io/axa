@@ -209,16 +209,20 @@ impl CommandFactory for Cli {
     }
 }
 
+fn stop_to_clap(stop: Stop) -> clap::Error {
+    match stop {
+        Stop::Clap(error) => error,
+        Stop::Refused(message) => Cli::command().error(ErrorKind::InvalidValue, message),
+    }
+}
+
 impl Parser for Cli {
     fn parse() -> Self {
         read_or_exit(Self::command())
     }
 
     fn try_parse() -> std::result::Result<Self, clap::Error> {
-        read(Self::command()).map_err(|stop| match stop {
-            Stop::Clap(error) => error,
-            Stop::Refused(message) => Self::command().error(ErrorKind::InvalidValue, message),
-        })
+        read(Self::command()).map_err(stop_to_clap)
     }
 }
 
@@ -449,6 +453,13 @@ pub async fn health_with(config: &Config, ready: bool, port: Option<u16>) -> Res
 /// Fails when the server cannot be reached within `timeout`, or answers other than
 /// `2xx`.
 pub async fn probe(binding: &str, port: u16, path: &str, timeout: Duration) -> Result<()> {
+    if !path.starts_with('/')
+        || path
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte == b' ')
+    {
+        return Err(Error::string("health probe path is invalid"));
+    }
     let host = match binding.parse::<IpAddr>() {
         Ok(IpAddr::V4(ip)) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST).to_string(),
         Ok(IpAddr::V6(ip)) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST).to_string(),
@@ -532,22 +543,39 @@ mod tests {
             &Defaults::default(),
             true,
             Some(port),
-            |name| (name == "SERVER_BINDING").then(|| "127.0.0.1".to_string()),
+            |name| (name == "BINDING").then(|| "127.0.0.1".to_string()),
         )
         .await
         .unwrap_err();
         assert!(error.to_string().contains(&port.to_string()), "{error}");
-        assert!(
-            health_from(
-                &Environment::Test,
-                &Defaults::default(),
-                false,
-                None,
-                |name| { (name == "SERVER_PORT").then(|| "not a port".to_string()) }
-            )
-            .await
-            .is_err()
-        );
+        let bad = health_from(
+            &Environment::Production,
+            &Defaults::default(),
+            false,
+            None,
+            |name| match name {
+                "PORT" => Some("not a port".to_string()),
+                "DB_URL" => Some("postgres://localhost/app".to_string()),
+                _ => None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(bad.to_string().contains("PORT"), "{bad}");
+    }
+
+    #[tokio::test]
+    async fn probe_refuses_paths_with_control_characters_or_spaces() {
+        for bad in [
+            "/_health/live\r\nX-Injected: 1",
+            "/_health/live HTTP/1.1",
+            "no-slash",
+        ] {
+            let error = probe("127.0.0.1", 1241, bad, Duration::from_secs(1))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("invalid"), "{bad}: {error}");
+        }
     }
 
     #[test]
@@ -576,19 +604,15 @@ mod tests {
             "--binding",
             "0.0.0.0",
         ]);
-        let Command::Start {
-            worker,
-            all,
-            binding,
-            port,
-        } = cli.command
-        else {
-            panic!("expected start");
-        };
-        assert!(!worker);
-        assert!(all);
-        assert_eq!(binding.as_deref(), Some("0.0.0.0"));
-        assert_eq!(port, Some(9000));
+        assert!(matches!(
+            cli.command,
+            Command::Start {
+                worker: false,
+                all: true,
+                binding: Some(ref b),
+                port: Some(9000),
+            } if b == "0.0.0.0"
+        ));
     }
 
     #[test]
@@ -623,11 +647,13 @@ mod tests {
     #[test]
     fn task_takes_a_name_and_parameters() {
         let cli = parse(&["svc", "task", "seed", "a:1", "b:2"]);
-        let Command::Task { name, params } = cli.command else {
-            panic!("expected task");
-        };
-        assert_eq!(name.as_deref(), Some("seed"));
-        assert_eq!(params, ["a:1", "b:2"]);
+        assert!(matches!(
+            cli.command,
+            Command::Task {
+                name: Some(ref n),
+                ref params,
+            } if n == "seed" && params == &["a:1", "b:2"]
+        ));
     }
 
     #[test]
@@ -638,18 +664,20 @@ mod tests {
 
     #[test]
     fn health_takes_ready_and_a_port() {
-        let Command::Health { ready, port } = parse(&["svc", "health"]).command else {
-            panic!("expected health");
-        };
-        assert!(!ready);
-        assert_eq!(port, None);
-        let Command::Health { ready, port } =
-            parse(&["svc", "health", "--ready", "--port", "9000"]).command
-        else {
-            panic!("expected health");
-        };
-        assert!(ready);
-        assert_eq!(port, Some(9000));
+        assert!(matches!(
+            parse(&["svc", "health"]).command,
+            Command::Health {
+                ready: false,
+                port: None
+            }
+        ));
+        assert!(matches!(
+            parse(&["svc", "health", "--ready", "--port", "9000"]).command,
+            Command::Health {
+                ready: true,
+                port: Some(9000)
+            }
+        ));
     }
 
     /// A server on a local port that answers each connection with `answer`.
@@ -914,10 +942,10 @@ mod tests {
             Environment::Production,
             Some("true"),
         );
-        let Err(Stop::Refused(message)) = refused else {
-            panic!("{refused:?}");
-        };
-        assert!(message.contains(DESTROY_DATA_VAR), "{message}");
+        assert!(matches!(
+            refused,
+            Err(Stop::Refused(ref message)) if message.contains(DESTROY_DATA_VAR)
+        ));
         assert!(matches!(
             read(&["svc", "db", "truncate"], Environment::Test, None),
             Err(Stop::Refused(_))
@@ -940,15 +968,16 @@ mod tests {
         let cli = read(&["svc", "start"], Environment::Production, None).unwrap();
         assert!(matches!(cli.command, Command::Start { .. }));
 
-        let Err(Stop::Clap(error)) = read(&["svc", "nope"], Environment::Test, None) else {
-            panic!("a bad argument is clap's to answer");
-        };
-        assert_eq!(error.kind(), ErrorKind::InvalidSubcommand);
-        let Err(Stop::Clap(version)) = read(&["svc", "--version"], Environment::Test, None) else {
-            panic!("--version is clap's to answer");
-        };
-        assert_eq!(version.kind(), ErrorKind::DisplayVersion);
-        assert_eq!(version.to_string(), "svc 1.0.0\n");
+        assert!(matches!(
+            read(&["svc", "nope"], Environment::Test, None),
+            Err(Stop::Clap(ref error)) if error.kind() == ErrorKind::InvalidSubcommand
+        ));
+        assert!(matches!(
+            read(&["svc", "--version"], Environment::Test, None),
+            Err(Stop::Clap(ref version))
+                if version.kind() == ErrorKind::DisplayVersion
+                    && version.to_string() == "svc 1.0.0\n"
+        ));
     }
 
     #[tokio::test]
@@ -1084,5 +1113,28 @@ mod tests {
                 "{name} in {asked:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn command_for_update_config_check_and_ipv6_unspecified_probe_work() {
+        let update = Cli::command_for_update();
+        assert_eq!(update.get_name(), env!("CARGO_PKG_NAME"));
+
+        let defaults = Defaults {
+            database: "",
+            ..Defaults::default()
+        };
+        let cli = parse(&["svc", "start"]);
+        assert!(cli.config(&Environment::Test, &defaults).is_ok());
+        assert!(check(&Environment::Test, &defaults).is_ok());
+
+        // `::` maps to IPv6 loopback (`::1`) and fails quickly on an unused port.
+        assert!(
+            probe("::", 1, crate::health::LIVE, Duration::from_millis(50))
+                .await
+                .is_err()
+        );
+        let refused = stop_to_clap(Stop::Refused("not allowed".to_string()));
+        assert_eq!(refused.kind(), ErrorKind::InvalidValue);
     }
 }

@@ -124,9 +124,9 @@ pub struct SigningKey(Signing);
 
 #[derive(Clone)]
 enum Signing {
-    /// The secret, for the key receivers verify with, and the HMAC made from it once,
-    /// where a secret that HMAC refuses is found, so signing cannot fail.
-    Hmac(Vec<u8>, Hmac<Sha256>),
+    /// The HMAC made from the secret once, where a secret that HMAC refuses is found,
+    /// so signing cannot fail.
+    Hmac(Hmac<Sha256>),
     Ed25519(ed25519_dalek::SigningKey),
 }
 
@@ -147,7 +147,7 @@ impl FromStr for SigningKey {
         if let Some(rest) = text.strip_prefix(HMAC_PREFIX) {
             let secret = hmac_key(rest)?;
             let mac = Hmac::<Sha256>::new_from_slice(&secret).map_err(|_| KeyError::Length)?;
-            return Ok(Self(Signing::Hmac(secret, mac)));
+            return Ok(Self(Signing::Hmac(mac)));
         }
         let rest = text
             .strip_prefix(SECRET_KEY_PREFIX)
@@ -176,7 +176,7 @@ impl SigningKey {
     #[must_use]
     pub fn verifying_key(&self) -> VerifyingKey {
         VerifyingKey(match &self.0 {
-            Signing::Hmac(secret, _) => Verifying::Hmac(secret.clone()),
+            Signing::Hmac(mac) => Verifying::Hmac(mac.clone()),
             Signing::Ed25519(key) => Verifying::Ed25519(key.verifying_key()),
         })
     }
@@ -197,7 +197,7 @@ impl SigningKey {
     /// This key's signature of `content`, as it is listed in the header.
     fn sign(&self, content: &[u8]) -> String {
         match &self.0 {
-            Signing::Hmac(_, mac) => {
+            Signing::Hmac(mac) => {
                 let signature = mac.clone().chain_update(content).finalize().into_bytes();
                 format!("v1,{}", STANDARD.encode(signature))
             }
@@ -215,7 +215,7 @@ pub struct VerifyingKey(Verifying);
 
 #[derive(Clone)]
 enum Verifying {
-    Hmac(Vec<u8>),
+    Hmac(Hmac<Sha256>),
     Ed25519(ed25519_dalek::VerifyingKey),
 }
 
@@ -234,7 +234,9 @@ impl FromStr for VerifyingKey {
     fn from_str(text: &str) -> Result<Self, KeyError> {
         let text = text.trim();
         if let Some(rest) = text.strip_prefix(HMAC_PREFIX) {
-            return Ok(Self(Verifying::Hmac(hmac_key(rest)?)));
+            let secret = hmac_key(rest)?;
+            let mac = Hmac::<Sha256>::new_from_slice(&secret).map_err(|_| KeyError::Length)?;
+            return Ok(Self(Verifying::Hmac(mac)));
         }
         let rest = text
             .strip_prefix(PUBLIC_KEY_PREFIX)
@@ -250,8 +252,11 @@ impl VerifyingKey {
     /// HMAC is compared in constant time.
     fn verifies(&self, version: &str, signature: &[u8], content: &[u8]) -> bool {
         match (&self.0, version) {
-            (Verifying::Hmac(secret), "v1") => Hmac::<Sha256>::new_from_slice(secret)
-                .is_ok_and(|mac| mac.chain_update(content).verify_slice(signature).is_ok()),
+            (Verifying::Hmac(mac), "v1") => mac
+                .clone()
+                .chain_update(content)
+                .verify_slice(signature)
+                .is_ok(),
             (Verifying::Ed25519(key), "v1a") => ed25519_dalek::Signature::from_slice(signature)
                 .is_ok_and(|signature| key.verify_strict(content, &signature).is_ok()),
             _ => false,
@@ -266,9 +271,13 @@ fn content(id: &str, timestamp: u64, body: &[u8]) -> Vec<u8> {
     content
 }
 
-/// Whether `id` may name a delivery: 1 to 256 bytes of visible ASCII.
+/// Whether `id` may name a delivery: 1 to 256 bytes of visible ASCII without `.`, which
+/// separates the id, timestamp, and body in the signed text.
 fn is_id(id: &str) -> bool {
-    (1..=MAX_ID_BYTES).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_graphic())
+    (1..=MAX_ID_BYTES).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b'.')
 }
 
 /// Seconds since the Unix epoch.
@@ -486,30 +495,23 @@ impl Verifier {
         self.verify_at(headers, body, now())
     }
 
-    /// Verify the delivery in `headers` of `body`, as at `now`, in Unix seconds.
-    ///
-    /// # Errors
-    ///
-    /// Refuses every delivery when it has no key. Otherwise refuses a missing or
-    /// malformed header, a timestamp further from `now` than the
-    /// tolerance, and a delivery where no signature listed, of up to
-    /// [`MAX_SIGNATURES`], is one of this verifier's keys'. A signature of a version it
-    /// does not know is passed over, as Standard Webhooks says.
-    pub fn verify_at(
+    /// Validate the headers, delivery id, timestamp window, and signature list before
+    /// reading the request body.
+    fn check_headers_at<'a>(
         &self,
-        headers: &HeaderMap,
-        body: &[u8],
+        headers: &'a HeaderMap,
         now: u64,
-    ) -> Result<Delivery, Refusal> {
+    ) -> Result<(&'a str, u64, Vec<&'a str>), Refusal> {
         if self.keys.is_empty() {
             return Err(Refusal::NoKey);
         }
         let header = |name: &'static str| {
-            headers
-                .get(name)
-                .ok_or(Refusal::MissingHeader(name))?
-                .to_str()
-                .map_err(|_| Refusal::MalformedHeader(name))
+            let mut values = headers.get_all(name).iter();
+            let first = values.next().ok_or(Refusal::MissingHeader(name))?;
+            if values.next().is_some() {
+                return Err(Refusal::MalformedHeader(name));
+            }
+            first.to_str().map_err(|_| Refusal::MalformedHeader(name))
         };
         let id = header(ID_HEADER)?;
         if !is_id(id) {
@@ -529,6 +531,25 @@ impl Verifier {
         if listed.is_empty() || listed.len() > MAX_SIGNATURES {
             return Err(Refusal::MalformedHeader(SIGNATURE_HEADER));
         }
+        Ok((id, timestamp, listed))
+    }
+
+    /// Verify the delivery in `headers` of `body`, as at `now`, in Unix seconds.
+    ///
+    /// # Errors
+    ///
+    /// Refuses every delivery when it has no key. Otherwise refuses a missing or
+    /// malformed header, a timestamp further from `now` than the
+    /// tolerance, and a delivery where no signature listed, of up to
+    /// [`MAX_SIGNATURES`], is one of this verifier's keys'. A signature of a version it
+    /// does not know is passed over, as Standard Webhooks says.
+    pub fn verify_at(
+        &self,
+        headers: &HeaderMap,
+        body: &[u8],
+        now: u64,
+    ) -> Result<Delivery, Refusal> {
+        let (id, timestamp, listed) = self.check_headers_at(headers, now)?;
         let content = content(id, timestamp, body);
         let verified = listed.iter().any(|entry| {
             let Some((version, encoded)) = entry.split_once(',') else {
@@ -573,11 +594,27 @@ where
     async fn from_request(request: Request, state: &S) -> Result<Self, Response> {
         let verifier = Verifier::from_ref(state);
         let headers = request.headers().clone();
+        let verified_at = now();
+        // Reject missing keys, malformed headers, and stale timestamps before buffering
+        // the request body.
+        verifier
+            .check_headers_at(&headers, verified_at)
+            .map_err(IntoResponse::into_response)?;
         let body = Bytes::from_request(request, state)
             .await
-            .map_err(IntoResponse::into_response)?;
+            .map_err(|rejection| {
+                let response = rejection.into_response();
+                if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    Problem::new(StatusCode::PAYLOAD_TOO_LARGE)
+                        .with_detail("the webhook body is too large")
+                        .with_extension("code", "webhook_body_too_large".into())
+                        .into_response()
+                } else {
+                    response
+                }
+            })?;
         let delivery = verifier
-            .verify(&headers, &body)
+            .verify_at(&headers, &body, verified_at)
             .map_err(IntoResponse::into_response)?;
         Ok(Self { delivery, body })
     }
@@ -896,6 +933,35 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn an_oversized_body_is_a_413_problem() {
+        let verifier = Verifier::new(key(SECRET).verifying_key());
+        let headers = Signer::new(key(SECRET))
+            .headers_now("msg_big", b"12345678")
+            .unwrap();
+        let router = Router::new()
+            .route(
+                "/hook",
+                post(|_verified: Verified| async { StatusCode::OK }),
+            )
+            .layer(axum::extract::DefaultBodyLimit::max(4))
+            .with_state(verifier);
+        let mut request = axum::http::Request::post("/hook")
+            .body(Body::from("12345678"))
+            .unwrap();
+        *request.headers_mut() = headers;
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(
+            body.contains(r#""code":"webhook_body_too_large""#),
+            "{body}"
+        );
+    }
+
     #[test]
     fn a_verifier_without_keys_refuses_every_delivery() {
         let verifier = Verifier::without_keys();
@@ -945,7 +1011,7 @@ mod properties {
     }
 
     fn id() -> impl Strategy<Value = String> {
-        "[!-~]{1,64}"
+        "[!--/-~]{1,64}"
     }
 
     proptest! {
@@ -1074,5 +1140,22 @@ mod properties {
         assert!(texts.iter().all(|text| !text.is_empty()));
         assert!(texts[5].contains(ID_HEADER));
         assert!(texts[6].contains(SIGNATURE_HEADER));
+    }
+
+    #[test]
+    fn dotted_ids_and_duplicate_headers_are_refused() {
+        let key: SigningKey = SECRET.parse().unwrap();
+        let signer = Signer::new(key.clone());
+        assert_eq!(
+            signer.headers("evt.1700000000", 1_000, b"body"),
+            Err(SignError::InvalidId)
+        );
+        let mut headers = signer.headers("msg_1", 1_000, b"body").unwrap();
+        let verifier = Verifier::new(key.verifying_key());
+        headers.append(ID_HEADER, HeaderValue::from_static("msg_2"));
+        assert_eq!(
+            verifier.verify_at(&headers, b"body", 1_000),
+            Err(Refusal::MalformedHeader(ID_HEADER))
+        );
     }
 }

@@ -29,6 +29,7 @@ curl localhost:1241/_health/ready
 ```text
 service-template/
 ├── Cargo.toml              # axa, axum, serde, and tokio; strict lints
+├── deny.toml               # cargo-deny policy for advisories, licenses, bans, sources
 ├── src/
 │   ├── main.rs             # Settings, logger, and server
 │   └── routes.rs           # The service's routes
@@ -71,7 +72,7 @@ Turn on a database feature, such as `postgres-sqlx`, name the database in `src/m
 and pass the pool where `main` passes `()`:
 
 ```toml
-axa = { version = "0.14", features = ["postgres-sqlx"] }
+axa = { version = "0.24", features = ["postgres-sqlx"] }
 ```
 
 ```rust,ignore

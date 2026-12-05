@@ -70,13 +70,15 @@
 //! does: `into_make_service_with_connect_info`.
 
 use std::{
+    collections::VecDeque,
     fmt,
     marker::PhantomData,
+    sync::{Arc, Mutex, PoisonError},
     task::{Context, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use axum_session::DatabasePool;
+use axum_session::{DatabasePool, IdGenerator};
 pub use axum_session::{
     Key, ReadOnlySession, SameSite, Session, SessionConfig, SessionError, SessionLayer,
     SessionMode, SessionNullPool, SessionStore,
@@ -122,6 +124,29 @@ pub enum Error {
     Store(#[from] SessionError),
 }
 
+const MAX_FRESH_IDS: usize = 16_384;
+
+#[derive(Clone, Default)]
+struct FreshIdGenerator(Arc<Mutex<VecDeque<String>>>);
+
+impl fmt::Debug for FreshIdGenerator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FreshIdGenerator").finish()
+    }
+}
+
+impl IdGenerator for FreshIdGenerator {
+    fn generate(&self) -> String {
+        let id = Uuid::new_v4().to_string();
+        let mut fresh = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        while fresh.len() >= MAX_FRESH_IDS {
+            fresh.pop_front();
+        }
+        fresh.push_back(id.clone());
+        id
+    }
+}
+
 /// How a service's sessions behave.
 #[derive(Clone)]
 pub struct SessionOptions {
@@ -135,8 +160,13 @@ pub struct SessionOptions {
     create_table: bool,
     signing_key: Option<Key>,
     database_key: Option<Key>,
+    fresh_ids: Arc<Mutex<VecDeque<String>>>,
 }
 
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "fresh_ids is internal cookie tracking, not configuration"
+)]
 impl fmt::Debug for SessionOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Whether the keys are there, and never what they are.
@@ -174,7 +204,9 @@ impl SessionOptions {
     pub fn production(signing_key: &[u8], database_key: &[u8]) -> Result<Self, Error> {
         let signing = key("signing", signing_key)?;
         let database = key("database", database_key)?;
-        if signing_key == database_key {
+        // The keys, not the bytes given: `Key` keeps the first 64, so longer inputs
+        // that differ only after them are one key. `Key` compares in constant time.
+        if signing == database {
             return Err(Error::SameKey);
         }
         Ok(Self {
@@ -200,6 +232,7 @@ impl SessionOptions {
             create_table: true,
             signing_key: None,
             database_key: None,
+            fresh_ids: Arc::default(),
         }
     }
 
@@ -279,9 +312,12 @@ impl SessionOptions {
             .with_secure(self.secure)
             .with_http_only(true)
             .with_cookie_same_site(SameSite::Lax)
-            .with_hashed_ip(false);
+            .with_hashed_ip(false)
+            .with_ip_and_user_agent(false);
         if !self.store_every_visitor {
-            config = config.with_mode(SessionMode::OptIn);
+            config = config
+                .with_mode(SessionMode::OptIn)
+                .with_id_generator(FreshIdGenerator(Arc::clone(&self.fresh_ids)));
         }
         if let Some(key) = &self.signing_key {
             config = config.with_key(key.clone());
@@ -353,13 +389,19 @@ where
         .is_some_and(|token| same_text(&token, submitted))
 }
 
-/// Compare without stopping at the first difference, so timing shows nothing.
+/// Compare in time that depends only on `a`'s length.
 fn same_text(a: &str, b: &str) -> bool {
-    a.len() == b.len()
-        && a.bytes()
-            .zip(b.bytes())
-            .fold(0_u8, |seen, (x, y)| seen | (x ^ y))
-            == 0
+    same_bytes(a.as_bytes(), b.as_bytes())
+}
+
+/// Compare in time that depends only on `expected`'s length.
+fn same_bytes(expected: &[u8], sent: &[u8]) -> bool {
+    let mut diff = u8::from(expected.len() != sent.len());
+    for (index, &byte) in expected.iter().enumerate() {
+        let other = sent.get(index).copied().unwrap_or(0_u8);
+        diff |= byte ^ other;
+    }
+    std::hint::black_box(diff) == 0
 }
 
 /// A store over `client`.
@@ -412,7 +454,8 @@ pub fn postgres_table_sql(table_name: &str) -> String {
 }
 
 /// The layer that gives handlers a [`Session`], ending each at the options'
-/// [`SessionOptions::sign_in_lifetime`] after [`sign_in`].
+/// [`SessionOptions::sign_in_lifetime`] after [`sign_in`], and keeping anonymous
+/// visitors from persisting a session via unsigned `store` cookies in opt-in mode.
 #[must_use]
 pub fn layer<T>(
     store: SessionStore<T>,
@@ -423,6 +466,8 @@ where
 {
     let deadline = SignInDeadline {
         lifetime_ms: u64::try_from(options.sign_in_lifetime.as_millis()).unwrap_or(u64::MAX),
+        store_every_visitor: options.store_every_visitor,
+        fresh_ids: Arc::clone(&options.fresh_ids),
         pool: PhantomData,
     };
     Stack::new(deadline, SessionLayer::new(store))
@@ -432,6 +477,8 @@ where
 /// inside the session layer, before the handler.
 pub struct SignInDeadline<T> {
     lifetime_ms: u64,
+    store_every_visitor: bool,
+    fresh_ids: Arc<Mutex<VecDeque<String>>>,
     pool: PhantomData<fn() -> T>,
 }
 
@@ -439,11 +486,17 @@ impl<T> Clone for SignInDeadline<T> {
     fn clone(&self) -> Self {
         Self {
             lifetime_ms: self.lifetime_ms,
+            store_every_visitor: self.store_every_visitor,
+            fresh_ids: Arc::clone(&self.fresh_ids),
             pool: PhantomData,
         }
     }
 }
 
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "SES-13: show the lifetime and nothing else"
+)]
 impl<T> fmt::Debug for SignInDeadline<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SignInDeadline")
@@ -500,15 +553,48 @@ where
     }
 
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
-        if let Some(session) = request.extensions().get::<Session<T>>()
-            && let Some(at) = session.get::<u64>(SIGNED_IN_KEY)
-            // A session signed in at a later time than now has no age, so it is invalid.
-            && now_ms()
-                .checked_sub(at)
-                .is_none_or(|age| age >= self.deadline.lifetime_ms)
-        {
-            session.clear();
-            session.destroy();
+        // Allow small multi-replica clock skew (30s) without invalidating freshly
+        // signed-in sessions, while still rejecting timestamps far in the future.
+        const CLOCK_SKEW_TOLERANCE_MS: u64 = 30_000;
+        if let Some(session) = request.extensions().get::<Session<T>>() {
+            if !self.deadline.store_every_visitor {
+                let id = session.get_session_id();
+                let was_fresh = {
+                    let mut fresh = self
+                        .deadline
+                        .fresh_ids
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    fresh
+                        .iter()
+                        .position(|entry| entry == &id)
+                        .and_then(|idx| fresh.remove(idx))
+                        .is_some()
+                };
+                if was_fresh
+                    && session.get::<u64>(SIGNED_IN_KEY).is_none()
+                    && session.get::<String>(CSRF_KEY).is_none()
+                {
+                    session.set_store(false);
+                }
+            }
+            if let Some(at) = session.get::<u64>(SIGNED_IN_KEY) {
+                let now = now_ms();
+                let expired = match now.checked_sub(at) {
+                    Some(age) => age >= self.deadline.lifetime_ms,
+                    None => at
+                        .checked_sub(now)
+                        .is_none_or(|ahead| ahead > CLOCK_SKEW_TOLERANCE_MS),
+                };
+                if expired {
+                    // Wipe data, stop persisting the expired session, and rotate its id
+                    // without setting `destroy`, so a `POST /login` handler arriving with an
+                    // expired cookie can call `sign_in(&session)` and establish a fresh one.
+                    session.clear();
+                    session.set_store(false);
+                    session.renew();
+                }
+            }
         }
         self.inner.call(request)
     }
@@ -531,6 +617,8 @@ mod tests {
         use tower::Layer as _;
         let deadline = super::SignInDeadline::<super::SessionNullPool> {
             lifetime_ms: 90_000,
+            store_every_visitor: false,
+            fresh_ids: std::sync::Arc::default(),
             pool: std::marker::PhantomData,
         };
         assert_eq!(

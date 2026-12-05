@@ -35,6 +35,15 @@ async fn round_trip(storage: &Storage) {
         Some(&b"twelve bytes"[..]),
         "an object of exactly the limit is read"
     );
+    let empty_key = Key::new("empty.bin").unwrap();
+    storage.put(&empty_key, Bytes::new()).await.unwrap();
+    assert_eq!(
+        storage.get_limited(&empty_key, 0).await.unwrap().as_deref(),
+        Some(&b""[..]),
+        "a zero-byte object fits within limit 0"
+    );
+    storage.delete(&empty_key).await.unwrap();
+    assert!(matches!(Key::new("a%20b"), Err(Error::BadKey)));
     storage.put(&key, Bytes::from_static(b"two")).await.unwrap();
     assert_eq!(
         storage.head(&key).await.unwrap().unwrap().size,
@@ -55,6 +64,7 @@ async fn the_memory_store_reads_and_writes() {
     round_trip(&Storage::from_url("memory:", false).unwrap()).await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn the_local_store_reads_and_writes_inside_its_directory() {
     let dir = tempfile::tempdir().unwrap();
@@ -72,6 +82,193 @@ async fn the_local_store_reads_and_writes_inside_its_directory() {
         1,
         "and nowhere beside it"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_local_store_refuses_symlinks_inside_its_directory() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("files");
+    std::fs::create_dir(&root).unwrap();
+    let outside = dir.path().join("outside.txt");
+    std::fs::write(&outside, b"secret").unwrap();
+    let outside_dir = dir.path().join("outside_dir");
+    std::fs::create_dir(&outside_dir).unwrap();
+    std::fs::write(outside_dir.join("note.txt"), b"secret").unwrap();
+
+    symlink(&outside, root.join("leak.txt")).unwrap();
+    symlink(&outside_dir, root.join("sub")).unwrap();
+
+    let storage = Storage::local(&root).unwrap();
+    for bad in [
+        Key::new("leak.txt").unwrap(),
+        Key::new("sub/note.txt").unwrap(),
+        Key::new("sub/new.txt").unwrap(),
+    ] {
+        assert!(
+            matches!(storage.get_limited(&bad, 100).await, Err(Error::BadKey)),
+            "get_limited {bad:?}"
+        );
+        assert!(
+            matches!(storage.head(&bad).await, Err(Error::BadKey)),
+            "head {bad:?}"
+        );
+        assert!(
+            matches!(
+                storage.put(&bad, Bytes::from_static(b"x")).await,
+                Err(Error::BadKey)
+            ),
+            "put {bad:?}"
+        );
+        assert!(
+            matches!(storage.delete(&bad).await, Err(Error::BadKey)),
+            "delete {bad:?}"
+        );
+    }
+    assert_eq!(std::fs::read(&outside).unwrap(), b"secret");
+    assert!(!outside_dir.join("new.txt").exists());
+}
+
+/// STO-4: a directory that another writer swaps for a symlink, again and again, while
+/// the store works in it, never leads a read or a write outside.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_local_store_stays_inside_while_a_directory_is_swapped_for_a_symlink() {
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("files");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    let outside = dir.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("note.txt"), b"secret").unwrap();
+    std::fs::write(outside.join("keep.txt"), b"secret").unwrap();
+    let storage = Storage::local(&root).unwrap();
+
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let swapper = std::thread::spawn({
+        let (stop, sub, aside) = (stop.clone(), root.join("sub"), root.join("aside"));
+        let link = dir.path().join("link");
+        let outside = outside.clone();
+        move || {
+            while !stop.load(Ordering::Relaxed) {
+                symlink(&outside, &link).unwrap();
+                // The store may make `sub` anew between these, so a rename may fail.
+                let _ = std::fs::rename(&sub, &aside);
+                let _ = std::fs::rename(&link, &sub);
+                std::thread::yield_now();
+                let _ = std::fs::remove_file(&sub);
+                let _ = std::fs::remove_file(&link);
+                let _ = std::fs::rename(&aside, &sub);
+                let _ = std::fs::remove_dir_all(&aside);
+            }
+        }
+    });
+
+    let note = Key::new("sub/note.txt").unwrap();
+    let new = Key::new("sub/new.txt").unwrap();
+    let keep = Key::new("sub/keep.txt").unwrap();
+    let mut leaked = false;
+    for _ in 0..3000_u32 {
+        // Each may fail while the link is there; none may reach through it.
+        let _ = storage.put(&new, Bytes::from_static(b"x")).await;
+        let _ = storage.put(&note, Bytes::from_static(b"x")).await;
+        let read = storage.get_limited(&note, 100).await;
+        leaked |= matches!(&read, Ok(Some(bytes)) if bytes.as_ref() == b"secret");
+        leaked |= matches!(storage.head(&keep).await, Ok(Some(meta)) if meta.size == 6);
+        let _ = storage.delete(&keep).await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    swapper.join().unwrap();
+
+    assert!(!leaked, "read through the symlink");
+    assert_eq!(std::fs::read(outside.join("note.txt")).unwrap(), b"secret");
+    assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"secret");
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 2, "written");
+}
+
+/// STO-4: the directory is opened once, so a symlink later put in its place is not
+/// followed.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_local_store_keeps_to_the_directory_it_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("files");
+    std::fs::create_dir(&root).unwrap();
+    let outside = dir.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let storage = Storage::local(&root).unwrap();
+
+    let moved = dir.path().join("moved");
+    std::fs::rename(&root, &moved).unwrap();
+    std::os::unix::fs::symlink(&outside, &root).unwrap();
+
+    let key = Key::new("a/b.txt").unwrap();
+    storage.put(&key, Bytes::from_static(b"x")).await.unwrap();
+    assert!(moved.join("a/b.txt").is_file());
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+/// STO-4: the local store does what `object_store` did with the same names, so files
+/// written before it still read, and what is not a file is not read as one.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_local_store_keeps_object_stores_names_and_reads_only_files() {
+    use axa_storage_with_apache_arrow_and_aws::object_store::{
+        ObjectStoreExt, PutPayload, path::Path,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::local(dir.path()).unwrap();
+    let key = Key::new("a#b/c*d é.txt").unwrap();
+    storage
+        .store()
+        .put(&Path::from(key.as_str()), PutPayload::from_static(b"old"))
+        .await
+        .unwrap();
+    assert_eq!(
+        storage.get_limited(&key, 10).await.unwrap().as_deref(),
+        Some(&b"old"[..])
+    );
+    storage.put(&key, Bytes::from_static(b"new")).await.unwrap();
+    let read = storage
+        .store()
+        .get(&Path::from(key.as_str()))
+        .await
+        .unwrap();
+    assert_eq!(&read.bytes().await.unwrap()[..], b"new");
+
+    // A directory is no object, to read or to write over, and no staged file is left.
+    let directory = Key::new("a#b").unwrap();
+    assert_eq!(storage.get_limited(&directory, 10).await.unwrap(), None);
+    assert_eq!(storage.head(&directory).await.unwrap(), None);
+    assert!(matches!(
+        storage.put(&directory, Bytes::from_static(b"x")).await,
+        Err(Error::Store(_))
+    ));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+    // Nor is anything under a file.
+    storage
+        .put(&Key::new("file").unwrap(), Bytes::from_static(b"x"))
+        .await
+        .unwrap();
+    let under = Key::new("file/x").unwrap();
+    assert!(matches!(
+        storage.get_limited(&under, 10).await,
+        Err(Error::Store(_))
+    ));
+    assert!(matches!(storage.head(&under).await, Err(Error::Store(_))));
+
+    // A socket is not a file.
+    let _socket = std::os::unix::net::UnixListener::bind(dir.path().join("socket")).unwrap();
+    assert!(matches!(
+        storage.get_limited(&Key::new("socket").unwrap(), 10).await,
+        Err(Error::Store(_))
+    ));
 }
 
 #[tokio::test]

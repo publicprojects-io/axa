@@ -296,32 +296,27 @@ fn quote_all<S: AsRef<str>>(names: &[S]) -> Result<Vec<String>, sqlx::Error> {
         .collect()
 }
 
-/// Run `statements` in order on one connection with foreign key checks off,
-/// then turn them back on, whether or not a statement failed. A connection
-/// whose checks could not be turned back on is closed rather than returned to
-/// the pool.
+/// Run `statements` in order on a detached connection with foreign key checks off.
+/// Detaching before mutating session state guarantees cancellation can never return a
+/// connection with `FOREIGN_KEY_CHECKS = 0` to the pool.
 async fn without_foreign_key_checks(
     pool: &MySqlPool,
     statements: Vec<String>,
 ) -> Result<(), sqlx::Error> {
-    let mut conn = pool.acquire().await?;
+    let mut conn = pool.acquire().await?.detach();
     sqlx::query("SET FOREIGN_KEY_CHECKS = 0")
-        .execute(&mut *conn)
+        .execute(&mut conn)
         .await?;
     let mut result = Ok(());
     for sql in statements {
-        if let Err(error) = sqlx::query(AssertSqlSafe(sql)).execute(&mut *conn).await {
+        if let Err(error) = sqlx::query(AssertSqlSafe(sql)).execute(&mut conn).await {
             result = Err(error);
             break;
         }
     }
-    if let Err(error) = sqlx::query("SET FOREIGN_KEY_CHECKS = 1")
-        .execute(&mut *conn)
-        .await
-    {
-        drop(conn.detach());
-        return result.and(Err(error));
-    }
+    let _ = sqlx::query("SET FOREIGN_KEY_CHECKS = 1")
+        .execute(&mut conn)
+        .await;
     result
 }
 

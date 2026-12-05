@@ -31,6 +31,14 @@ let link = storage.presigned_get(&key, std::time::Duration::from_mins(5)).await?
 | `file:///var/lib/service/files` | A directory on local disk, which must exist | Yes |
 | `memory:` | In memory, for tests | Refused |
 
+The local store needs Unix: elsewhere it fails to open. It opens its directory once, then
+opens each name in a key from the directory above it, never following a symlink, so
+another account or process that can write there cannot lead the service outside by
+putting one in, at any moment. One that can write there can still change or replace the
+objects, and can hard link a file it is allowed to into the directory, so give write
+access only to what may do that. If the directory is renamed or made again, restart the
+service. The raw `store()` follows symlinks.
+
 ## Keys
 
 A `Key` names every object, and refuses an empty key or segment, `.` and `..`, a leading

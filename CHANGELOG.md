@@ -5,6 +5,121 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `post-quantum-cryptography` feature, off by default: `axa::tls::install_provider`
+  installs aws-lc-rs in place of ring, and TLS 1.3 connections that take the process's
+  provider offer the hybrid `X25519MLKEM768` first (SRV-23). `axa-http-client`,
+  `axa-storage-with-apache-arrow-and-aws`, `axa-postgres-diesel`, `axa-mysql-diesel`,
+  and `axa-redis-cache` have a feature of the same name. Connections through sqlx stay
+  classical, and so does SQL Server unless it is reached with `Encrypt=strict`. See
+  `help/post-quantum-cryptography`.
+- Parameterized `AppContext<D = Db>` and introduced `PingDb` in `axa::context` so
+  services can hold an explicit database pool type without feature-unification
+  conflicts while keeping existing `AppContext` signatures unchanged.
+
+### Changed
+
+- Upgrading, `axa-transactional-outbox`: `erase` fails with the new `Refused::InFlight`,
+  writing nothing, while the event is being published, so that it no longer reports
+  success while a publisher holds the payload (OBX-42). To upgrade:
+  - Run `SETUP_STATEMENTS` again. They add `axa_outbox_owed.sending_since`, and
+    `SETUP_STATEMENTS` is now `[&str; 37]`.
+  - Handle `Refused::InFlight` where you erase, and in any exhaustive match on `Refused`.
+  - In a relay loop of your own, call `Outbox::publishing` before each publish.
+  - Relays of an earlier version set no mark, so an erasure waits for their publishes
+    only once all of them are replaced.
+- Upgrading, the job queues: a job lost with its worker, by a crash or a stop that cut
+  it off, now waits in `needs_review` rather than being queued again or failed (WRK-45).
+  To upgrade:
+  - For each worker whose work may safely be done again, even while a lost run still
+    goes on, return `true` from `BackgroundWorker::safe_to_repeat`, or call
+    `NewJob::safe_to_repeat`. Its lost jobs recover as before. `max_attempts` alone no
+    longer reruns a lost job.
+  - Watch `counts().needs_review`, and release jobs with `queue::retry`.
+  - Run `SETUP_STATEMENTS` again. They add `axa_queue.safe_to_repeat`; Postgres has 21
+    statements and MySQL 10. On SQLite, `Queue::connect` adds the column, and a service
+    on `connect_existing` runs `ADD_SAFE_TO_REPEAT` once in a migration.
+  - Jobs queued before the upgrade, or by a process not yet replaced, did not say they
+    are safe to repeat. Workers of an earlier version still recover as before, so this
+    holds once all of them are replaced.
+- Upgrading, `axa-storage-with-apache-arrow-and-aws`: the local store needs Unix, so
+  `Storage::local` and a `file://` URL fail elsewhere; use S3 there. The store holds its
+  directory open, so restart the service if the directory is renamed or made again
+  (STO-4).
+- Upgrading: `Http::timeout_overrides` matches the whole path, not a suffix (MID-11). An
+  override for `/import` no longer covers `/api/import`, which falls back to
+  `REQUEST_TIMEOUT_SECONDS` with no warning. Give the full path in `path_suffix`.
+
+### Fixed
+
+- `axa-storage-with-apache-arrow-and-aws`: the local store no longer checks for
+  symlinks and then opens the path, which let another writer of its directory put one in
+  between and have the service read or write outside it. It now opens each name from the
+  directory above, following no symlink (STO-4). This adds `rustix`, and `tokio` as a
+  direct dependency, on Unix.
+- `axa-mysql-toasty`: a `truncate` or `dangerously_recreate` whose caller stopped
+  waiting could return a connection to the pool with foreign key checks off. The work now
+  runs to the end, and the connection is closed after it (MYT-6, MYT-8). This adds
+  `tokio` as a direct dependency.
+- A migrations check that panics before returning its future no longer ends the wait,
+  and the worker startup with it (SRV-22).
+- `axa-web-session`: `SessionOptions::production` refuses two keys that differ only
+  past the 64 bytes used (SES-1).
+- `axa-accepts-version-negotiation`: answers on `/api` paths carry
+  `Vary: accepts-version`, so a cache cannot serve one version for another (VER-5).
+- The job queues keep trying to mark a lost job for review through a graceful shutdown,
+  so a database outage at shutdown cannot leave it to be run again (WRK-12). A job a
+  forced exit leaves unmarked waits for review too, unless it is safe to repeat
+  (WRK-45).
+- The outbox relay no longer re-reads the same eight pages of sealed events it cannot
+  open, which could stall every event behind them (OBX-34).
+- New guides: a [deployment security checklist](help/security-checklist/index.md) and
+  [rotating keys and credentials](help/key-rotation/index.md).
+- CI's MySQL job no longer selects the SQL Server test.
+
+### Security & Hardening
+
+- Removed the unapproved transitive dependencies `subtle`, `zeroize`, `cookie`, and
+  `futures-util` from `axa` and its subcrates, restoring `Cargo.lock` compatibility.
+- `axa`: restricted Postgres `DB_URL` TLS settings in `config` to decoded `sslmode`
+  values (`CFG-24`), tightened `sanitize_request_id` to ASCII alphanumeric plus
+  `'-' | '_' | '@'` (`MID-2`), enforced single-header and scheme checks on CORS /
+  cross-site checks (`MID-24`), ensured compressed bodies tripping `BodyLimit` answer
+  with `413` (`MID-29`), rejected duplicate `Authorization` headers in `operator`, and
+  validated `Location` values in `format::redirect` (`FMT-4`).
+- `axa-web-session`: prevented unauthenticated session persistence from unsigned or
+  percent-encoded `store` cookies in opt-in mode while preserving the existing layer type
+  (`SES-11`).
+- `axa-storage-with-apache-arrow-and-aws`: rejected keys containing `%` in `Key::new` so
+  percent-encoding normalization cannot bypass key checks (`STO-1`), while preserving
+  valid characters such as `~`, and switched `get_limited` to bounded range reads.
+- `axa-http-client`: blocked ISATAP embedded private IPv4 addresses inside `2000::/3`
+  and normalized bracketed IPv6 hosts in `Builder::allow_hosts`.
+- `axa-paseto-auth` and `axa-keycloak-auth`: failed closed on invalid/percent-encoded
+  path traversal in public prefixes, rejected duplicate/empty `Authorization` tokens,
+  checked client IPs on `AUD-1`, and aligned `Problem::detail` omission on `5xx`.
+- `axa-webhooks`, `axa-idempotency-key`, `axa-cursor-pagination`,
+  `axa-accepts-version-negotiation`, `axa-request-rate-limit`, `axa-tracing`,
+  `axa-minijinja-templates`, `axa-openapi-docs`, `axa-transactional-outbox`,
+  `axa-mssql`, job queues, and database subcrates: fixed TOCTOU/constant-time key
+  iteration, duplicate/non-ASCII header validation, symlink rejection in
+  `from_dir` (`MJT-4`), CGNAT/link-local detection in `one_proxy`, percent-decoded JSON
+  pointer ref checks in `dangling_refs`, connection setup/reset safety, and checked
+  arithmetic (`ARI-12`, `OBX-39`).
+- Synced `llms.json`, `llms.txt`, `src/lib.rs`, `README.md`, `skill/axa-skill/SKILL.md`,
+  `templates/service-template`, and `spec/index.md` (`PAG-13`, `VER-2`, `WHK-5`, `STO-1`,
+  `MJT-4`), and added `tests/metadata_sync.rs` (including spec requirement test-name and
+  relative Markdown link checks).
+- Added `proptest` property-based test suites across `axa` (`format`, `config`,
+  `middleware`, `operator`, `conditional`) and 6 subcrates (`axa-mssql`, `axa-mail`,
+  `axa-storage-with-apache-arrow-and-aws`, `axa-api-tokens`, `axa-paseto-auth`,
+  `axa-openapi-docs`), and rejected leading `+`/`-` signs in percent-encoding hex
+  decoders across `axa` and its auth, test, and database crates.
+- Expanded standalone `fuzz/` with `mail_address`, `storage_key`, `paseto_guard_path`,
+  and `openapi_refs` targets (12 targets total) and added workspace-aligned `[lints]`
+  to all 6 `examples/*`.
+
 ## [0.24.2] - 2026-11-29
 
 This covers `axa` 0.24.2, which adds the `mssql` feature over `axa-mssql` 0.1.0

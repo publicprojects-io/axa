@@ -7,7 +7,7 @@ and the work is in [`tasks.md`](tasks.md). It was written on 10 November 2026.
 ## Production readiness review, 18 November 2026
 
 Stages 1 to 3 and the tenant work below describe the original plan. The releases through
-0.20.1 shipped T-1 to T-53. SQL Server (T-54) remains on hold.
+0.20.1 shipped T-1 to T-53, and 0.24.2 shipped SQL Server (T-54) as `axa-mssql`.
 
 For services deployed across regions, the next priority is verifying contracts that already
 ship. The filename review found a missing Unicode directional control in a helper shared

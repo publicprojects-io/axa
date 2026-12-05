@@ -3,7 +3,7 @@
 //! test may change:
 //!
 //! ```sh
-//! AXA_TEST_DB_URL=postgres://... cargo test --features postgres-sqlx --test row_security -- --ignored
+//! AXA_TEST_DB_URL=postgres://... cargo test --features postgres-sqlx --test main -- --ignored row_security::
 //! ```
 
 #![cfg(axa_db = "postgres_sqlx")]

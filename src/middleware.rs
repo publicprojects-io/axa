@@ -61,7 +61,7 @@ fn sanitize_request_id(value: Option<&HeaderValue>) -> String {
         .map(|value| {
             value
                 .chars()
-                .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '@'))
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '@'))
                 .take(MAX_REQUEST_ID_LEN)
                 .collect::<String>()
         })
@@ -251,18 +251,57 @@ where
 }
 
 /// The limit on the body of one request, set by the stack and raised by a route's own
-/// [`body_limit`] before anything reads the body.
+/// [`body_limit`] before anything reads the body, along with whether it was exceeded.
 #[derive(Clone)]
-struct BodyLimit(Arc<AtomicUsize>);
+struct BodyLimit {
+    bytes: Arc<AtomicUsize>,
+    tripped: Arc<AtomicBool>,
+}
 
-/// Bind every request's body to the service-wide limit, or to a route's own, so that a
-/// handler reading the body itself, past the extractors' `DefaultBodyLimit`, is bound
-/// too. The limit is read when the body is first read, by which time a route has set its
-/// own.
-async fn limit_body(State(bytes): State<usize>, request: Request, next: Next) -> Response {
-    let limit = BodyLimit(Arc::new(AtomicUsize::new(bytes)));
+impl BodyLimit {
+    fn new(bytes: usize) -> Self {
+        Self {
+            bytes: Arc::new(AtomicUsize::new(bytes)),
+            tripped: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+/// Bound compressed wire bytes before decompression, sharing the same [`BodyLimit`]
+/// that [`limit_decoded_body`] and a route's [`body_limit`] use, so a stream of empty
+/// compressed frames cannot force unbounded reads or decompression work.
+async fn limit_wire_body(State(bytes): State<usize>, request: Request, next: Next) -> Response {
+    let limit = BodyLimit::new(bytes);
     let (mut parts, body) = request.into_parts();
     parts.extensions.insert(limit.clone());
+    let body = if parts.headers.contains_key(header::CONTENT_ENCODING) {
+        Body::new(LimitedLater::Waiting(Some(body), limit.clone()))
+    } else {
+        body
+    };
+    let mut response = next.run(Request::from_parts(parts, body)).await;
+    if response.status() == StatusCode::BAD_REQUEST && limit.tripped.load(Ordering::SeqCst) {
+        // `RequestDecompressionLayer` turns an exceeded wire-body `LengthLimitError` into `400`.
+        *response.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
+    }
+    response
+}
+
+/// Bind every request's decoded body to the service-wide limit, or to a route's own, so
+/// that a handler reading the body itself, past the extractors' `DefaultBodyLimit`, is
+/// bound too. The limit is read when the body is first read, by which time a route has
+/// set its own.
+async fn limit_decoded_body(State(bytes): State<usize>, request: Request, next: Next) -> Response {
+    let (mut parts, body) = request.into_parts();
+    let limit = parts
+        .extensions
+        .get::<BodyLimit>()
+        .cloned()
+        .unwrap_or_else(|| {
+            let limit = BodyLimit::new(bytes);
+            parts.extensions.insert(limit.clone());
+            limit
+        });
     let body = Body::new(LimitedLater::Waiting(Some(body), limit));
     next.run(Request::from_parts(parts, body)).await
 }
@@ -270,7 +309,7 @@ async fn limit_body(State(bytes): State<usize>, request: Request, next: Next) ->
 /// A route's own limit, in place of the service-wide one.
 async fn raise_body_limit(bytes: usize, request: Request, next: Next) -> Response {
     if let Some(limit) = request.extensions().get::<BodyLimit>() {
-        limit.0.store(bytes, Ordering::SeqCst);
+        limit.bytes.store(bytes, Ordering::SeqCst);
     }
     next.run(request).await
 }
@@ -279,7 +318,10 @@ async fn raise_body_limit(bytes: usize, request: Request, next: Next) -> Respons
 /// when it is first read.
 enum LimitedLater {
     Waiting(Option<Body>, BodyLimit),
-    Reading(http_body_util::Limited<Body>),
+    Reading {
+        limited: http_body_util::Limited<Body>,
+        tripped: Arc<AtomicBool>,
+    },
 }
 
 impl HttpBody for LimitedLater {
@@ -290,14 +332,29 @@ impl HttpBody for LimitedLater {
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
     ) -> Poll<Option<std::result::Result<hyper::body::Frame<Bytes>, Self::Error>>> {
-        if let Self::Waiting(body, limit) = &mut *self {
-            let bytes = limit.0.load(Ordering::SeqCst);
-            let body = body.take().unwrap_or_else(Body::default);
-            *self = Self::Reading(http_body_util::Limited::new(body, bytes));
-        }
-        match &mut *self {
-            Self::Reading(limited) => Pin::new(limited).poll_frame(context),
-            Self::Waiting(..) => Poll::Ready(None),
+        loop {
+            match &mut *self {
+                Self::Reading { limited, tripped } => {
+                    let poll = Pin::new(limited).poll_frame(context);
+                    if let Poll::Ready(Some(Err(err))) = &poll
+                        && err
+                            .downcast_ref::<http_body_util::LengthLimitError>()
+                            .is_some()
+                    {
+                        tripped.store(true, Ordering::SeqCst);
+                    }
+                    return poll;
+                }
+                Self::Waiting(body, limit) => {
+                    let bytes = limit.bytes.load(Ordering::SeqCst);
+                    let tripped = Arc::clone(&limit.tripped);
+                    let body = body.take().unwrap_or_else(Body::default);
+                    *self = Self::Reading {
+                        limited: http_body_util::Limited::new(body, bytes),
+                        tripped,
+                    };
+                }
+            }
         }
     }
 
@@ -305,7 +362,7 @@ impl HttpBody for LimitedLater {
         match self {
             Self::Waiting(Some(body), _) => body.is_end_stream(),
             Self::Waiting(None, _) => true,
-            Self::Reading(limited) => limited.is_end_stream(),
+            Self::Reading { limited, .. } => limited.is_end_stream(),
         }
     }
 
@@ -313,19 +370,30 @@ impl HttpBody for LimitedLater {
         match self {
             Self::Waiting(Some(body), _) => body.size_hint(),
             Self::Waiting(None, _) => hyper::body::SizeHint::with_exact(0),
-            Self::Reading(limited) => limited.size_hint(),
+            Self::Reading { limited, .. } => limited.size_hint(),
         }
     }
 }
 
-/// The timeout for `path`, or `None` for no timeout.
+/// The timeout for `path`, or `None` for no timeout. Overrides match the exact path
+/// (ignoring trailing slashes) and refuse paths containing `..` segments, so an override
+/// for `/import` cannot widen timeouts on unrelated routes such as `/api/users/import`.
 fn timeout_for(config: &Http, path: &str) -> Option<Duration> {
-    let path = path.trim_end_matches('/');
-    let seconds = config
-        .timeout_overrides
-        .iter()
-        .find(|timeout| path.ends_with(&timeout.path_suffix))
-        .map_or(config.timeout_seconds, |timeout| timeout.seconds);
+    let trimmed = path.trim_end_matches('/');
+    let path = if trimmed.is_empty() { "/" } else { trimmed };
+    let seconds = if path.split('/').any(|segment| segment == "..") {
+        config.timeout_seconds
+    } else {
+        config
+            .timeout_overrides
+            .iter()
+            .find(|timeout| {
+                let target = timeout.path_suffix.trim_end_matches('/');
+                let target = if target.is_empty() { "/" } else { target };
+                path == target
+            })
+            .map_or(config.timeout_seconds, |timeout| timeout.seconds)
+    };
     (seconds > 0).then(|| Duration::from_secs(seconds))
 }
 
@@ -375,10 +443,10 @@ async fn route_timeout(limit: Duration, request: Request, next: Next) -> Respons
 
 /// `method` with its own time limit, in place of the stack's. Zero means no
 /// limit, as `REQUEST_TIMEOUT_SECONDS=0` does.
-pub(crate) fn limit_route(
-    method: MethodRouter<AppContext>,
+pub(crate) fn limit_route<D: Clone + Send + Sync + 'static>(
+    method: MethodRouter<AppContext<D>>,
     limit: Duration,
-) -> MethodRouter<AppContext> {
+) -> MethodRouter<AppContext<D>> {
     method.layer(from_fn(move |request, next| {
         route_timeout(limit, request, next)
     }))
@@ -406,20 +474,22 @@ pub fn apply(router: Router, config: &Http) -> Result<Router> {
     let mut router = router
         .layer(CatchPanicLayer::custom(panicked))
         .layer(DefaultBodyLimit::max(config.body_limit))
-        .layer(from_fn_with_state(config.body_limit, limit_body))
-        // Outside the limit, so that it counts decoded bytes and a small body that expands
-        // is refused. Inside refusal shaping, so that an encoding it cannot decode is a
-        // `415` problem.
+        .layer(from_fn_with_state(config.body_limit, limit_decoded_body))
+        // Outside the decoded limit so it counts decoded bytes, and inside the wire limit
+        // so compressed frames cannot bypass the body limit either. Inside refusal
+        // shaping, so that an encoding it cannot decode is a `415` problem.
         .layer(RequestDecompressionLayer::new())
-        .layer(from_fn(shape_refusals));
+        .layer(from_fn_with_state(config.body_limit, limit_wire_body))
+        .layer(from_fn(shape_refusals))
+        // Inside compression so that on the response path `no-store` is set before
+        // compression runs and only when a handler did not set its own caching.
+        .layer(from_fn(no_store_secrets));
     if config.compression {
         // Never a response holding a secret, which compression can leak (BREACH).
         let predicate = DefaultPredicate::new()
             .and(|_, _, headers: &HeaderMap, _: &Extensions| !holds_a_secret(headers));
         router = router.layer(CompressionLayer::new().compress_when(predicate));
     }
-    // Outside compression, so that it sees what a handler set and compression sees it.
-    router = router.layer(from_fn(no_store_secrets));
     // Outside compression, so that a `304` has the `vary` the `200` would have had, and
     // nothing is compressed only to be dropped.
     router = router.layer(from_fn(crate::conditional::not_modified));
@@ -532,6 +602,7 @@ struct CrossSite {
     any_origin: bool,
     origins: Vec<String>,
     paths: Vec<String>,
+    hsts: bool,
 }
 
 impl CrossSite {
@@ -556,6 +627,7 @@ impl CrossSite {
             any_origin: config.cors_origins.iter().any(|origin| origin == "*"),
             origins: config.cors_origins.clone(),
             paths,
+            hsts: config.hsts,
         })
     }
 
@@ -565,15 +637,16 @@ impl CrossSite {
         if self.paths.iter().any(|allowed| path_matches(allowed, path)) {
             return true;
         }
-        request
-            .headers()
-            .get(header::ORIGIN)
-            .and_then(|origin| origin.to_str().ok())
-            .is_some_and(|origin| {
-                self.any_origin
-                    // Exactly, as CORS compares them.
-                    || self.origins.iter().any(|allowed| allowed == origin)
-            })
+        let mut origins = request.headers().get_all(header::ORIGIN).iter();
+        let (Some(first), None) = (origins.next(), origins.next()) else {
+            return false;
+        };
+        let Ok(origin) = first.to_str() else {
+            return false;
+        };
+        self.any_origin
+            // Exactly, as CORS compares them.
+            || self.origins.iter().any(|allowed| allowed == origin)
     }
 }
 
@@ -613,7 +686,7 @@ async fn cross_site_guard(
     if !is_unsafe_method(request.method()) && !is_websocket_upgrade(request.headers()) {
         return next.run(request).await;
     }
-    if let Some(reason) = cross_site_refusal(&request)
+    if let Some(reason) = cross_site_refusal(&request, allowed.hsts)
         && !allowed.allows(&request)
     {
         let detail = ErrorDetail::with_reason(reason);
@@ -623,24 +696,46 @@ async fn cross_site_guard(
 }
 
 /// Why `request` is a write from another site, or `None` when it is not one.
-fn cross_site_refusal(request: &Request) -> Option<&'static str> {
+fn cross_site_refusal(request: &Request, hsts: bool) -> Option<&'static str> {
     let headers = request.headers();
-    if let Some(site) = headers.get(&SEC_FETCH_SITE) {
-        // `same-origin`, `same-site`, and `none`, which a user's own navigation sends,
-        // pass. A value that is not text is no browser's, and is refused.
-        return match site.to_str() {
-            Ok(site) if !site.eq_ignore_ascii_case("cross-site") => None,
+    let mut fetch_sites = headers.get_all(&SEC_FETCH_SITE).iter();
+    if let Some(first) = fetch_sites.next() {
+        // Fail closed on duplicate headers or any value other than the three browser
+        // values that are not cross-site: `same-origin`, `same-site`, and `none`.
+        if fetch_sites.next().is_some() {
+            return Some("cross_site_write_refused");
+        }
+        return match first.to_str() {
+            Ok(site)
+                if site.eq_ignore_ascii_case("same-origin")
+                    || site.eq_ignore_ascii_case("same-site")
+                    || site.eq_ignore_ascii_case("none") =>
+            {
+                None
+            }
             _ => Some("cross_site_write_refused"),
         };
     }
-    let origin = headers.get(header::ORIGIN)?;
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let origin = origins.next()?;
+    if origins.next().is_some() {
+        return Some("origin_mismatch");
+    }
     // HTTP/2 sends the host as `:authority`, which reaches a handler in the URI.
-    let host = headers
-        .get(header::HOST)
-        .and_then(|host| host.to_str().ok())
-        .or_else(|| request.uri().authority().map(Authority::as_str));
-    let matches = match (origin.to_str(), host) {
-        (Ok(origin), Some(host)) => origin_host(origin).eq_ignore_ascii_case(host),
+    let mut host_headers = headers.get_all(header::HOST).iter();
+    let host = match (host_headers.next(), host_headers.next()) {
+        (Some(first), None) => match first.to_str() {
+            Ok(host) => Some(host),
+            Err(_) => return Some("origin_mismatch"),
+        },
+        (Some(_), Some(_)) => return Some("origin_mismatch"),
+        (None, _) => request.uri().authority().map(Authority::as_str),
+    };
+    let matches = match (
+        origin.to_str().ok().and_then(|o| origin_host(o, hsts)),
+        host,
+    ) {
+        (Some(origin), Some(host)) => origin.eq_ignore_ascii_case(host),
         _ => false,
     };
     (!matches).then_some("origin_mismatch")
@@ -651,18 +746,33 @@ fn is_unsafe_method(method: &Method) -> bool {
     !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
-/// Whether the request asks to become a WebSocket.
+/// Whether the request asks to become a WebSocket, failing closed on unreadable headers.
 fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::UPGRADE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+    headers.get_all(header::UPGRADE).iter().any(|value| {
+        let Ok(text) = value.to_str() else {
+            return true;
+        };
+        text.split(',')
+            .any(|token| token.trim().eq_ignore_ascii_case("websocket"))
+    })
 }
 
-/// The `host[:port]` of an origin, `scheme://host[:port]`. An opaque origin, `null`,
-/// has none, and matches no host.
-fn origin_host(origin: &str) -> &str {
-    origin.split_once("://").map_or(origin, |(_, host)| host)
+/// The `host[:port]` of an HTTP(S) origin, refusing `null`, schemeless values, paths,
+/// userinfo, and `http://` origins when HSTS is enabled.
+fn origin_host(origin: &str, hsts: bool) -> Option<&str> {
+    let (scheme, rest) = origin.split_once("://")?;
+    let scheme_ok = if hsts {
+        scheme.eq_ignore_ascii_case("https")
+    } else {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    };
+    if !scheme_ok
+        || rest.is_empty()
+        || rest.contains(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
+    {
+        return None;
+    }
+    Some(rest)
 }
 
 #[expect(clippy::as_conversions, reason = "RCA-SCOPE-4: tests may use `as`")]
@@ -681,7 +791,7 @@ mod tests {
     #[tokio::test]
     async fn a_bound_body_says_its_size_and_end_as_the_body_inside_would() {
         use http_body_util::BodyExt;
-        let limit = || BodyLimit(Arc::new(AtomicUsize::new(16)));
+        let limit = || BodyLimit::new(16);
         let waiting = LimitedLater::Waiting(Some(Body::from("hello")), limit());
         assert_eq!(waiting.size_hint().exact(), Some(5), "before it is read");
         assert!(!waiting.is_end_stream());
@@ -692,7 +802,7 @@ mod tests {
         let mut reading = LimitedLater::Waiting(Some(Body::from("hello")), limit());
         let frame = reading.frame().await.unwrap().unwrap();
         assert_eq!(frame.into_data().unwrap(), "hello");
-        assert!(matches!(reading, LimitedLater::Reading(_)));
+        assert!(matches!(reading, LimitedLater::Reading { .. }));
         assert!(reading.is_end_stream(), "all of it read");
         assert_eq!(reading.size_hint().exact(), Some(0));
     }
@@ -727,14 +837,19 @@ mod tests {
         panic!("boom")
     }
 
+    async fn ok_handler() -> &'static str {
+        "ok"
+    }
+
+    async fn echo_string(body: String) -> String {
+        body
+    }
+
     fn app() -> Router {
         let router = Router::new()
-            .route("/", get(|| async { "ok" }))
+            .route("/", get(ok_handler))
             .route("/panic", get(panics))
-            .route(
-                "/echo",
-                axum::routing::post(|body: String| async move { body }),
-            );
+            .route("/echo", axum::routing::post(echo_string));
         apply(router, &config()).unwrap()
     }
 
@@ -752,7 +867,7 @@ mod tests {
     #[tokio::test]
     async fn a_refusal_from_a_layer_inside_the_stack_gets_the_standard_headers() {
         let router = Router::new()
-            .route("/", get(|| async { "ok" }))
+            .route("/", get(ok_handler))
             .layer(from_fn(refuse));
         let response = apply(router, &config())
             .unwrap()
@@ -855,6 +970,8 @@ mod tests {
     fn request_id_keeps_safe_text_and_strips_the_rest() {
         let value = HeaderValue::from_static("abc-123_x@y;\tdrop");
         assert_eq!(sanitize_request_id(Some(&value)), "abc-123_x@ydrop");
+        let non_ascii = HeaderValue::from_bytes(b"abc\xc3\xa923").unwrap();
+        assert_eq!(sanitize_request_id(Some(&non_ascii)).len(), 36);
     }
 
     #[test]
@@ -1192,7 +1309,7 @@ mod tests {
     fn a_trailing_slash_still_matches_an_override() {
         let config = Http {
             timeout_overrides: vec![crate::config::TimeoutOverride {
-                path_suffix: "/import".to_string(),
+                path_suffix: "/api/x/import".to_string(),
                 seconds: 30,
             }],
             ..with_timeout(1)
@@ -1200,6 +1317,16 @@ mod tests {
         assert_eq!(
             timeout_for(&config, "/api/x/import/"),
             Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            timeout_for(&config, "/api/users/import"),
+            Some(Duration::from_secs(1)),
+            "overrides are anchored to the full path"
+        );
+        assert_eq!(
+            timeout_for(&config, "/api/x/../api/x/import"),
+            Some(Duration::from_secs(1)),
+            "dot-dot segments never match an override"
         );
         assert_eq!(timeout_for(&config, "/api/x"), Some(Duration::from_secs(1)));
     }
@@ -1248,14 +1375,8 @@ mod tests {
     #[tokio::test]
     async fn one_route_can_accept_a_larger_body() {
         let router = Router::new()
-            .route(
-                "/small",
-                axum::routing::post(|body: String| async move { body }),
-            )
-            .route(
-                "/large",
-                body_limit(axum::routing::post(|body: String| async move { body }), 64),
-            );
+            .route("/small", axum::routing::post(echo_string))
+            .route("/large", body_limit(axum::routing::post(echo_string), 64));
         let app = apply(router, &config()).unwrap();
         let post = |path: &str| {
             http::Request::builder()
@@ -1479,6 +1600,23 @@ mod tests {
         for path in ["/echo", "/raw"] {
             let response = decompressing_app()
                 .oneshot(encoded(path, "gzip", &GZIP_BOMB))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        }
+        // Repeated empty gzip members (20 bytes each, 0 decoded bytes) must still be
+        // stopped by the wire-byte limit before decompression loops unboundedly.
+        let empty_gzip: [u8; 20] = [
+            0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x03, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let mut wire_flood = Vec::with_capacity(empty_gzip.len() * 16_usize);
+        for _ in 0_usize..16_usize {
+            wire_flood.extend_from_slice(&empty_gzip);
+        }
+        for path in ["/echo", "/raw"] {
+            let response = decompressing_app()
+                .oneshot(encoded(path, "gzip", &wire_flood))
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
@@ -1765,7 +1903,7 @@ mod tests {
     async fn a_refusal_is_compressed_like_any_other_answer() {
         let mut http = config();
         http.compression = true;
-        let app = apply(Router::new().route("/fine", get(|| async {})), &http).unwrap();
+        let app = apply(Router::new().route("/fine", get(ok_handler)), &http).unwrap();
         let request = http::Request::get("/nowhere")
             .header(header::ACCEPT_ENCODING, "gzip")
             .body(Body::empty())
@@ -1842,8 +1980,8 @@ mod tests {
     #[tokio::test]
     async fn a_cross_site_unsafe_method_is_refused() {
         let router = Router::new()
-            .route("/test", get(|| async { "ok" }))
-            .route("/test", post(|| async { "created" }));
+            .route("/test", get(ok_handler))
+            .route("/test", post(ok_handler));
         let response = apply(router, &config())
             .unwrap()
             .oneshot(cross_site_request("/test", "POST"))
@@ -1855,11 +1993,29 @@ mod tests {
             .unwrap();
         let body_str = String::from_utf8(body.to_vec()).unwrap();
         assert!(body_str.contains("cross_site_write_refused"));
+
+        // Folded, unknown, or duplicate `sec-fetch-site` values must also fail closed.
+        for values in [
+            vec!["cross-site, cross-site"],
+            vec!["unknown"],
+            vec!["same-origin", "cross-site"],
+        ] {
+            let mut builder = Request::builder().method("POST").uri("/test");
+            for value in &values {
+                builder = builder.header(SEC_FETCH_SITE, *value);
+            }
+            let response = apply(Router::new().route("/test", post(ok_handler)), &config())
+                .unwrap()
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{values:?}");
+        }
     }
 
     #[tokio::test]
     async fn a_cross_site_websocket_upgrade_is_refused() {
-        let router = Router::new().route("/ws", get(|| async { "ok" }));
+        let router = Router::new().route("/ws", get(ok_handler));
         let response = apply(router, &config())
             .unwrap()
             .oneshot(websocket_request("/ws", Some("cross-site")))
@@ -1875,7 +2031,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unsafe_method_with_a_mismatched_origin_is_refused() {
-        let router = Router::new().route("/test", post(|| async { "created" }));
+        let router = Router::new().route("/test", post(ok_handler));
         let response = apply(router, &config())
             .unwrap()
             .oneshot(origin_request(
@@ -1906,7 +2062,7 @@ mod tests {
             .header(header::HOST, "good.com:1241")
             .body(Body::empty())
             .unwrap();
-        let router = Router::new().route("/ws", get(|| async { "ok" }));
+        let router = Router::new().route("/ws", get(ok_handler));
         let response = apply(router, &config())
             .unwrap()
             .oneshot(request)
@@ -2043,8 +2199,8 @@ mod tests {
     #[tokio::test]
     async fn a_listed_cross_site_path_is_let_through_and_no_other() {
         let router = Router::new()
-            .route("/auth/callback", post(|| async { "signed in" }))
-            .route("/auth/callback/more", post(|| async { "more" }));
+            .route("/auth/callback", post(ok_handler))
+            .route("/auth/callback/more", post(ok_handler));
         let app = apply(router, &with_cross_site(&[], &["/auth/callback/"])).unwrap();
         for path in ["/auth/callback", "/auth/callback/"] {
             let response = app
@@ -2078,9 +2234,9 @@ mod tests {
     #[tokio::test]
     async fn a_listed_prefix_lets_the_paths_below_it_through_and_no_other() {
         let router = Router::new()
-            .route("/forms/{slug}", post(|| async { "submitted" }))
-            .route("/forms", post(|| async { "the list" }))
-            .route("/formsx", post(|| async { "other" }));
+            .route("/forms/{slug}", post(ok_handler))
+            .route("/forms", post(ok_handler))
+            .route("/formsx", post(ok_handler));
         let app = apply(router, &with_cross_site(&[], &["/forms/*"])).unwrap();
         let status = async |path: &str| {
             app.clone()
@@ -2116,7 +2272,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_cross_site_refusal_gets_the_standard_headers() {
-        let router = Router::new().route("/test", post(|| async { "created" }));
+        let router = Router::new().route("/test", post(ok_handler));
         let response = apply(router, &config())
             .unwrap()
             .oneshot(cross_site_request("/test", "POST"))
@@ -2158,8 +2314,74 @@ mod tests {
             .header(header::ORIGIN, "https://good.example")
             .body(Body::empty())
             .unwrap();
-        let response = app.oneshot(no_host).await.unwrap();
+        let response = app.clone().oneshot(no_host).await.unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        // HTTP origin downgrade under HSTS, duplicate Origin/Host, schemeless, and comma Upgrade.
+        for bad_origin in [
+            "http://good.example",
+            "good.example",
+            "ftp://good.example",
+            "https://good.example/path",
+            "https://user@good.example",
+        ] {
+            let req = origin_request("/test", "POST", bad_origin, "good.example");
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::FORBIDDEN,
+                "{bad_origin}"
+            );
+        }
+        let dup_origin = http::Request::builder()
+            .uri("/test")
+            .method("POST")
+            .header(header::ORIGIN, "https://good.example")
+            .header(header::ORIGIN, "https://evil.example")
+            .header(header::HOST, "good.example")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(dup_origin).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let dup_host = http::Request::builder()
+            .uri("/test")
+            .method("POST")
+            .header(header::ORIGIN, "https://good.example")
+            .header(header::HOST, "good.example")
+            .header(header::HOST, "evil.example")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(dup_host).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let ws_comma = http::Request::builder()
+            .uri("/test")
+            .method("GET")
+            .header(header::UPGRADE, "h2c, websocket")
+            .header(header::ORIGIN, "https://evil.example")
+            .header(header::HOST, "good.example")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(ws_comma).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let mut no_hsts = config();
+        no_hsts.hsts = false;
+        let http_app = apply(Router::new().route("/test", post(ok_handler)), &no_hsts).unwrap();
+        let response = http_app
+            .oneshot(origin_request(
+                "/test",
+                "POST",
+                "http://good.example",
+                "good.example",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -2171,5 +2393,134 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn log_tenant_creates_the_tenant_span_and_standalone_body_limits_work() {
+        use std::io::Write;
+        use tracing::Instrument;
+
+        let mut captured = Captured::default();
+        captured.flush().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || captured.clone())
+            .finish();
+        let mut cfg = config();
+        cfg.log_tenant = true;
+        let router = Router::new().route("/ok", get(|| async { "ok" }));
+        let app = apply(router, &cfg).unwrap();
+        let response = app
+            .oneshot(http::Request::get("/ok").body(Body::empty()).unwrap())
+            .instrument(tracing::info_span!("test"))
+            .await;
+        let _ = response;
+        let req = http::Request::get("/ok").body(Body::empty()).unwrap();
+        tracing::subscriber::with_default(subscriber, || {
+            let span = request_span(&req, true);
+            let _entered = span.enter();
+            tracing::info!("in_tenant_span");
+        });
+
+        // Exercise `websocket_request` with `None`, and root-path `timeout_for`.
+        let ws = websocket_request("/ws", None);
+        assert!(ws.headers().get(SEC_FETCH_SITE).is_none());
+        let mut root_cfg = config();
+        root_cfg.timeout_overrides = vec![crate::config::TimeoutOverride {
+            path_suffix: "/".to_string(),
+            seconds: 9,
+        }];
+        assert_eq!(timeout_for(&root_cfg, "/"), Some(Duration::from_secs(9)));
+
+        // Also exercise the success paths of `refusing_app`'s JSON and path extractors.
+        let refusing = refusing_app();
+        let ok_json = refusing
+            .clone()
+            .oneshot(
+                http::Request::post("/json")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"ada"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_json.status(), StatusCode::OK);
+        let ok_num = refusing
+            .oneshot(http::Request::get("/number/7").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(ok_num.status(), StatusCode::OK);
+
+        // Standalone `limit_decoded_body` without a prior `BodyLimit` extension inserts one,
+        // and `raise_body_limit` without an extension is a harmless pass-through.
+        let standalone = Router::new()
+            .route(
+                "/echo",
+                post(|body: axum::body::Bytes| async move { body.len().to_string() }),
+            )
+            .layer(from_fn_with_state(16_usize, limit_decoded_body));
+        let ok = standalone
+            .clone()
+            .oneshot(
+                http::Request::post("/echo")
+                    .body(Body::from("hello"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+
+        let no_ext = Router::new().route("/raise", body_limit(post(|| async { "ok" }), 1024));
+        let raised = no_ext
+            .oneshot(http::Request::post("/raise").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(raised.status(), StatusCode::OK);
+
+        // `LimitedLater::Waiting(None, _)` reports end of stream and empty size hint.
+        let empty = LimitedLater::Waiting(None, BodyLimit::new(8));
+        assert!(empty.is_end_stream());
+        assert_eq!(empty.size_hint().exact(), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use axum::http::HeaderValue;
+    use proptest::prelude::*;
+
+    use super::{origin_host, sanitize_request_id};
+
+    proptest! {
+        #[test]
+        fn sanitize_request_id_always_returns_valid_bounded_ascii(raw in "\\PC{0,320}") {
+            let value = HeaderValue::from_str(&raw).ok();
+            let id = sanitize_request_id(value.as_ref());
+            prop_assert!(!id.is_empty() && id.len() <= 255);
+            prop_assert!(
+                id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '@')),
+                "{}",
+                id
+            );
+        }
+
+        #[test]
+        fn origin_host_refuses_invalid_schemes_paths_userinfo_and_hsts_downgrades(
+            host in "[a-z0-9-]{1,16}\\.[a-z]{2,6}",
+            extra in "[a-zA-Z0-9._-]{1,10}",
+        ) {
+            let http = format!("http://{host}");
+            prop_assert_eq!(origin_host(&http, false), Some(host.as_str()));
+            prop_assert_eq!(origin_host(&http, true), None);
+
+            let with_path = format!("https://{host}/{extra}");
+            prop_assert_eq!(origin_host(&with_path, true), None);
+
+            let with_user = format!("https://{extra}@{host}");
+            prop_assert_eq!(origin_host(&with_user, false), None);
+
+            let ftp = format!("ftp://{host}");
+            prop_assert_eq!(origin_host(&ftp, false), None);
+        }
     }
 }

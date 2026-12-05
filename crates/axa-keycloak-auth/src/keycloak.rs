@@ -160,12 +160,14 @@ pub fn settings_from_lookup(
             .map_err(|e| VerifyError::Keycloak(format!("{prefix}_KEYCLOAK_ROLE_MAP: {e}")))?,
         None => BTreeMap::new(),
     };
-    let require_verified_email = var("REQUIRE_VERIFIED_EMAIL").is_none_or(|v| {
-        !matches!(
-            v.to_ascii_lowercase().as_str(),
-            "false" | "0" | "no" | "off"
-        )
-    });
+    let require_verified_email = match var("REQUIRE_VERIFIED_EMAIL") {
+        Some(value) => crate::parse_bool(&value).ok_or_else(|| {
+            VerifyError::Keycloak(format!(
+                "{prefix}_KEYCLOAK_REQUIRE_VERIFIED_EMAIL must be a boolean"
+            ))
+        })?,
+        None => true,
+    };
     let settings = KeycloakSettings {
         url,
         realm,
@@ -194,13 +196,32 @@ impl std::fmt::Debug for KeycloakVerifier {
     }
 }
 
-/// `true` for `localhost`, `127.0.0.1` and `::1` hosts, which may use
-/// plain HTTP for local development.
+/// `true` for `localhost` or any loopback IP literal (`127.0.0.0/8`, `::1`).
 fn is_loopback(url: &Url) -> bool {
-    matches!(
-        url.host_str(),
-        Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
-    )
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Remove any userinfo credentials (`user:pass@` or `token@`) before quoting a URL in an error.
+fn redact_url(raw: &str) -> String {
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return raw.to_string();
+    };
+    let tail_start = rest.find(['?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(tail_start);
+    let Some(at) = authority.rfind('@') else {
+        return raw.to_string();
+    };
+    let (_, host) = authority.split_at(at);
+    format!("{scheme}://[redacted]{host}{tail}")
 }
 
 /// A short lowercase ABAC token: the shape attribute keys and values take
@@ -229,12 +250,12 @@ impl KeycloakSettings {
     /// realm, no audiences, or a role map whose attribute keys or values
     /// are not short lowercase tokens.
     pub fn validate(&self) -> Result<Url, VerifyError> {
+        let safe_url = redact_url(&self.url);
         let url = Url::parse(&self.url)
-            .map_err(|e| VerifyError::Keycloak(format!("invalid url {:?}: {e}", self.url)))?;
+            .map_err(|e| VerifyError::Keycloak(format!("invalid url {safe_url:?}: {e}")))?;
         if url.scheme() != "https" && !(url.scheme() == "http" && is_loopback(&url)) {
             return Err(VerifyError::Keycloak(format!(
-                "url must be https (loopback excepted), got {:?}",
-                self.url
+                "url must be https (loopback excepted), got {safe_url:?}"
             )));
         }
         if self.realm.trim().is_empty() {
@@ -369,6 +390,9 @@ pub fn claims_from_token(
         && !token.extra.email_verified
     {
         return Err(VerifyError::Claim("email is not verified".into()));
+    }
+    if token.subject.trim().is_empty() {
+        return Err(VerifyError::Claim("subject must not be empty".into()));
     }
 
     let mut attrs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -710,5 +734,11 @@ mod tests {
             [("tier_2".to_string(), vec!["eu-west.1".to_string()])].into(),
         );
         assert!(s.validate().is_ok(), "digits and punctuation in a token");
+        let mut s = settings();
+        s.url = "http://user:hunter2@kc.example.com".into();
+        let err = s.validate().unwrap_err().to_string();
+        assert!(!err.contains("hunter2"), "{err}");
+        s.url = "http://127.0.0.2:8080".into();
+        assert!(s.validate().is_ok(), "127.0.0.2 loopback http is allowed");
     }
 }

@@ -236,6 +236,7 @@ fn percent_decode(value: &str) -> Result<String, Error> {
             let (from, to) = i.checked_add(1).zip(i.checked_add(3)).ok_or_else(bad)?;
             let hex = value
                 .get(from..to)
+                .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
                 .and_then(|hex| u8::from_str_radix(hex, 16).ok())
                 .ok_or_else(bad)?;
             out.push(hex);
@@ -253,14 +254,16 @@ fn percent_decode(value: &str) -> Result<String, Error> {
 /// Read `uri`, taking out `ssl-mode` and `ssl-ca` and handing the rest to
 /// `mysql_async`.
 fn parse_uri(uri: &str) -> Result<Target, Error> {
+    let uri = uri.split_once('#').map_or(uri, |(before, _)| before);
     let (base, query) = uri.split_once('?').unwrap_or((uri, ""));
     let mut mode = None;
     let mut ca = None;
     let mut prefer_socket_given = false;
     let mut kept = Vec::new();
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        match key {
+        let (raw_key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode(raw_key)?;
+        match key.as_str() {
             "ssl-mode" => {
                 let parsed = SslMode::parse(value).ok_or_else(|| {
                     Error::Url(format!(
@@ -352,6 +355,10 @@ async fn establish(target: Target) -> ConnectionResult<AsyncMysqlConnection> {
 ///
 /// Fails when the URL cannot be read or the pool's settings are invalid.
 pub fn pool(config: &PoolConfig) -> Result<Pool, Error> {
+    // With ring and aws-lc-rs both built, rustls picks neither, and `mysql_async` would
+    // panic on its first TLS connection with none installed.
+    #[cfg(feature = "post-quantum-cryptography")]
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let target = Target {
         setup: config.session_statement(),
         ..parse_uri(&config.uri)?
@@ -512,11 +519,11 @@ where
     .await
 }
 
-/// Run `statements` on one connection with foreign key checks off, then turn
-/// them back on. A connection whose checks could not be turned back on is taken
-/// out of the pool rather than handed to the next caller.
+/// Run `statements` on a detached connection with foreign key checks off.
+/// Detaching before mutating session state guarantees cancellation can never return a
+/// connection with `FOREIGN_KEY_CHECKS = 0` to the pool.
 async fn without_foreign_key_checks(pool: &Pool, statements: &[String]) -> Result<(), Error> {
-    let mut connection = pool.get().await?;
+    let mut connection = Object::take(pool.get().await?);
     connection
         .batch_execute("SET FOREIGN_KEY_CHECKS = 0")
         .await?;
@@ -527,12 +534,8 @@ async fn without_foreign_key_checks(pool: &Pool, statements: &[String]) -> Resul
             break;
         }
     }
-    let restored = connection.batch_execute("SET FOREIGN_KEY_CHECKS = 1").await;
-    if restored.is_err() {
-        drop(Object::take(connection));
-    }
+    let _ = connection.batch_execute("SET FOREIGN_KEY_CHECKS = 1").await;
     outcome?;
-    restored?;
     Ok(())
 }
 
@@ -701,7 +704,7 @@ mod tests {
 
     #[test]
     fn other_parameters_reach_the_driver() {
-        let target = parse_uri("mysql://db/app?ssl-mode=REQUIRED&stmt_cache_size=7").unwrap();
+        let target = parse_uri("mysql://db/app?ssl-mode=REQUIRED&stmt_cache_size=7#frag").unwrap();
         assert_eq!(target.mode, SslMode::Required);
         assert_eq!(target.opts.stmt_cache_size(), 7);
         assert!(matches!(
@@ -769,5 +772,8 @@ mod tests {
     fn url_errors_leave_out_the_password() {
         let error = parse_uri("mysql://me:hunter2@db/app?nonsense=1").unwrap_err();
         assert!(!error.to_string().contains("hunter2"), "{error}");
+        let encoded_mode = parse_uri("mysql://db/app?ssl%2dmode=DISABLED").unwrap();
+        assert_eq!(encoded_mode.mode, SslMode::Disabled);
+        assert!(parse_uri("mysql://db/app?require%5fssl=false").is_err());
     }
 }

@@ -245,13 +245,34 @@ not a sentence about the customer.
 names its job by id, with no foreign key, and keeps the job's name and attempts, so it
 outlives the job's row. `queue.acts(&id)` reads them for your own review screens.
 
+## Lost jobs
+
+A running job reports in every `heartbeat_interval`. A job not heard from for
+`stale_minutes` is taken for lost with its process. It may have done part of its work,
+or all of it, or still be running, cut off from the database, so it is marked
+`needs_review` with `abandoned by its worker`. This covers a crash, and a process
+stopped before its jobs finished.
+
+Where doing a job's work again is safe, its worker says so, and a lost job is then
+queued again while it has attempts left, and fails after:
+
+```rust,ignore
+impl BackgroundWorker<Args> for SyncWorker {
+    fn safe_to_repeat() -> bool { true }
+    fn max_attempts() -> Option<i32> { Some(3) }
+    // build and perform
+}
+```
+
+For a job built by hand, call `NewJob::safe_to_repeat`. `max_attempts` alone does not
+say this: it is for a run that reported its failure.
+
 ## A run that lost its claim
 
-A running job reports in every `heartbeat_interval`. Another worker takes a job not
-heard from for `stale_minutes` for lost with its process, and queues it again. When the
-first run is in fact still going, after a long database outage for example, it finds
-its claim gone. That run is **stopped**, and the job is marked `needs_review` with the
-reason, because it may have done part of its work, or may now be running twice.
+When a run taken for lost is in fact still going, after a long database outage for
+example, it finds its claim gone. That run is **stopped**, and the job is marked
+`needs_review` with the reason, even if it is safe to repeat, because it may be running
+twice.
 
 A job in `needs_review` is never tried again by itself: not by stale recovery, not by
 retention, and not by its attempts. A person checks what it did, and calls
@@ -375,7 +396,7 @@ it was archived come to one job, or none if its last job has not finished.
 Run `queue::SETUP_STATEMENTS` again in a migration. They add the `priority` and
 `timeout_ms` columns, the `axa_schedule` table, and the `axa_job_acts` table and its
 triggers, and `Queue::connect_existing` refuses to start without them, or with a
-trigger turned off. `Queue::connect` adds them by itself. They need Postgres 14 or
+trigger turned off. They also add the `safe_to_repeat` column. `Queue::connect` adds them by itself. They need Postgres 14 or
 later.
 
 Stop old workers before new ones take over, or drain the queue first. An old worker

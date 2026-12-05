@@ -143,9 +143,10 @@ mod tests {
         let config = Config::from_lookup(&Environment::Test, &defaults, |_| None).unwrap();
         let ctx = AppContext::with_test_db(Environment::Test, config);
         let (mut parts, ()) = Request::new(()).into_parts();
-        let Err(error) = SharedStore::<u8>::from_request_parts(&mut parts, &ctx).await else {
-            panic!("nothing was stored");
-        };
+        let error = SharedStore::<u8>::from_request_parts(&mut parts, &ctx)
+            .await
+            .err()
+            .unwrap();
         let response = error.into_response();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await

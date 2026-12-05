@@ -117,6 +117,9 @@ async fn export_to(endpoint: String, collector: &Collector, wait: Duration) -> b
 /// What the child does: export over `https` to a collector the system trusts and to
 /// one it does not.
 async fn child(dir: PathBuf) {
+    // The test's collector names no provider, and rustls picks none by itself when a
+    // workspace build has both ring and aws-lc-rs.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let (trusted, received) = collector(&dir, "trusted").await;
     assert!(
         export_to(trusted, &received, Duration::from_secs(10)).await,

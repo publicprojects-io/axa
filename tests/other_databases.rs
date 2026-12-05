@@ -9,7 +9,7 @@
 //! `cargo test`. The MySQL tests need `AXA_TEST_MYSQL_URL`:
 //!
 //! ```sh
-//! AXA_TEST_MYSQL_URL=mysql://... cargo test --all-features --test other_databases -- --ignored --test-threads=1
+//! AXA_TEST_MYSQL_URL=mysql://... cargo test --features mysql-sqlx,mysql-toasty --test main -- --ignored --test-threads=1 other_databases::
 //! ```
 
 #![cfg(any(
@@ -17,14 +17,23 @@
     feature = "mysql-toasty",
     feature = "sqlite-sqlx",
     feature = "sqlite-seaorm",
-    feature = "sqlite-diesel"
+    feature = "sqlite-diesel",
+    feature = "mssql"
 ))]
 
 use axa::Error;
+#[cfg(any(
+    feature = "mysql-sqlx",
+    feature = "mysql-toasty",
+    feature = "sqlite-sqlx",
+    feature = "sqlite-seaorm",
+    feature = "sqlite-diesel"
+))]
+use axum::response::Response;
 use axum::{
     body::to_bytes,
     http::{StatusCode, header},
-    response::{IntoResponse, Response},
+    response::IntoResponse,
 };
 
 /// The tables, for SQLite.
@@ -52,15 +61,64 @@ const MYSQL_SCHEMA: [&str; 4] = [
      parent INT NOT NULL, FOREIGN KEY (parent) REFERENCES axa_constraint_parent (id))",
 ];
 
+#[cfg(any(
+    feature = "mysql-sqlx",
+    feature = "mysql-toasty",
+    feature = "sqlite-sqlx",
+    feature = "sqlite-seaorm",
+    feature = "sqlite-diesel"
+))]
 const INSERT_PARENT: &str =
     "INSERT INTO axa_constraint_parent VALUES (1, 'carol@example.org', NULL, 'carol')";
+#[cfg(any(
+    feature = "mysql-sqlx",
+    feature = "mysql-toasty",
+    feature = "sqlite-sqlx",
+    feature = "sqlite-seaorm",
+    feature = "sqlite-diesel"
+))]
 const DUPLICATE: &str =
     "INSERT INTO axa_constraint_parent VALUES (2, 'carol@example.org', NULL, 'dan')";
+#[cfg(any(
+    feature = "mysql-sqlx",
+    feature = "mysql-toasty",
+    feature = "sqlite-sqlx",
+    feature = "sqlite-seaorm",
+    feature = "sqlite-diesel"
+))]
 const NO_PARENT: &str = "INSERT INTO axa_constraint_child VALUES (1, 99)";
+#[cfg(any(
+    feature = "mysql-sqlx",
+    feature = "mysql-toasty",
+    feature = "sqlite-sqlx",
+    feature = "sqlite-seaorm",
+    feature = "sqlite-diesel"
+))]
 const OUT_OF_RANGE: &str = "INSERT INTO axa_constraint_parent (id, sex) VALUES (3, 'banana')";
+#[cfg(any(
+    feature = "mysql-sqlx",
+    feature = "mysql-toasty",
+    feature = "sqlite-sqlx",
+    feature = "sqlite-seaorm",
+    feature = "sqlite-diesel"
+))]
 const MISSING: &str = "INSERT INTO axa_constraint_parent (id, name) VALUES (4, NULL)";
+#[cfg(any(
+    feature = "mysql-sqlx",
+    feature = "mysql-toasty",
+    feature = "sqlite-sqlx",
+    feature = "sqlite-seaorm",
+    feature = "sqlite-diesel"
+))]
 const NOT_A_CONSTRAINT: &str = "SELECT * FROM axa_constraint_no_such_table";
 
+#[cfg(any(
+    feature = "mysql-sqlx",
+    feature = "mysql-toasty",
+    feature = "sqlite-sqlx",
+    feature = "sqlite-seaorm",
+    feature = "sqlite-diesel"
+))]
 async fn assert_answers(response: Response, status: StatusCode, reason: &str) {
     assert_eq!(response.status(), status);
     assert_eq!(
@@ -77,6 +135,13 @@ async fn assert_answers(response: Response, status: StatusCode, reason: &str) {
 
 /// Each statement that breaks a constraint answers as the caller's mistake, and one that
 /// breaks none answers `500`, whatever the database.
+#[cfg(any(
+    feature = "mysql-sqlx",
+    feature = "mysql-toasty",
+    feature = "sqlite-sqlx",
+    feature = "sqlite-seaorm",
+    feature = "sqlite-diesel"
+))]
 async fn assert_each_constraint(fails: impl AsyncFn(&'static str) -> Response) {
     assert_answers(fails(DUPLICATE).await, StatusCode::CONFLICT, "conflict").await;
     assert_answers(fails(NO_PARENT).await, StatusCode::CONFLICT, "conflict").await;
@@ -263,4 +328,59 @@ async fn a_violated_constraint_through_mysql_toasty_is_the_callers_mistake() {
         Error::from(error).into_response()
     })
     .await;
+}
+
+#[cfg(feature = "mssql")]
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MSSQL_URL"]
+async fn a_broken_sql_server_constraint_answers_as_on_other_databases() {
+    let uri = std::env::var("AXA_TEST_MSSQL_URL").expect("AXA_TEST_MSSQL_URL");
+    let pool = axa::mssql::connect(&axa::mssql::PoolConfig::new(uri))
+        .await
+        .unwrap();
+    let mut connection = pool.get().await.unwrap();
+    let mut run = async |sql: &str| -> std::result::Result<(), axa::mssql::mssql::error::Error> {
+        connection.simple_query(sql).await?.into_results().await?;
+        Ok(())
+    };
+    run("DROP TABLE IF EXISTS axa_error_check").await.unwrap();
+    run(
+        "CREATE TABLE axa_error_check (id INT PRIMARY KEY, size INT NOT NULL CHECK (size > 0),
+        parent INT REFERENCES axa_error_check (id))",
+    )
+    .await
+    .unwrap();
+    run("INSERT INTO axa_error_check VALUES (1, 1, NULL)")
+        .await
+        .unwrap();
+    for (sql, status) in [
+        (
+            "INSERT INTO axa_error_check VALUES (1, 1, NULL)",
+            StatusCode::CONFLICT,
+        ),
+        (
+            "INSERT INTO axa_error_check VALUES (2, 0, NULL)",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "INSERT INTO axa_error_check VALUES (3, NULL, NULL)",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "INSERT INTO axa_error_check VALUES (4, 1, 99)",
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        let error: Error = run(sql).await.unwrap_err().into();
+        let response = error.into_response();
+        assert_eq!(response.status(), status, "{sql}");
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            axa::problem::PROBLEM_JSON
+        );
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(!body.contains("axa_error_check"), "{body}");
+    }
+    run("DROP TABLE axa_error_check").await.unwrap();
 }

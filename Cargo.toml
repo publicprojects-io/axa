@@ -109,6 +109,12 @@ path = "tests/opentelemetry_span.rs"
 name = "outbox_shutdown"
 path = "tests/outbox_shutdown.rs"
 
+# SRV-23: the group each client agrees on. Installs the process's provider.
+[[test]]
+name = "post_quantum"
+path = "tests/post_quantum.rs"
+required-features = ["post-quantum-cryptography", "http-client", "keycloak", "mail", "mssql", "mysql-diesel", "opentelemetry", "postgres-diesel", "postgres-sqlx", "postgres-toasty", "redis", "storage"]
+
 [[test]]
 name = "request_logging"
 path = "tests/request_logging.rs"
@@ -192,6 +198,18 @@ tracing = ["dep:axa-tracing"]
 versioning = ["dep:axa-accepts-version-negotiation"]
 # Bounded multipart uploads, files spooled to temporary files, as `axa::upload`.
 upload = ["dep:tempfile", "tokio/fs", "tokio/io-util"]
+# TLS key exchange with the hybrid `X25519MLKEM768`, for the connections that take the
+# process's rustls provider: `axa::tls` then installs aws-lc-rs in place of ring. Off
+# by default, as it builds AWS-LC with a C compiler. sqlx connections stay classical.
+post-quantum-cryptography = [
+  "rustls/aws-lc-rs",
+  "rustls/prefer-post-quantum",
+  "axa-http-client?/post-quantum-cryptography",
+  "axa-mysql-diesel?/post-quantum-cryptography",
+  "axa-postgres-diesel?/post-quantum-cryptography",
+  "axa-redis-cache?/post-quantum-cryptography",
+  "axa-storage-with-apache-arrow-and-aws?/post-quantum-cryptography",
+]
 # Zstd for response compression and request decompression, beside gzip, Brotli, and
 # deflate. Off by default, as it builds the C zstd library with a C compiler.
 zstd = ["tower-http/compression-zstd", "tower-http/decompression-zstd"]
@@ -261,11 +279,16 @@ validator = { version = "0.21", optional = true }
 
 sea-orm = { version = "2.0", default-features = false, features = ["runtime-tokio-rustls"], optional = true }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "json", "uuid"], optional = true }
-# The one TLS crypto provider every connection shares (`axa::tls`), ring, as every Axa
-# crate uses. Already in the build through sqlx and the others.
+# The one TLS crypto provider every connection shares (`axa::tls`): ring, as every Axa
+# crate uses, or aws-lc-rs with `post-quantum-cryptography`. Already in the build
+# through sqlx and the others.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
 [dev-dependencies]
+# A throwaway certificate for the handshake in `axa::tls`'s tests, so no private key is
+# kept in the repository. Already in the build through the OpenTelemetry crate's tests.
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 validator = { version = "0.21", features = ["derive"] }
 # `html!` names the `maud` crate, so the `maud` feature's test depends on it as a service does.
 maud = { version = "0.27", default-features = false }

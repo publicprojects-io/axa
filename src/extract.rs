@@ -389,7 +389,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_path_that_does_not_fit_its_route_is_a_server_fault() {
-        let app = Router::new().route("/", get(|Path(_): Path<u32>| async {}));
+        async fn take_num(Path(_): Path<u32>) {}
+        let app = Router::new()
+            .route("/", get(take_num))
+            .route("/{n}", get(take_num));
+        assert_eq!(
+            app.clone()
+                .oneshot(Request::get("/7").body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
         let request = Request::get("/").body(Body::empty()).unwrap();
         let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -498,6 +509,14 @@ mod tests {
                 format!("{:?}", change.size)
             }),
         );
+        let ok_request = Request::patch("/me")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"size":4}"#))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(ok_request).await.unwrap().status(),
+            StatusCode::OK
+        );
         let request = Request::patch("/me")
             .header(CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"size":"secret"}"#))
@@ -508,6 +527,13 @@ mod tests {
         let body = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(!body.contains("secret"), "{body}");
         assert!(body.contains("#/size"), "{body}");
+    }
+
+    #[test]
+    fn form_context_from_a_non_object_starts_empty() {
+        let state = FormContext::new(&"plain string");
+        assert!(state.values.is_empty());
+        assert!(state.errors.is_empty());
     }
 
     fn form_app() -> Router {

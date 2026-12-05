@@ -8,7 +8,7 @@
 //! cuts a request off.
 //!
 //! ```sh
-//! AXA_TEST_DB_URL=postgres://... cargo test --features idempotency --test idempotency -- --ignored --test-threads=1
+//! AXA_TEST_DB_URL=postgres://... cargo test --features idempotency --test main -- --ignored --test-threads=1 idempotency::
 //! ```
 
 #![cfg(feature = "idempotency")]

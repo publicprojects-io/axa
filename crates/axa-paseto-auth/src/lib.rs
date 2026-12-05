@@ -170,8 +170,42 @@ impl GuardConfig {
     /// Add a `POST` suffix that counts as destructive.
     #[must_use]
     pub fn destructive_post_suffix(mut self, suffix: impl Into<String>) -> Self {
-        self.destructive_post_suffixes.push(suffix.into());
+        let suffix = suffix.into();
+        let trimmed = suffix.trim_end_matches('/');
+        if !trimmed.is_empty() {
+            self.destructive_post_suffixes.push(trimmed.to_string());
+        }
         self
+    }
+
+    /// Decode a percent-encoded path segment, failing closed (`None`) on invalid `%`
+    /// escapes or decoded slashes, backslashes, or NUL bytes.
+    fn decode_segment(segment: &str) -> Option<String> {
+        if !segment.contains('%') {
+            return (!segment.contains(['\\', '\0'])).then(|| segment.to_string());
+        }
+        let bytes = segment.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0_usize;
+        while let Some(&b) = bytes.get(i) {
+            if b == b'%' {
+                let hi = bytes.get(i.checked_add(1)?).copied()?;
+                let lo = bytes.get(i.checked_add(2)?).copied()?;
+                if !(hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit()) {
+                    return None;
+                }
+                let decoded = std::str::from_utf8(&[hi, lo])
+                    .ok()
+                    .and_then(|hex| u8::from_str_radix(hex, 16).ok())?;
+                out.push(decoded);
+                i = i.checked_add(3)?;
+            } else {
+                out.push(b);
+                i = i.checked_add(1)?;
+            }
+        }
+        let text = String::from_utf8(out).ok()?;
+        (!text.contains(['/', '\\', '\0'])).then_some(text)
     }
 
     /// Whether `path` needs no token.
@@ -179,16 +213,27 @@ impl GuardConfig {
     /// A prefix matches only on a whole path segment, so a public
     /// `/swagger-ui` does not also open `/swagger-uiX`. An empty prefix, as a
     /// trailing comma in a list can leave, matches nothing, as it would otherwise
-    /// open every path.
+    /// open every path. Any path containing a `.` or `..` segment (literal or
+    /// percent-encoded) or malformed escape is never matched by a prefix, so
+    /// downstream path normalisation cannot climb out of it.
     #[must_use]
     pub fn is_public(&self, path: &str) -> bool {
-        self.public_paths.iter().any(|public| public == path)
-            || self.public_prefixes.iter().any(|prefix| {
-                !prefix.is_empty()
-                    && path
-                        .strip_prefix(prefix.as_str())
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-            })
+        if self.public_paths.iter().any(|public| public == path) {
+            return true;
+        }
+        if path.split('/').any(|segment| {
+            Self::decode_segment(segment)
+                .is_none_or(|decoded| matches!(decoded.as_str(), "." | ".."))
+        }) {
+            return false;
+        }
+        self.public_prefixes.iter().any(|prefix| {
+            let prefix = prefix.trim_end_matches('/');
+            !prefix.is_empty()
+                && path
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
     }
 }
 
@@ -235,15 +280,23 @@ pub fn derive_action(method: &Method, path: &str, config: &GuardConfig) -> Actio
 /// Fails with `401` when the header is missing, is not text, or is not a
 /// bearer token.
 pub fn bearer_token(headers: &HeaderMap) -> Result<&str, Rejection> {
-    let header = headers
-        .get(AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .ok_or_else(invalid_token)?;
-    header
-        .strip_prefix("Bearer ")
-        .or_else(|| header.strip_prefix("bearer "))
-        .map(str::trim)
-        .ok_or_else(invalid_token)
+    let mut values = headers.get_all(AUTHORIZATION).iter();
+    let Some(first) = values.next() else {
+        return Err(invalid_token());
+    };
+    if values.next().is_some() {
+        return Err(invalid_token());
+    }
+    let header = first.to_str().map_err(|_| invalid_token())?;
+    let (scheme, token) = header.split_once(' ').ok_or_else(invalid_token)?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return Err(invalid_token());
+    }
+    let token = token.trim_matches(' ');
+    if token.is_empty() {
+        return Err(invalid_token());
+    }
+    Ok(token)
 }
 
 /// A service's guard: its config plus its live verifier and policy.
@@ -491,7 +544,15 @@ impl<S: Send + Sync> FromRequestParts<S> for AuthUser {
             .extensions
             .get::<Arc<Guard>>()
             .ok_or_else(invalid_token)?;
-        guard.claims(&parts.headers).map(Self)
+        guard.claims(&parts.headers).map(Self).map_err(|rejection| {
+            Refused {
+                rejection,
+                subject: None,
+                reason: None,
+                action: derive_action(&parts.method, parts.uri.path(), &guard.config),
+            }
+            .logged(parts.extensions.get::<IpAddr>().copied())
+        })
     }
 }
 
@@ -800,6 +861,21 @@ mod tests {
         assert_eq!(bearer_token(&headers).unwrap(), "abc");
         headers.insert(AUTHORIZATION, "bearer abc".parse().unwrap());
         assert_eq!(bearer_token(&headers).unwrap(), "abc");
+        headers.insert(AUTHORIZATION, "Bearer   ".parse().unwrap());
+        assert_eq!(
+            bearer_token(&headers).unwrap_err().0,
+            StatusCode::UNAUTHORIZED
+        );
+        headers.append(AUTHORIZATION, "Bearer abc".parse().unwrap());
+        assert_eq!(
+            bearer_token(&headers).unwrap_err().0,
+            StatusCode::UNAUTHORIZED
+        );
+        let cfg = config(true).destructive_post_suffix("/");
+        assert_eq!(derive_action(&Method::POST, "/a", &cfg), Action::Write);
+        assert!(!cfg.is_public("/swagger-ui/%2e%2e/secret"));
+        assert!(!cfg.is_public("/swagger-ui/%2fsecret"));
+        assert!(!cfg.is_public("/swagger-ui/%zz"));
     }
 
     // Enforcement off.
@@ -1213,6 +1289,16 @@ mod tests {
         let (status, body) = call(token(&json!({}))).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(body.contains(r#""code":"no_tenant""#), "{body}");
+
+        // Mounted without the guard middleware: fails closed rather than bypassing suspension.
+        let bare = Router::new()
+            .route("/api/open", get(|| async { "ok" }))
+            .layer(from_fn_with_state(
+                SuspendedCheck::new(|_| true),
+                refuse_suspended,
+            ));
+        let response = tenant_call(bare, "/api/open", None).await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[tokio::test]
@@ -1278,5 +1364,49 @@ mod tests {
         let text = format!("{:?}", guard(true));
         assert!(text.starts_with("Guard"), "{text}");
         assert!(text.contains("place"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use axum::http::Method;
+    use proptest::prelude::*;
+
+    use super::{Action, GuardConfig, derive_action};
+
+    proptest! {
+        #[test]
+        fn public_prefixes_refuse_encoded_dots_and_slashes(
+            prefix in "[a-z][a-z0-9_-]{1,12}",
+            trick in prop::sample::select(vec![
+                "%2e%2e",
+                "%2e",
+                "..",
+                ".",
+                "%2f",
+                "%5c",
+                "%zz",
+                "%00",
+            ]),
+        ) {
+            let config = GuardConfig::new("item").public_prefix(format!("/{prefix}"));
+            let ok_path = format!("/{prefix}/ok");
+            prop_assert!(config.is_public(&ok_path));
+
+            let bad_path = format!("/{prefix}/{trick}/secret");
+            prop_assert!(!config.is_public(&bad_path), "{}", bad_path);
+        }
+
+        #[test]
+        fn destructive_post_suffixes_survive_trailing_slashes(
+            resource in "[a-z]{1,12}",
+            suffix in prop::sample::select(vec![":delete", ":merge", ":purge"]),
+            slashes in 0_usize..5_usize,
+        ) {
+            let config = GuardConfig::new("item").destructive_post_suffix(suffix);
+            let trail = "/".repeat(slashes);
+            let path = format!("/api/{resource}{suffix}{trail}");
+            prop_assert_eq!(derive_action(&Method::POST, &path, &config), Action::Destructive);
+        }
     }
 }

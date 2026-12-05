@@ -381,8 +381,15 @@ impl Limiter {
     /// whether this is the moment to warn that all clients share one limit.
     fn one_proxy(&self, client: u64, address: Option<IpAddr>) -> bool {
         let private = address.is_some_and(|address| match address.to_canonical() {
-            IpAddr::V4(v4) => v4.is_private() || v4.is_loopback(),
-            IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
+            IpAddr::V4(v4) => {
+                v4.is_private()
+                    || v4.is_loopback()
+                    || v4.is_link_local()
+                    || (v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]))
+            }
+            IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.is_unique_local() || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
         });
         let mut table = self.lock();
         let next = match table.shared {
@@ -1380,6 +1387,14 @@ mod tests {
             !logged.iter().any(|line| line.contains("::1")),
             "{logged:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn cgnat_and_link_local_clients_are_warned_about_too() {
+        for addr in ["100.64.0.1", "169.254.1.1", "fe80::1"] {
+            let logged = logged_for(std::iter::repeat_n(addr, 100)).await;
+            assert_eq!(warnings(&logged).len(), 1, "{addr}: {logged:?}");
+        }
     }
 
     #[tokio::test]

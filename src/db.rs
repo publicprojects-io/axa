@@ -3,8 +3,9 @@
 //! Each database crate has the same shape: a `Pool`, a `PoolConfig`, `connect`,
 //! `ping`, `migrate`, `pending`, `truncate`, `dangerously_recreate`,
 //! `is_unique_violation`, and `quote_identifier`, and `revert` where its migrations
-//! have down steps. Here, each `PoolConfig` is built from [`Database`], and
-//! [`connect`] opens the handle [`crate::AppContext`] holds.
+//! have down steps. Here, each `PoolConfig` is built from the
+//! [database settings](crate::config::Database), and `connect` opens the handle
+//! [`crate::AppContext`] holds.
 
 #[cfg(all(feature = "mysql-seaorm", not(feature = "postgres-seaorm")))]
 pub use axa_mysql_seaorm::truncate_table;
@@ -75,7 +76,7 @@ impl From<&Database> for axa_postgres_diesel::PoolConfig {
     fn from(config: &Database) -> Self {
         Self {
             uri: config.uri.clone(),
-            max_connections: usize::try_from(config.max_connections).unwrap_or(usize::MAX),
+            max_connections: usize::try_from(config.max_connections).unwrap_or(usize::MAX), // ARI-12
             wait_timeout: std::time::Duration::from_millis(config.connect_timeout),
             statement_timeout_ms: config.statement_timeout_ms,
             application_name: config.application_name.clone(),
@@ -140,7 +141,7 @@ impl From<&Database> for axa_mysql_diesel::PoolConfig {
     fn from(config: &Database) -> Self {
         Self {
             uri: config.uri.clone(),
-            max_connections: usize::try_from(config.max_connections).unwrap_or(usize::MAX),
+            max_connections: usize::try_from(config.max_connections).unwrap_or(usize::MAX), // ARI-12
             wait_timeout: std::time::Duration::from_millis(config.connect_timeout),
             statement_timeout_ms: config.statement_timeout_ms,
             read_only: config.read_only,
@@ -201,7 +202,7 @@ impl From<&Database> for axa_sqlite_diesel::PoolConfig {
     fn from(config: &Database) -> Self {
         Self {
             uri: config.uri.clone(),
-            max_connections: usize::try_from(config.max_connections).unwrap_or(usize::MAX),
+            max_connections: usize::try_from(config.max_connections).unwrap_or(usize::MAX), // ARI-12
             wait_timeout: std::time::Duration::from_millis(config.connect_timeout),
             ..axa_sqlite_diesel::PoolConfig::new(String::new())
         }
@@ -227,24 +228,41 @@ impl From<&Database> for axa_sqlite_diesel::PoolConfig {
 pub async fn connect(config: &Database) -> Result<crate::context::Db> {
     crate::tls::install_provider();
     #[cfg(axa_db = "postgres_sqlx")]
-    let db = axa_postgres_sqlx::connect(&config.into()).await?;
+    return axa_postgres_sqlx::connect(&config.into())
+        .await
+        .map_err(Into::into);
     #[cfg(axa_db = "postgres_seaorm")]
-    let db = axa_postgres_seaorm::connect(&config.into()).await?;
+    return axa_postgres_seaorm::connect(&config.into())
+        .await
+        .map_err(Into::into);
     #[cfg(axa_db = "postgres_diesel")]
-    let db = axa_postgres_diesel::connect(&config.into()).await?;
+    return axa_postgres_diesel::connect(&config.into())
+        .await
+        .map_err(Into::into);
     #[cfg(axa_db = "mysql_sqlx")]
-    let db = axa_mysql_sqlx::connect(&config.into()).await?;
+    return axa_mysql_sqlx::connect(&config.into())
+        .await
+        .map_err(Into::into);
     #[cfg(axa_db = "mysql_seaorm")]
-    let db = axa_mysql_seaorm::connect(&config.into()).await?;
+    return axa_mysql_seaorm::connect(&config.into())
+        .await
+        .map_err(Into::into);
     #[cfg(axa_db = "mysql_diesel")]
-    let db = axa_mysql_diesel::connect(&config.into()).await?;
+    return axa_mysql_diesel::connect(&config.into())
+        .await
+        .map_err(Into::into);
     #[cfg(axa_db = "sqlite_sqlx")]
-    let db = axa_sqlite_sqlx::connect(&config.into()).await?;
+    return axa_sqlite_sqlx::connect(&config.into())
+        .await
+        .map_err(Into::into);
     #[cfg(axa_db = "sqlite_seaorm")]
-    let db = axa_sqlite_seaorm::connect(&config.into()).await?;
+    return axa_sqlite_seaorm::connect(&config.into())
+        .await
+        .map_err(Into::into);
     #[cfg(axa_db = "sqlite_diesel")]
-    let db = axa_sqlite_diesel::connect(&config.into()).await?;
-    Ok(db)
+    return axa_sqlite_diesel::connect(&config.into())
+        .await
+        .map_err(Into::into);
 }
 
 /// Open the handle [`crate::AppContext`] holds, from configuration, for the models
@@ -312,7 +330,22 @@ pub async fn require_row_security<S: AsRef<str>>(
     if found.holds() {
         return Ok(());
     }
-    let problem = row_security_problem(&found.role, found.bypasses, &found.unprotected);
+    enforce_row_security(&found.role, found.bypasses, &found.unprotected, environment)
+}
+
+#[cfg(any(
+    axa_db = "postgres_sqlx",
+    axa_db = "postgres_seaorm",
+    axa_db = "postgres_diesel",
+    axa_db = "postgres_toasty"
+))]
+fn enforce_row_security(
+    role: &str,
+    bypasses: bool,
+    unprotected: &[String],
+    environment: &crate::Environment,
+) -> Result<()> {
+    let problem = row_security_problem(role, bypasses, unprotected);
     if environment.is_production_like() {
         return Err(crate::Error::string(&problem));
     }
@@ -365,6 +398,48 @@ mod debug_tests {
         let text = super::row_security_problem("app", false, &tables);
         assert!(!text.contains("role app"), "{text}");
         assert!(text.contains("todos, notes"), "{text}");
+        let only_role = super::row_security_problem("app", true, &[]);
+        assert!(only_role.contains("role app"), "{only_role}");
+        assert!(!only_role.contains("these tables"), "{only_role}");
+
+        #[cfg(axa_db = "postgres_sqlx")]
+        {
+            assert!(
+                super::enforce_row_security("app", true, &tables, &crate::Environment::Production)
+                    .is_err()
+            );
+            assert!(
+                super::enforce_row_security("app", true, &tables, &crate::Environment::Development)
+                    .is_ok()
+            );
+        }
+    }
+
+    #[cfg(axa_db = "postgres_sqlx")]
+    #[tokio::test]
+    async fn connect_and_require_row_security_surface_driver_errors() {
+        let bad = crate::config::Database {
+            uri: "not-a-postgres-uri".to_string(),
+            min_connections: 1,
+            max_connections: 1,
+            connect_timeout: 50,
+            idle_timeout: 50,
+            enable_logging: false,
+            auto_migrate: false,
+            dangerously_truncate: false,
+            statement_timeout_ms: 0,
+            application_name: String::new(),
+            read_only: false,
+        };
+        assert!(super::connect(&bad).await.is_err());
+
+        let pool = sqlx::PgPool::connect_lazy("postgres://axa:axa@127.0.0.1:1/axa").unwrap();
+        pool.close().await;
+        assert!(
+            super::require_row_security(&pool, &["todos"], &crate::Environment::Production)
+                .await
+                .is_err()
+        );
     }
 }
 

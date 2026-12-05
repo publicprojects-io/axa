@@ -314,6 +314,11 @@ async fn jobs_in_flight_finish_at_shutdown_and_dropping_the_run_stops_them() {
     assert_eq!(stopped.done(), 0, "the job was stopped with its loop");
     // Left for stale recovery, as a crash would be.
     assert_eq!(state(&queue, cut_off).await, JobState::Running);
+    // Which hands it to a person, as it did not say it was safe to repeat. The same
+    // holds for a job left so by a process forced to exit before it marked it lost.
+    abandon(&queue, cut_off, 1).await;
+    assert_eq!(queue.requeue_stale().await.unwrap(), 0);
+    assert_eq!(state(&queue, cut_off).await, JobState::NeedsReview);
 }
 
 #[tokio::test]
@@ -1476,14 +1481,51 @@ async fn abandon(queue: &Queue, id: Uuid, attempts: i32) {
 
 #[tokio::test]
 #[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_lost_job_waits_for_review_unless_it_is_safe_to_repeat() {
+    let queue = fresh(quick()).await;
+    let job = || NewJob::new("Stale", serde_json::Value::Null).max_attempts(Some(3_i32));
+    let plain = queue.enqueue_job(&job()).await.unwrap();
+    let repeatable = queue.enqueue_job(&job().safe_to_repeat()).await.unwrap();
+    // A key takes another statement, which has to keep the declaration too.
+    let keyed = queue.enqueue_job(&job().unique("plain")).await.unwrap();
+    let keyed_repeatable = queue
+        .enqueue_job(&job().unique("repeatable").safe_to_repeat())
+        .await
+        .unwrap();
+    for id in [plain, repeatable, keyed, keyed_repeatable] {
+        abandon(&queue, id, 1).await;
+    }
+    assert_eq!(queue.requeue_stale().await.unwrap(), 2);
+    for id in [plain, keyed] {
+        assert_eq!(state(&queue, id).await, JobState::NeedsReview);
+        let info = queue.job(id).await.unwrap().unwrap();
+        assert_eq!(info.error.as_deref(), Some("abandoned by its worker"));
+    }
+    for id in [repeatable, keyed_repeatable] {
+        assert_eq!(state(&queue, id).await, JobState::Queued);
+    }
+    assert_eq!(queue.requeue_stale().await.unwrap(), 0);
+    assert_eq!(state(&queue, plain).await, JobState::NeedsReview);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
 async fn a_stale_job_with_tries_left_is_queued_again_and_one_without_fails() {
     let queue = fresh(quick()).await;
     let left = queue
-        .enqueue_job(&NewJob::new("Stale", serde_json::Value::Null).max_attempts(Some(3_i32)))
+        .enqueue_job(
+            &NewJob::new("Stale", serde_json::Value::Null)
+                .max_attempts(Some(3_i32))
+                .safe_to_repeat(),
+        )
         .await
         .unwrap();
     let spent = queue
-        .enqueue_job(&NewJob::new("Stale", serde_json::Value::Null).max_attempts(Some(1_i32)))
+        .enqueue_job(
+            &NewJob::new("Stale", serde_json::Value::Null)
+                .max_attempts(Some(1_i32))
+                .safe_to_repeat(),
+        )
         .await
         .unwrap();
     abandon(&queue, left, 1).await;
@@ -1501,7 +1543,11 @@ async fn a_queue_starting_recovers_a_job_a_dead_worker_left() {
     let gauge = Gauge::default();
     queue.handle("Stale", gauge.handler(0));
     let id = queue
-        .enqueue_job(&NewJob::new("Stale", serde_json::Value::Null).max_attempts(Some(3_i32)))
+        .enqueue_job(
+            &NewJob::new("Stale", serde_json::Value::Null)
+                .max_attempts(Some(3_i32))
+                .safe_to_repeat(),
+        )
         .await
         .unwrap();
     abandon(&queue, id, 1).await;
@@ -1510,6 +1556,30 @@ async fn a_queue_starting_recovers_a_job_a_dead_worker_left() {
     stop.send(true).unwrap();
     run.await.unwrap();
     assert_eq!(gauge.done(), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_table_from_before_the_declaration_gains_it_and_its_jobs_wait_for_review() {
+    let queue = fresh(quick()).await;
+    let old = queue
+        .enqueue("Stale", serde_json::Value::Null)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE axa_queue DROP COLUMN safe_to_repeat")
+        .execute(queue.pool())
+        .await
+        .unwrap();
+    assert!(Queue::connect_existing(&uri(), quick()).await.is_err());
+    // Twice, as every boot runs it.
+    for _ in 0_i32..2_i32 {
+        Queue::connect(&uri(), quick()).await.unwrap();
+    }
+    assert!(Queue::connect_existing(&uri(), quick()).await.is_ok());
+    // A job queued before the column did not say it was safe to repeat.
+    abandon(&queue, old, 1).await;
+    assert_eq!(queue.requeue_stale().await.unwrap(), 0);
+    assert_eq!(state(&queue, old).await, JobState::NeedsReview);
 }
 
 /// A tenant and the arguments, as a handler that takes a tenant saw them.
@@ -2034,4 +2104,66 @@ async fn a_job_that_panics_fails_and_its_loop_carries_on() {
     assert!(!error.contains("own text"), "{error}");
     stop.send(true).unwrap();
     run.await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_shutdown_does_not_give_up_marking_a_lost_job_for_review() {
+    let options = QueueOptions {
+        heartbeat_interval: Duration::from_millis(30),
+        ..quick()
+    };
+    let mut queue = fresh(options).await;
+    let started = Arc::new(AtomicUsize::new(0));
+    {
+        let started = started.clone();
+        queue.handle("Long", move |_| {
+            let started = started.clone();
+            async move {
+                started.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok::<(), String>(())
+            }
+        });
+    }
+    // The database refuses the review write, and nothing else, as in an outage.
+    for statement in [
+        "CREATE OR REPLACE FUNCTION block_review() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.status = 'needs_review' THEN RAISE 'review refused'; END IF; RETURN NEW; END $$",
+        "DROP TRIGGER IF EXISTS block_review ON axa_queue",
+        "CREATE TRIGGER block_review BEFORE UPDATE ON axa_queue FOR EACH ROW EXECUTE FUNCTION block_review()",
+    ] {
+        sqlx::raw_sql(statement)
+            .execute(queue.pool())
+            .await
+            .unwrap();
+    }
+    let id = queue
+        .enqueue("Long", serde_json::Value::Null)
+        .await
+        .unwrap();
+    let (queue, stop, run) = start(queue);
+    until(async || started.load(Ordering::SeqCst) == 1).await;
+    sqlx::query("UPDATE axa_queue SET attempts = attempts + 1, updated_at = now()")
+        .execute(queue.pool())
+        .await
+        .unwrap();
+    // Long enough to notice the claim is gone and fail to say so, then told to stop.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    stop.send(true).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!run.is_finished(), "the worker gave up on the review");
+    assert_eq!(state(&queue, id).await, JobState::Running);
+    sqlx::raw_sql("DROP TRIGGER block_review ON axa_queue")
+        .execute(queue.pool())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("the worker stops once the review is written")
+        .unwrap();
+    assert_eq!(state(&queue, id).await, JobState::NeedsReview);
+    // A second worker finds nothing to recover or run.
+    assert_eq!(queue.requeue_stale().await.unwrap(), 0);
+    assert!(!queue.run_one().await.unwrap());
+    assert_eq!(started.load(Ordering::SeqCst), 1);
 }

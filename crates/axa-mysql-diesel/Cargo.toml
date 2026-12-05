@@ -9,6 +9,12 @@ readme = "README.md"
 repository = "https://github.com/publicprojects-io/axa/"
 license = "MIT OR Apache-2.0 OR BSD-3-Clause OR GPL-2.0-only OR GPL-3.0-only OR OGL-UK-3.0 OR CC-BY-NC-SA-4.0"
 
+[features]
+default = []
+# TLS key exchange with the hybrid `X25519MLKEM768`, on aws-lc-rs in place of ring, which
+# needs a C compiler. `axa/post-quantum-cryptography` turns it on.
+post-quantum-cryptography = ["dep:rustls", "rustls/aws-lc-rs", "rustls/prefer-post-quantum"]
+
 [dependencies]
 diesel = { version = "2.4", default-features = false, features = ["mysql_backend"] }
 deadpool = { version = "0.13", default-features = false, features = ["managed", "rt_tokio_1"] }
@@ -17,6 +23,8 @@ diesel_migrations = "2.4"
 mysql_async = { version = "0.37", default-features = false, features = ["default-rustls-ring"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt"] }
+# Only to install aws-lc-rs before connecting, with `post-quantum-cryptography`.
+rustls = { version = "0.23", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

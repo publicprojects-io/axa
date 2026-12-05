@@ -169,10 +169,22 @@ impl Issued {
     }
 }
 
-/// The hex digits of a random v4 uuid, its fixed version and variant digits left out.
+impl Drop for Issued {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.token).into_bytes();
+        for byte in &mut bytes {
+            *byte = std::hint::black_box(0_u8);
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The hex digits of a random v4 uuid with its fixed version digit (`4`) left out
+/// (31 hex digits, 122 random bits; digit 16 keeps its two random lower bits).
 fn random_hex() -> String {
     let hex = Uuid::new_v4().simple().to_string();
-    // Digit 12 is the version, always `4`, and digit 16 holds the variant bits.
+    // Digit 12 is the fixed version nibble (`4`); two calls give 62 hex digits and 244
+    // random bits.
     hex.char_indices()
         .filter(|(index, _)| *index != 12)
         .map(|(_, digit)| digit)
@@ -211,6 +223,16 @@ pub fn issue(prefix: &Prefix) -> Issued {
 pub struct Presented {
     id: String,
     secret: String,
+}
+
+impl Drop for Presented {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.secret).into_bytes();
+        for byte in &mut bytes {
+            *byte = std::hint::black_box(0_u8);
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl fmt::Debug for Presented {
@@ -255,7 +277,7 @@ pub fn parse_bearer(authorization: &str, prefix: &Prefix) -> Option<Presented> {
     if !scheme.eq_ignore_ascii_case("bearer") {
         return None;
     }
-    parse(token.trim_start_matches(' '), prefix)
+    parse(token.trim_matches(' '), prefix)
 }
 
 /// What a service keeps of one token, in its own table.
@@ -275,13 +297,14 @@ pub struct Record {
     pub last_used_at: Option<SystemTime>,
 }
 
-/// Compare in time that depends only on the length of `expected`.
+/// Compare in time that depends only on `expected`'s length.
 fn same_bytes(expected: &[u8], sent: &[u8]) -> bool {
-    let mut difference = u8::from(expected.len() != sent.len());
-    for (index, byte) in expected.iter().enumerate() {
-        difference |= byte ^ sent.get(index).copied().unwrap_or(0);
+    let mut diff = u8::from(expected.len() != sent.len());
+    for (index, &byte) in expected.iter().enumerate() {
+        let other = sent.get(index).copied().unwrap_or(0_u8);
+        diff |= byte ^ other;
     }
-    difference == 0
+    std::hint::black_box(diff) == 0
 }
 
 impl Record {
@@ -477,7 +500,7 @@ mod tests {
         let token = issued.token();
         assert!(parse(token, &prefix()).is_some());
         assert!(parse_bearer(&format!("Bearer {token}"), &prefix()).is_some());
-        assert!(parse_bearer(&format!("bearer  {token}"), &prefix()).is_some());
+        assert!(parse_bearer(&format!("bearer  {token}  "), &prefix()).is_some());
         assert!(parse_bearer(&format!("Basic {token}"), &prefix()).is_none());
         assert!(parse(token, &Prefix::new("ppm").unwrap()).is_none());
         for bad in [
@@ -514,5 +537,66 @@ mod tests {
         let hex = random_hex();
         assert_eq!(hex.len(), 31);
         assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+    use std::time::{Duration, SystemTime};
+
+    use super::{Prefix, Record, Refused, issue, parse, parse_bearer};
+
+    proptest! {
+        #[test]
+        fn issued_tokens_round_trip_and_reject_single_byte_mutations(
+            prefix_str in "[a-z][a-z0-9]{1,15}",
+            flip in 0_usize..62_usize,
+            revoked in any::<bool>(),
+        ) {
+            let prefix = Prefix::new(&prefix_str).unwrap();
+            let issued = issue(&prefix);
+            let token = issued.token().to_string();
+            let debug = format!("{issued:?}");
+            prop_assert!(!debug.contains(&token));
+
+            let presented = parse(&token, &prefix).unwrap();
+            let bearer = format!("Bearer {token}");
+            prop_assert!(parse_bearer(&bearer, &prefix).is_some());
+
+            let now = SystemTime::UNIX_EPOCH
+                .checked_add(Duration::from_secs(1_000_000))
+                .ok_or_else(|| TestCaseError::fail("a time past the epoch"))?;
+            let record = Record {
+                id: issued.id().to_string(),
+                hash: issued.hash().to_string(),
+                scopes: Vec::new(),
+                expires_at: now.checked_add(Duration::from_secs(60)),
+                revoked,
+                last_used_at: None,
+            };
+            let result = record.verify(&presented, now);
+            if revoked {
+                prop_assert_eq!(result.unwrap_err(), Refused::Revoked);
+            } else {
+                prop_assert!(result.is_ok());
+            }
+
+            // Flip a byte inside the trailing secret portion.
+            let mut bad_token = token.into_bytes();
+            if let Some((sep, _)) = bad_token.iter().enumerate().rev().find(|&(_, &b)| b == b'_')
+                && let Some(target) = sep.checked_add(1).and_then(|s| s.checked_add(flip))
+                && let Some(slot) = bad_token.get_mut(target)
+            {
+                *slot = if *slot == b'0' { b'1' } else { b'0' };
+                let bad_str = String::from_utf8(bad_token).unwrap();
+                if let Some(bad_presented) = parse(&bad_str, &prefix) {
+                    prop_assert_eq!(
+                        record.verify(&bad_presented, now).unwrap_err(),
+                        Refused::Mismatch
+                    );
+                }
+            }
+        }
     }
 }

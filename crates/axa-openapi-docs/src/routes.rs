@@ -97,15 +97,48 @@ pub fn drift(routes: &[(String, String)], document: &Value, not_documented: &[&s
     }
 }
 
+/// Percent-decode a URI fragment for JSON Pointer lookup, failing closed on invalid escapes
+/// or non-UTF-8 byte sequences.
+fn decode_pointer_fragment(pointer: &str) -> Option<String> {
+    let bytes = pointer.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0_usize;
+    while let Some(&byte) = bytes.get(i) {
+        if byte == b'%' {
+            let high = bytes.get(i.checked_add(1)?).copied()?;
+            let low = bytes.get(i.checked_add(2)?).copied()?;
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => b.checked_sub(b'0'),
+                    b'a'..=b'f' => b.checked_sub(b'a').and_then(|v| v.checked_add(10)),
+                    b'A'..=b'F' => b.checked_sub(b'A').and_then(|v| v.checked_add(10)),
+                    _ => None,
+                }
+            };
+            let value = hex(high)?
+                .checked_mul(16)
+                .and_then(|v| v.checked_add(hex(low)?))?;
+            decoded.push(value);
+            i = i.checked_add(3)?;
+        } else {
+            decoded.push(byte);
+            i = i.checked_add(1)?;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
 fn walk(value: &Value, document: &Value, dangling: &mut Vec<String>) {
     match value {
         Value::Object(map) => {
             for (key, child) in map {
                 if key == "$ref"
                     && let Some(target) = child.as_str()
-                    && target
-                        .strip_prefix('#')
-                        .is_some_and(|pointer| document.pointer(pointer).is_none())
+                    && target.strip_prefix('#').is_some_and(|pointer| {
+                        decode_pointer_fragment(pointer)
+                            .and_then(|decoded| document.pointer(&decoded))
+                            .is_none()
+                    })
                 {
                     dangling.push(target.to_string());
                 }
@@ -218,5 +251,44 @@ mod tests {
     fn a_reference_to_another_file_is_left_alone() {
         let document = json!({ "a": { "$ref": "other.json#/Thing" } });
         assert_eq!(dangling_refs(&document), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_percent_encoded_reference_resolves_and_a_bad_escape_is_reported() {
+        let document = json!({
+            "components": { "schemas": { "My Thing": {}, "oO": {} } },
+            "ok": { "$ref": "#/components/schemas/My%20Thing" },
+            "hex_case": { "$ref": "#/components/schemas/%6f%4F" },
+            "bad": { "$ref": "#/components/schemas/My%ZZThing" }
+        });
+        assert_eq!(
+            dangling_refs(&document),
+            ["#/components/schemas/My%ZZThing"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+    use serde_json::json;
+
+    use super::dangling_refs;
+
+    proptest! {
+        #[test]
+        fn dangling_refs_resolves_present_keys_and_flags_missing_ones(
+            present in "[a-zA-Z0-9_]{1,16}",
+            missing in "[a-zA-Z0-9_]{1,16}",
+        ) {
+            prop_assume!(present != missing);
+            let doc = json!({
+                "components": { "schemas": { present.clone(): {} } },
+                "good": { "$ref": format!("#/components/schemas/{present}") },
+                "bad": { "$ref": format!("#/components/schemas/{missing}") },
+            });
+            let bad_ref = format!("#/components/schemas/{missing}");
+            prop_assert_eq!(dangling_refs(&doc), vec![bad_ref]);
+        }
     }
 }

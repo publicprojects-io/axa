@@ -18,6 +18,7 @@ tracing = "0.1"
 [dev-dependencies]
 base64 = "0.23"
 ed25519-dalek = "3.0"
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 rusty_paseto = { version = "0.10", default-features = false, features = ["v4_public", "serde_json"] }
 serde_json = "1"
 sha2 = "0.11"
