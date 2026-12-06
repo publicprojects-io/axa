@@ -5,6 +5,10 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-06
+
+This covers `axa` 0.25.0, `axa-test` 0.16.0, and `axa-accepts-version-negotiation` 0.3.1, `axa-api-tokens` 0.1.1, `axa-cursor-pagination` 0.1.5, `axa-http-client` 0.2.3, `axa-idempotency-key` 0.3.1, `axa-keycloak-auth` 0.5.4, `axa-mail` 0.1.4, `axa-minijinja-templates` 0.1.1, `axa-mssql` 0.1.1, `axa-mysql-diesel` 0.3.2, `axa-mysql-job-queue` 0.5.1, `axa-mysql-seaorm` 0.2.1, `axa-mysql-sqlx` 0.2.1, `axa-mysql-toasty` 0.3.1, `axa-openapi-docs` 0.1.2, `axa-opentelemetry` 0.1.2, `axa-paseto-auth` 0.7.4, `axa-postgres-diesel` 0.4.2, `axa-postgres-job-queue` 0.7.1, `axa-postgres-seaorm` 0.4.2, `axa-postgres-sqlx` 0.2.2, `axa-postgres-toasty` 0.3.1, `axa-redis-cache` 0.3.1, `axa-request-rate-limit` 0.3.5, `axa-sqlite-job-queue` 0.3.1, `axa-storage-with-apache-arrow-and-aws` 0.1.1, `axa-tracing` 0.1.2, `axa-transactional-outbox` 0.5.0, `axa-web-session` 0.3.3, `axa-webhooks` 0.1.3. No other crate is published. To upgrade, read [Upgrading to Axa 0.25](help/upgrading-to-0.25/index.md). The published `axa` lacks the `sqlite-*` features, as the SQLite crates stay unpublished, except `axa-sqlite-job-queue`.
+
 ### Added
 
 - `post-quantum-cryptography` feature, off by default: TLS 1.3 connections prefer the
