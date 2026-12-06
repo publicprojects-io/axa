@@ -29,7 +29,7 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - `axa::storage::install_ring_provider` is deprecated for `install_provider`.
   `ring` is still built with the `keycloak`, `paseto`, `postgres-toasty`, and `mssql`
   features, whose dependencies name it.
-- Upgrading, `axa-transactional-outbox`: `erase` fails with the new `Refused::InFlight`,
+- Upgrading, `axa-transactional-outbox` 0.5.0: `erase` fails with the new `Refused::InFlight`,
   writing nothing, while the event is being published, so that it no longer reports
   success while a publisher holds the payload (OBX-42). To upgrade:
   - Run `SETUP_STATEMENTS` again. They add `axa_outbox_owed.sending_since`, and

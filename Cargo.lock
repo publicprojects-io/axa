@@ -1098,7 +1098,7 @@ dependencies = [
 
 [[package]]
 name = "axa-transactional-outbox"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "chacha20poly1305",
  "sea-orm",

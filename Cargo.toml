@@ -217,7 +217,7 @@ axa-postgres-diesel = { version = "0.4.1", path = "crates/axa-postgres-diesel", 
 axa-environment = { version = "0.2.0", path = "crates/axa-environment" }
 axa-idempotency-key = { version = "0.3.0", path = "crates/axa-idempotency-key", optional = true }
 axa-openapi-docs = { version = "0.1.1", path = "crates/axa-openapi-docs", optional = true }
-axa-transactional-outbox = { version = "0.4.1", path = "crates/axa-transactional-outbox", optional = true }
+axa-transactional-outbox = { version = "0.5.0", path = "crates/axa-transactional-outbox", optional = true }
 axa-cursor-pagination = { version = "0.1.4", path = "crates/axa-cursor-pagination", optional = true }
 axa-webhooks = { version = "0.1.2", path = "crates/axa-webhooks", optional = true }
 axa-api-tokens = { version = "0.1.0", path = "crates/axa-api-tokens", optional = true }
