@@ -17,7 +17,7 @@ to read the whole path from `main.rs` down. Reach for plain Axum whenever Axa ha
 opinion, because everything Axa returns is plain Axum.
 
 Check the version in the project's `Cargo.toml` before relying on a detail here. This
-skill describes 0.24, and says so where an earlier version differs.
+skill describes 0.25, and says so where an earlier version differs.
 
 ## Where the truth lives
 
@@ -29,7 +29,7 @@ Read these rather than guessing at an API:
 | Everything Axa provides, with examples | [README](https://github.com/publicprojects-io/axa/blob/main/README.md) |
 | Exact behaviour, and the test proving it | [Specification](https://github.com/publicprojects-io/axa/blob/main/spec/index.md) |
 | What changed between versions | [Changelog](https://github.com/publicprojects-io/axa/blob/main/CHANGELOG.md) |
-| Upgrading to 0.24 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.24/index.md) |
+| Upgrading to 0.25 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.25/index.md) |
 | Upgrading to 0.23 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.23/index.md) |
 | A service with its own store, not one of Axa's databases | [Guide](https://github.com/publicprojects-io/axa/blob/main/help/a-service-with-its-own-store/index.md) |
 | Upgrading to 0.22 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.22/index.md) |
@@ -49,12 +49,12 @@ Read these rather than guessing at an API:
 
 ```toml
 [dependencies]
-axa = { version = "0.24", features = ["postgres-sqlx", "queue"] }
+axa = { version = "0.25", features = ["postgres-sqlx", "queue"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [dev-dependencies]
-axa-test = "0.15"
+axa-test = "0.16"
 ```
 
 Turn on only the features a service uses, since each one adds to what an auditor must

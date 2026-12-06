@@ -1,6 +1,6 @@
 [package]
 name = "axa-request-rate-limit"
-version = "0.3.4"
+version = "0.3.5"
 edition = "2024"
 rust-version.workspace = true
 authors = ["Joel Parker Henderson <joel@joelparkerhenderson.com>"]

@@ -5,11 +5,17 @@ This document outlines the planned development path for axa. See
 
 ---
 
-## Current Version: 0.24.2
+## Current Version: 0.25.0
 
 ---
 
 ## Recently Completed
+
+### Version 0.25.0
+- Post-quantum TLS, T-95: the `post-quantum-cryptography` feature, and aws-lc-rs in place of ring
+  as the TLS provider of every connection, sqlx included, T-96 and T-101
+- Fixes to the job queues, the outbox, the local store, and the test resets, and
+  `axa-transactional-outbox` 0.5.0
 
 ### Version 0.24.2
 - SQL Server, T-54: the `mssql` feature, `axa::mssql` over `axa-mssql` 0.1.0, a pool,

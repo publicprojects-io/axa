@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "axa"
-version = "0.24.2"
+version = "0.25.0"
 dependencies = [
  "async-trait",
  "axa-accepts-version-negotiation",
@@ -638,7 +638,7 @@ dependencies = [
 
 [[package]]
 name = "axa-accepts-version-negotiation"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "axa-problem",
  "axum",
@@ -649,7 +649,7 @@ dependencies = [
 
 [[package]]
 name = "axa-api-tokens"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "proptest",
  "sha2 0.11.1",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "axa-cursor-pagination"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -675,7 +675,7 @@ version = "0.2.0"
 
 [[package]]
 name = "axa-http-client"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "axum",
  "bytes",
@@ -688,7 +688,7 @@ dependencies = [
 
 [[package]]
 name = "axa-idempotency-key"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "axa-problem",
  "axum",
@@ -705,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "axa-keycloak-auth"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "axum",
  "axum-keycloak-auth",
@@ -725,7 +725,7 @@ dependencies = [
 
 [[package]]
 name = "axa-mail"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "lettre",
  "proptest",
@@ -745,7 +745,7 @@ dependencies = [
 
 [[package]]
 name = "axa-minijinja-templates"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "minijinja",
@@ -757,7 +757,7 @@ dependencies = [
 
 [[package]]
 name = "axa-mssql"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "deadpool",
  "mssql",
@@ -770,7 +770,7 @@ dependencies = [
 
 [[package]]
 name = "axa-mysql-diesel"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "deadpool",
  "diesel",
@@ -784,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "axa-mysql-job-queue"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "croner",
  "jiff 1.0.2",
@@ -797,7 +797,7 @@ dependencies = [
 
 [[package]]
 name = "axa-mysql-seaorm"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cruet",
  "heck 0.5.0",
@@ -809,7 +809,7 @@ dependencies = [
 
 [[package]]
 name = "axa-mysql-sqlx"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "proptest",
  "sqlx",
@@ -818,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "axa-mysql-toasty"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "sqlx",
  "toasty",
@@ -828,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "axa-openapi-docs"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "axum",
  "proptest",
@@ -840,7 +840,7 @@ dependencies = [
 
 [[package]]
 name = "axa-opentelemetry"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "axum",
  "opentelemetry",
@@ -861,7 +861,7 @@ dependencies = [
 
 [[package]]
 name = "axa-paseto-auth"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "authentication-verifier",
  "axa-problem",
@@ -880,7 +880,7 @@ dependencies = [
 
 [[package]]
 name = "axa-postgres-diesel"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "deadpool",
  "diesel",
@@ -896,7 +896,7 @@ dependencies = [
 
 [[package]]
 name = "axa-postgres-job-queue"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "croner",
  "jiff 1.0.2",
@@ -910,7 +910,7 @@ dependencies = [
 
 [[package]]
 name = "axa-postgres-seaorm"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "cruet",
  "heck 0.5.0",
@@ -922,7 +922,7 @@ dependencies = [
 
 [[package]]
 name = "axa-postgres-sqlx"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "proptest",
  "sqlx",
@@ -931,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "axa-postgres-toasty"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "rustls",
  "toasty",
@@ -963,7 +963,7 @@ dependencies = [
 
 [[package]]
 name = "axa-redis-cache"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "redis",
  "rustls",
@@ -976,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "axa-request-rate-limit"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "axa-problem",
  "axum",
@@ -1006,7 +1006,7 @@ dependencies = [
 
 [[package]]
 name = "axa-sqlite-job-queue"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "croner",
  "jiff 1.0.2",
@@ -1039,7 +1039,7 @@ dependencies = [
 
 [[package]]
 name = "axa-storage-with-apache-arrow-and-aws"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "object_store",
@@ -1065,7 +1065,7 @@ dependencies = [
 
 [[package]]
 name = "axa-test"
-version = "0.15.1"
+version = "0.16.0"
 dependencies = [
  "authentication-verifier",
  "axa",
@@ -1086,7 +1086,7 @@ dependencies = [
 
 [[package]]
 name = "axa-tracing"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "axum",
  "tokio",
@@ -1114,7 +1114,7 @@ dependencies = [
 
 [[package]]
 name = "axa-web-session"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "axum",
  "axum_session",
@@ -1133,7 +1133,7 @@ dependencies = [
 
 [[package]]
 name = "axa-webhooks"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "axa-problem",
  "axum",
