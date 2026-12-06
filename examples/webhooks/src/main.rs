@@ -112,9 +112,8 @@ async fn notify(State(ctx): State<AppContext>, Json(event): Json<Event>) -> Resu
             ErrorDetail::new("subscriber_refused", detail),
         ))
     };
-    let request = match hooks.client.post(subscriber) {
-        Ok(request) => request,
-        Err(_) => return refused("SUBSCRIBER_URL may not be reached"),
+    let Ok(request) = hooks.client.post(subscriber) else {
+        return refused("SUBSCRIBER_URL may not be reached");
     };
     let sent = request
         .headers(headers)

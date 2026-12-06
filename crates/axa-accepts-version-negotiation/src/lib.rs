@@ -20,7 +20,7 @@
 use axa_problem::Problem;
 use axum::{
     extract::{Request, State},
-    http::{HeaderName, HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header::VARY},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -147,16 +147,27 @@ pub async fn negotiate_versions(
     negotiate(versions, req, next).await
 }
 
+const MAX_REQUESTED_VERSION_BYTES: usize = 64;
+
 async fn negotiate(versions: ApiVersions, req: Request, next: Next) -> Response {
     if !is_versioned_path(req.uri().path()) {
         return next.run(req).await;
     }
-    let requested = req
-        .headers()
-        .get(VERSION_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
-    match versions.resolve(requested.as_deref()) {
+    let mut values = req.headers().get_all(VERSION_HEADER).iter();
+    let first = values.next();
+    let duplicate = values.next().is_some();
+    let resolved = if duplicate {
+        Err(String::new())
+    } else {
+        match first {
+            None => versions.resolve(None),
+            Some(value) => match value.to_str() {
+                Ok(text) => versions.resolve(Some(text)),
+                Err(_) => Err(String::new()),
+            },
+        }
+    };
+    let mut response = match resolved {
         Ok(resolved) => {
             let mut response = next.run(req).await;
             response.headers_mut().insert(
@@ -165,11 +176,31 @@ async fn negotiate(versions: ApiVersions, req: Request, next: Next) -> Response 
             );
             response
         }
-        Err(bad) => Problem::new(StatusCode::NOT_ACCEPTABLE)
-            .with_extension("code", "unsupported_api_version".into())
-            .with_extension("requested", bad.into())
-            .with_extension("supported", serde_json::json!(versions.supported))
-            .into_response(),
+        Err(bad) => {
+            let echoed: String = bad.chars().take(MAX_REQUESTED_VERSION_BYTES).collect();
+            Problem::new(StatusCode::NOT_ACCEPTABLE)
+                .with_extension("code", "unsupported_api_version".into())
+                .with_extension("requested", echoed.into())
+                .with_extension("supported", serde_json::json!(versions.supported))
+                .into_response()
+        }
+    };
+    vary_on_version(response.headers_mut());
+    response
+}
+
+/// Tell a cache that the answer depends on the version asked for, beside whatever else
+/// it already varies on. `Vary: *` says that and more, so it is left alone.
+fn vary_on_version(headers: &mut HeaderMap) {
+    let named = headers
+        .get_all(VARY)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .any(|name| name == "*" || name.eq_ignore_ascii_case(VERSION_HEADER));
+    if !named {
+        headers.append(VARY, HeaderValue::from_static(VERSION_HEADER));
     }
 }
 
@@ -258,6 +289,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_versioned_answer_varies_on_the_version_asked_for() {
+        let app = Router::new()
+            .route("/api/plain", get(|| async { "ok" }))
+            .route("/api/other", get(|| async { ([(VARY, "origin")], "ok") }))
+            .route("/api/any", get(|| async { ([(VARY, "*")], "ok") }))
+            .route(
+                "/api/named",
+                get(|| async { ([(VARY, "Origin, Accepts-Version")], "ok") }),
+            )
+            .route("/fhir/metadata", get(|| async { "ok" }))
+            .layer(from_fn(require_version_mw));
+        let vary = |path: &'static str, version: &'static str| {
+            let app = app.clone();
+            async move {
+                let request = http::Request::get(path).header(VERSION_HEADER, version);
+                app.oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+                    .headers()
+                    .get_all(VARY)
+                    .iter()
+                    .map(|value| value.to_str().unwrap().to_string())
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(vary("/api/plain", "1.0").await, ["accepts-version"]);
+        assert_eq!(vary("/api/plain", "9.9").await, ["accepts-version"]);
+        assert_eq!(
+            vary("/api/other", "1.0").await,
+            ["origin", "accepts-version"]
+        );
+        assert_eq!(vary("/api/any", "1.0").await, ["*"]);
+        assert_eq!(vary("/api/named", "1.0").await, ["Origin, Accepts-Version"]);
+        assert_eq!(vary("/fhir/metadata", "1.0").await, Vec::<String>::new());
+    }
+
+    #[tokio::test]
     async fn an_unsupported_version_is_a_406() {
         let response = call("/api/things", Some("9.9")).await;
         assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
@@ -279,5 +347,32 @@ mod tests {
         let response = call("/fhir/metadata", Some("9.9")).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert!(!response.headers().contains_key(VERSION_HEADER));
+    }
+
+    #[tokio::test]
+    async fn duplicate_or_non_ascii_version_headers_are_refused() {
+        let router = Router::new()
+            .route("/api/things", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                ApiVersions::default(),
+                negotiate_versions,
+            ));
+
+        let dup = http::Request::builder()
+            .uri("/api/things")
+            .header(VERSION_HEADER, "1.0")
+            .header(VERSION_HEADER, "2.0")
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(dup).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
+
+        let non_ascii = http::Request::builder()
+            .uri("/api/things")
+            .header(VERSION_HEADER, HeaderValue::from_bytes(b"\xff").unwrap())
+            .body(Body::empty())
+            .unwrap();
+        let response = router.oneshot(non_ascii).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
     }
 }

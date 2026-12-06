@@ -16,10 +16,13 @@
     reason = "the toasty::Model derive generates underscore items"
 )]
 
+use std::time::Duration;
+
 use axa_mysql_toasty::{
     PoolConfig, connect, dangerously_recreate, error_number, is_unique_violation, migrate, pending,
     ping, sql_state, truncate,
 };
+use sqlx::{Connection as _, MySqlConnection};
 use toasty::migration::{MigrationFile, MigrationSet};
 use toasty_core::stmt::{Type, Value};
 
@@ -67,7 +70,13 @@ async fn fresh() -> axa_mysql_toasty::Pool {
         .await
         .expect("connect");
     let mut handle = db.clone();
-    for table in ["toasty_notes", "toasty_people", "__toasty_migrations"] {
+    // `toasty_stray` is left behind by a run that failed before it was dropped.
+    for table in [
+        "toasty_stray",
+        "toasty_notes",
+        "toasty_people",
+        "__toasty_migrations",
+    ] {
         toasty::sql::statement(format!("DROP TABLE IF EXISTS {table}"))
             .exec(&mut handle)
             .await
@@ -129,6 +138,7 @@ async fn migrations_apply_once_and_pending_names_the_rest() {
 async fn truncate_empties_tables_and_refuses_unsafe_names() {
     let mut db = fresh().await;
     migrate(&db, &MIGRATIONS).await.unwrap();
+    let before = scalar(&db, "SELECT CAST(CONNECTION_ID() AS SIGNED)").await;
     toasty::create!(Person {
         email: "a@example.org"
     })
@@ -151,6 +161,11 @@ async fn truncate_empties_tables_and_refuses_unsafe_names() {
         scalar(&db, "SELECT CAST(@@FOREIGN_KEY_CHECKS AS SIGNED)").await,
         1,
         "foreign key checks are back on"
+    );
+    assert_ne!(
+        scalar(&db, "SELECT CAST(CONNECTION_ID() AS SIGNED)").await,
+        before,
+        "the connection that had them off is not lent again"
     );
 
     // A table that is not there fails the truncate part way, and the one connection
@@ -176,6 +191,42 @@ async fn truncate_empties_tables_and_refuses_unsafe_names() {
         "what came before the failure was emptied"
     );
     truncate::<&str>(&db, &[]).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn a_truncate_no_one_waits_for_still_turns_foreign_key_checks_on() {
+    let mut db = fresh().await;
+    migrate(&db, &MIGRATIONS).await.unwrap();
+    toasty::create!(Person {
+        email: "a@example.org"
+    })
+    .exec(&mut db)
+    .await
+    .unwrap();
+
+    // A transaction elsewhere that has read the table holds `TRUNCATE` back, with
+    // foreign key checks already off.
+    let mut other = MySqlConnection::connect(&uri()).await.unwrap();
+    let mut reading = other.begin().await.unwrap();
+    sqlx::query("SELECT COUNT(*) FROM toasty_people")
+        .execute(&mut *reading)
+        .await
+        .unwrap();
+    let waited = tokio::time::timeout(
+        Duration::from_millis(500),
+        truncate(&db, &["toasty_people"]),
+    )
+    .await;
+    assert!(waited.is_err(), "the truncate is held back");
+    reading.rollback().await.unwrap();
+
+    // The one connection comes free only once the truncate is done.
+    assert_eq!(
+        scalar(&db, "SELECT CAST(@@FOREIGN_KEY_CHECKS AS SIGNED)").await,
+        1
+    );
+    assert!(Person::all().exec(&mut db).await.unwrap().is_empty());
 }
 
 #[tokio::test]

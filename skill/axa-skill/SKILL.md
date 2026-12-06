@@ -17,7 +17,7 @@ to read the whole path from `main.rs` down. Reach for plain Axum whenever Axa ha
 opinion, because everything Axa returns is plain Axum.
 
 Check the version in the project's `Cargo.toml` before relying on a detail here. This
-skill describes 0.23, and says so where an earlier version differs.
+skill describes 0.24, and says so where an earlier version differs.
 
 ## Where the truth lives
 
@@ -70,6 +70,11 @@ read. It needs Rust 1.98 or newer, on edition 2024.
 | Diesel, with no `libpq`. `AppContext::db` becomes a Diesel pool | `postgres-diesel` |
 | Toasty, before 1.0, with forward-only migrations. `AppContext::db` becomes a `toasty::Db` | `postgres-toasty` |
 | SQL Server: a pool, migrations, and test resets as `axa::mssql`, beside any database or none. It is not `AppContext::db` | `mssql` |
+| MySQL through sqlx, SeaORM, Diesel, or Toasty | `mysql-sqlx`, `mysql-seaorm`, `mysql-diesel`, `mysql-toasty` |
+| SQLite through sqlx, SeaORM, or Diesel (held from crates.io for RUSTSEC-2026-0459) | `sqlite-sqlx`, `sqlite-seaorm`, `sqlite-diesel` |
+| Opaque API tokens kept as SHA-256 hashes, with scopes and expiry | `api-tokens` |
+| Zstd response compression and request decompression (builds C zstd) | `zstd` |
+| TLS that prefers the hybrid `X25519MLKEM768`. Not for SQL Server below `Encrypt=strict` | `post-quantum-cryptography` |
 | Keycloak bearer tokens and ABAC | `keycloak` |
 | PASETO bearer tokens and ABAC | `paseto` |
 | Browser sessions | `session` |
@@ -345,8 +350,6 @@ a `down` does not protect `db reset`.
   stored value with `apply`.
 - A violated unique or foreign key constraint answers `409`, so a handler need not map
   it unless it means something else.
-- `PageParams::resolve` works with `?`. `Page::bounds` gives `LIMIT` and `OFFSET`, and
-  `Page::respond` answers the rows with the count headers.
 
 ## Connections
 
@@ -395,9 +398,14 @@ stops reading a response is dropped after `SEND_STALL_TIMEOUT_SECONDS`, 60 by de
   act to the insert-only `axa_job_acts`. Write the service's audit row on the same
   transaction. `by` and `reason` are codes of at most 200 characters with no line
   breaks. `queue.acts(&id)` reads them, after the job's row is gone too.
-- A job in **`needs_review`** lost its claim and was stopped, so it may have run in part
-  or twice. Nothing retries it: check what it did, then call `queue::retry`, which is
-  kept as `released`.
+- A job lost with its worker, by a crash or a forced stop, waits in `needs_review`.
+  Return `true` from `BackgroundWorker::safe_to_repeat`, or call
+  `NewJob::safe_to_repeat`, only for work that may be done again, even while the lost
+  run still goes on. Such a job is queued again while it has attempts left.
+  `max_attempts` alone does not rerun a lost job.
+- A job in **`needs_review`** was lost, or lost its claim and was stopped, so it may have
+  run in part or twice. Nothing retries it: check what it did, then call `queue::retry`,
+  which is kept as `released`. Watch `counts().needs_review`.
 - **Schedules** are `queue.every::<_, W>("name", interval, &args)?`, or
   `queue.cron::<_, W>("name", "0 2 * * *", &args)?` in UTC, in code, never config.
   Each due time is queued once across replicas, missed times come to one job, and a time
@@ -499,8 +507,10 @@ every change.
   `oldest_held` shows a forgotten hold. Put a failed event back with
   `outbox::release(&mut transaction, event_id, by, reason)`.
 - Nothing is swept. Erase a payload with `outbox::erase(&mut transaction, event_id, by,
-  reason)`, which keeps who and why. Prefer an id to a snapshot, and never put a secret
-  in a payload.
+  reason)`, which keeps who and why. It fails with `Refused::InFlight` while the event
+  is being published: try again later. A relay loop of your own calls
+  `Outbox::publishing` before each publish, and publishes only on `true`. Prefer an id
+  to a snapshot, and never put a secret in a payload.
 - `Outbox::connect` runs DDL at boot. Where a service's role may not, run
   `outbox::SETUP_STATEMENTS` in a migration and call `Outbox::connect_existing`, which
   refuses to start without the triggers. `axa_outbox_owed` is derived working state:
@@ -593,7 +603,7 @@ To boot with settings of the test's own rather than the process environment, imp
 `request_with::<App, _, _>(&[("HTTP_COMPRESSION", "false")], |server, ctx| ...)`: no
 `set_var`, and no tests run one at a time. A test whose service reads state once per
 process, such as a `OnceLock`, starts with `axa_test::own_process!();` and runs alone in a
-fresh process. Every `axa-test` boot installs ring as the rustls provider first, so a
+fresh process. Every `axa-test` boot installs aws-lc-rs as the rustls provider first, so a
 client built with reqwest's `rustls-no-provider` works in a test; a test that builds one
 without booting calls `axa::tls::install_provider()`. Since 0.21.
 

@@ -515,7 +515,9 @@ async fn accept_with(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
     let mut builder = http1::Builder::new();
-    // `Tracker` does this, as it says.
+    // `Tracker` enforces `header_read` from the first byte of each request and `keep_alive`
+    // while idle (hyper's `header_read_timeout` counts idle keep-alive time too and panics on
+    // durations that overflow `Instant`).
     builder.header_read_timeout(None);
     let slots = Arc::new(Semaphore::new(limits.max_connections));
     // Each connection holds a receiver, so the sender sees when the last has gone.
@@ -667,7 +669,8 @@ pub const METRICS_PATH: &str = "/metrics.prom";
 /// Whether `path` is one the internal port serves: a health route or the metrics.
 #[must_use]
 pub fn is_internal_path(path: &str) -> bool {
-    path == "/_health" || path.starts_with("/_health/") || path == METRICS_PATH
+    let trimmed = path.trim_end_matches('/');
+    trimmed == "/_health" || trimmed.starts_with("/_health/") || trimmed == METRICS_PATH
 }
 
 /// The `404` the main port gives an internal path, and the internal port any other.
@@ -693,13 +696,18 @@ async fn bind_and_serve(
     config: &Server,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
-    let address = format!("{}:{}", config.binding, config.port);
-    let listener = TcpListener::bind(&address).await?;
+    if config.internal_port == Some(config.port) {
+        return Err(crate::Error::string(
+            "PORT and INTERNAL_PORT must be different",
+        ));
+    }
+    let listener = TcpListener::bind((config.binding.as_str(), config.port)).await?;
+    let address = listener.local_addr()?.to_string();
     tracing::info!(address, "listening");
     let internal = match config.internal_port {
         Some(port) => {
-            let address = format!("{}:{port}", config.binding);
-            let internal = TcpListener::bind(&address).await?;
+            let internal = TcpListener::bind((config.binding.as_str(), port)).await?;
+            let address = internal.local_addr()?.to_string();
             tracing::info!(address, "listening for health and metrics");
             Some(internal)
         }
@@ -799,8 +807,16 @@ pub async fn run_once_migrated(
     .await
 }
 
+/// Serve `router`, run `queue`, or both, until `stop` resolves.
+///
+/// Hidden test hook for [`run`].
+///
+/// # Errors
+///
+/// As [`run`].
+#[doc(hidden)]
 #[cfg(feature = "queue")]
-pub(crate) async fn run_until(
+pub async fn run_until(
     router: Option<Router>,
     queue: Option<Arc<Queue>>,
     config: &Server,
@@ -811,8 +827,15 @@ pub(crate) async fn run_until(
 
 /// [`run_until`], with the job loops started only once `start_jobs` resolves, or not at
 /// all if the stop comes first.
+///
+/// Hidden test hook for [`run_once_migrated`].
+///
+/// # Errors
+///
+/// As [`run`].
+#[doc(hidden)]
 #[cfg(feature = "queue")]
-pub(crate) async fn run_after(
+pub async fn run_after(
     router: Option<Router>,
     queue: Option<Arc<Queue>>,
     config: &Server,
@@ -948,16 +971,12 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_lets_a_request_in_flight_finish() {
-        let (started_tx, started_rx) = oneshot::channel::<()>();
-        let started = std::sync::Arc::new(std::sync::Mutex::new(Some(started_tx)));
+        let (started_tx, mut started_rx) = watch::channel(false);
         let app = Router::new().route(
             "/slow",
             get(move || {
-                let started = started.lock().unwrap().take();
+                let _ = started_tx.send(true);
                 async move {
-                    if let Some(started) = started {
-                        let _ = started.send(());
-                    }
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     "finished"
                 }
@@ -976,7 +995,7 @@ mod tests {
             .await
             .unwrap();
         // Ask the server to stop only once the handler is really running.
-        started_rx.await.unwrap();
+        started_rx.wait_for(|v| *v).await.unwrap();
         stop_tx.send(()).unwrap();
 
         let mut response = String::new();
@@ -1335,17 +1354,46 @@ mod tests {
     #[tokio::test]
     async fn waiting_on_a_blocked_write_does_not_move_its_deadline() {
         let tracker = Tracker::new(stall(10_000, 0));
-        tracker.serving();
-        tracker.blocked();
         let deadline = |tracker: &Tracker| match *tracker.phase.borrow() {
             Phase::Serving(deadline) => deadline,
             Phase::Head(_) | Phase::Idle(_) => None,
         };
+        assert_eq!(deadline(&tracker), None);
+        // `blocked` in `Phase::Head` and a zero-byte `wrote` are harmless no-ops.
+        tracker.blocked();
+        tracker.wrote(&Poll::Ready(Ok(0)));
+        tracker.serving();
+        tracker.blocked();
         let first = deadline(&tracker);
         assert!(first.is_some());
         tokio::time::sleep(Duration::from_millis(5)).await;
         tracker.blocked();
         assert_eq!(deadline(&tracker), first);
+
+        // Dropping the phase sender leaves `overdue` pending forever.
+        let (tx, rx) = watch::channel(Phase::Serving(None));
+        drop(tx);
+        let overdue_task = tokio::spawn(overdue(rx));
+        tokio::task::yield_now().await;
+        assert!(!overdue_task.is_finished());
+        overdue_task.abort();
+
+        // A shutdown timeout that overflows `Instant` waits forever rather than panicking.
+        let overflow = Server {
+            shutdown_timeout_seconds: u64::MAX,
+            ..local()
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), grace(&overflow, Instant::now()))
+                .await
+                .is_err()
+        );
+        // `MAX_CONNECTIONS` above `Semaphore::MAX_PERMITS` is clamped cleanly.
+        let clamped = Limits::from(&Server {
+            max_connections: usize::MAX,
+            ..local()
+        });
+        assert_eq!(clamped.max_connections, Semaphore::MAX_PERMITS);
     }
 
     #[tokio::test]
@@ -1796,12 +1844,9 @@ mod tests {
             bind_and_serve(Router::new(), &config, std::future::ready(())).await
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
-        if server.is_finished() {
-            assert!(server.await.unwrap().is_ok());
-        } else {
-            server.abort();
-            assert!(!server.await.unwrap_err().is_panic());
-        }
+        assert!(!server.is_finished());
+        server.abort();
+        assert!(!server.await.unwrap_err().is_panic());
     }
 
     #[tokio::test]
@@ -1822,7 +1867,6 @@ mod tests {
         assert!(serve(Router::new(), &config).await.is_err());
     }
 
-    #[cfg(feature = "queue")]
     fn local() -> Server {
         Server {
             port: 0,
@@ -1864,20 +1908,20 @@ mod tests {
             ..config
         };
         let client = tokio::spawn(async move {
-            for _ in 0_i32..200_i32 {
-                if let Ok(mut stream) = tokio::net::TcpStream::connect(address).await {
-                    stream
-                        .write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n")
-                        .await
-                        .unwrap();
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    let _ = reach.send(());
-                    let mut held = Vec::new();
-                    let _ = stream.read_to_end(&mut held).await;
-                    return;
+            let mut stream = loop {
+                if let Ok(stream) = tokio::net::TcpStream::connect(address).await {
+                    break stream;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            };
+            stream
+                .write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = reach.send(());
+            let _hold = stream;
+            std::future::pending::<()>().await;
         });
         let stop = async move {
             let _ = reached.await;
@@ -1994,11 +2038,16 @@ mod tests {
         let _ = served.await;
     }
 
+    async fn things_handler() -> &'static str {
+        "things"
+    }
+
     #[tokio::test]
     async fn the_internal_port_takes_no_proxy_header_where_the_main_port_needs_one() {
+        assert_eq!(things_handler().await, "things");
         let router = Router::new()
             .route("/_health/live", get(|| async { "live" }))
-            .route("/api/things", get(|| async { "things" }));
+            .route("/api/things", get(things_handler));
         let (main, internal) = (free_port().await, free_port().await);
         let config = Server {
             port: main,
@@ -2048,7 +2097,14 @@ mod tests {
 
     #[test]
     fn only_the_health_routes_and_metrics_are_internal() {
-        for path in ["/_health", "/_health/live", "/_health/ready", METRICS_PATH] {
+        for path in [
+            "/_health",
+            "/_health/",
+            "/_health/live",
+            "/_health/ready",
+            METRICS_PATH,
+            "/metrics.prom/",
+        ] {
             assert!(is_internal_path(path), "{path}");
         }
         for path in [
@@ -2060,6 +2116,27 @@ mod tests {
         ] {
             assert!(!is_internal_path(path), "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn same_main_and_internal_port_is_refused() {
+        let config = Server {
+            port: 8080,
+            internal_port: Some(8080),
+            binding: "127.0.0.1".to_string(),
+            host: String::new(),
+            shutdown_timeout_seconds: 1,
+            shutdown_drain_seconds: 0,
+            header_read_timeout_seconds: 1,
+            keep_alive_timeout_seconds: 0,
+            send_stall_timeout_seconds: 0,
+            max_connections: 4,
+            proxy_protocol_from: Vec::new(),
+        };
+        let error = bind_and_serve(Router::new(), &config, async {})
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("INTERNAL_PORT"), "{error}");
     }
 
     #[tokio::test]
@@ -2084,5 +2161,117 @@ mod tests {
         run_until(Some(Router::new()), None, &local(), async {})
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_signal_installs_handlers_and_waits() {
+        let task = tokio::spawn(shutdown_signal());
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!task.is_finished());
+        task.abort();
+    }
+
+    #[cfg(feature = "queue")]
+    #[tokio::test]
+    async fn run_variants_and_queue_shutdown_paths_work_without_postgres() {
+        let config = local();
+        assert!(run(None, None, &config).await.is_err());
+        assert!(
+            run_once_migrated(None, None, &config, &crate::health::Checks::new())
+                .await
+                .is_err()
+        );
+
+        let queue = Arc::new(Queue::unreachable());
+        queue.pool().close().await;
+
+        // Worker-only run stops immediately when `stop` resolves.
+        run_until(None, Some(queue.clone()), &config, async {})
+            .await
+            .unwrap();
+
+        // Worker held back for migrations exits cleanly if `stop` arrives first.
+        run_after(
+            None,
+            Some(queue.clone()),
+            &config,
+            async {},
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+
+        // Server + worker stops the job loops if binding fails.
+        let bad = Server {
+            port: 1,
+            binding: "256.0.0.1".to_string(),
+            ..local()
+        };
+        assert!(
+            run_until(
+                Some(Router::new()),
+                Some(queue),
+                &bad,
+                std::future::pending()
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_protocol_without_header_timeout_accepts_request() {
+        let no_timeout_port = free_port().await;
+        let proxy_cfg = Server {
+            port: no_timeout_port,
+            binding: "127.0.0.1".to_string(),
+            header_read_timeout_seconds: 0,
+            proxy_protocol_from: vec!["127.0.0.1/32".parse().unwrap()],
+            ..local()
+        };
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let proxy_server = tokio::spawn(async move {
+            let _ = bind_and_serve(hello(), &proxy_cfg, async move {
+                let _ = stop_rx.await;
+            })
+            .await;
+        });
+        let mut connected = None;
+        for _ in 0_i32..50_i32 {
+            if let Ok(stream) = TcpStream::connect(("127.0.0.1", no_timeout_port)).await {
+                connected = Some(stream);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut stream = connected.unwrap();
+        stream
+            .write_all(b"PROXY TCP4 203.0.113.9 127.0.0.1 40000 80\r\nGET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(response(&mut stream).await.ends_with("hello"));
+        // Also hold a second connection open with no PROXY header while shutdown fires.
+        let _silent = TcpStream::connect(("127.0.0.1", no_timeout_port))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = stop_tx.send(());
+        let _ = proxy_server.await;
+
+        // Binding an internal port already in use returns an error.
+        let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let taken_port = taken.local_addr().unwrap().port();
+        let busy = Server {
+            port: 0,
+            internal_port: Some(taken_port),
+            ..local()
+        };
+        assert!(
+            bind_and_serve(Router::new(), &busy, async {})
+                .await
+                .is_err()
+        );
+        drop(taken);
     }
 }

@@ -1,6 +1,14 @@
 //! The relay: claiming, deciding, publishing, and recording.
 
-use std::{fmt, future::Future, time::Duration};
+use std::{
+    fmt,
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::Duration,
+};
 
 use serde_json::Value;
 use sqlx::{
@@ -43,7 +51,7 @@ const PROBES: [&str; 5] = [
     "SELECT id, event_id, outcome, relay, claim, reason, by, retry_at, at
      FROM axa_outbox_attempts LIMIT 0",
     "SELECT event_id, id, topic, key, tenant, state, claim, charges, reason, retry_at,
-            held_since, recheck_at
+            held_since, recheck_at, sending_since
      FROM axa_outbox_owed LIMIT 0",
     "SELECT claim, relay, heard_at FROM axa_outbox_leases LIMIT 0",
 ];
@@ -75,6 +83,7 @@ const CANDIDATES: &str = "SELECT o.event_id, o.id, o.charges, e.topic, e.kind, e
     LEFT JOIN axa_outbox_payloads p ON p.event_id = o.event_id
     WHERE o.state = 'pending' AND o.retry_at <= now()
       AND (o.recheck_at IS NULL OR o.recheck_at <= now())
+      AND o.id > $3
       AND (o.topic = ANY($2) OR NOT EXISTS (
           SELECT 1 FROM axa_outbox_owed earlier
           WHERE earlier.topic = o.topic AND earlier.key = o.key
@@ -114,6 +123,17 @@ const ENDED: &str = "WITH current AS (
     FROM current
     RETURNING id, outcome";
 const LOCK_OWED: &str = "SELECT 1 FROM axa_outbox_owed WHERE event_id = $1 FOR UPDATE";
+/// Marks a claimed event as being sent, which finds nothing once the claim has ended or
+/// the event is erased.
+const SENDING: &str = "UPDATE axa_outbox_owed
+    SET sending_since = coalesce(sending_since, now())
+    WHERE event_id = $1 AND state = 'claimed' AND claim = $2";
+/// Serializes concurrent late `delivered()` calls for one event even after its row in
+/// `axa_outbox_owed` has been deleted, preventing duplicate `'delivered'` attempts for
+/// the same `(event_id, claim)`. It also puts a publish's start and an erasure in one
+/// order.
+pub(crate) const LOCK_EVENT: &str =
+    "SELECT pg_advisory_xact_lock(hashtextextended(($1::uuid)::text, 0))";
 /// A success from a claim of this relay's that has not ended. The claim need not be
 /// the latest: a late success is kept as its own attempt, as the broker has the event
 /// whoever says so, and believing it spares a duplicate.
@@ -271,6 +291,9 @@ pub struct Outbox {
     options: OutboxOptions,
     relay: Uuid,
     unordered: Vec<String>,
+    /// The id a claim starts after: zero, or where the last one stopped for having read
+    /// as many pages of unopened events as one claim may. Shared by clones.
+    scan_from: Arc<AtomicI64>,
     #[cfg(feature = "encryption")]
     keys: Option<Keys>,
 }
@@ -297,6 +320,7 @@ impl Outbox {
             unordered: options.unordered(),
             options,
             relay: Uuid::new_v4(),
+            scan_from: Arc::new(AtomicI64::new(0)),
             #[cfg(feature = "encryption")]
             keys: None,
         })
@@ -432,79 +456,50 @@ impl Outbox {
         D: AsyncFn(&Claimed, &mut PgConnection) -> Result<Decision, sqlx::Error>,
         R: AsyncFn(&Attempt, &mut PgConnection) -> Result<(), sqlx::Error>,
     {
+        const MAX_UNOPENED_PAGES: usize = 8;
         self.recover_with(record).await?;
         let claim = Uuid::new_v4();
         let mut transaction = self.pool.begin().await?;
-        let rows = sqlx::query(CANDIDATES)
-            .bind(self.options.batch_size)
-            .bind(&self.unordered)
-            .fetch_all(&mut *transaction)
-            .await?;
         let mut taken = Taken::default();
-        for row in &rows {
-            let charges: i32 = row.try_get("charges")?;
-            let mut event = Claimed {
-                id: row.try_get("id")?,
-                attempts: charges.checked_add(1).ok_or_else(|| overflow("attempts"))?,
-                event_id: row.try_get("event_id")?,
-                topic: row.try_get("topic")?,
-                kind: row.try_get("kind")?,
-                key: row.try_get("key")?,
-                tenant: row.try_get("tenant")?,
-                payload: Value::Null,
-                relay: self.relay,
-                claim,
-            };
-            match self.payload_of(&event, row)? {
-                Ok(payload) => event.payload = payload,
-                Err(Unread::NoKey) => {
-                    count(&mut taken.unopened, "unopened")?;
-                    continue;
-                }
-                Err(Unread::Tampered) => {
-                    count(&mut taken.decided, "decided")?;
-                    let mut point = (&mut transaction).begin().await?;
-                    match self.tampered(record, &event, &mut point).await {
-                        Ok(()) => {
-                            point.commit().await?;
-                            tracing::error!(
-                                id = event.id,
-                                topic = event.topic,
-                                kind = event.kind,
-                                "outbox event no longer matches what was written, and is not published"
-                            );
-                        }
-                        Err(error) => {
-                            point.rollback().await?;
-                            self.defer(&mut transaction, &event, &error).await?;
-                        }
-                    }
-                    continue;
+        let mut after_id = self.scan_from.load(Ordering::Relaxed);
+        let mut resume = 0_i64;
+        let batch_limit = usize::try_from(self.options.batch_size).unwrap_or(0);
+        // Step past unopened sealed events in pages so a full batch of rows lacking a
+        // decryption key cannot starve newer events behind them, while still writing
+        // nothing to the unopened rows (OBX-34). A claim that reads all the pages it may
+        // leaves its place for the next, which would otherwise read the same ones for
+        // ever; one that does not starts the next from the oldest again.
+        for page in 1..=MAX_UNOPENED_PAGES {
+            let remaining = batch_limit
+                .checked_sub(taken.batch.len())
+                .and_then(|left| i64::try_from(left).ok())
+                .unwrap_or(0);
+            if remaining <= 0 {
+                break;
+            }
+            let rows = sqlx::query(CANDIDATES)
+                .bind(remaining)
+                .bind(&self.unordered)
+                .bind(after_id)
+                .fetch_all(&mut *transaction)
+                .await?;
+            let fetched = rows.len();
+            let mut page_unopened = 0_usize;
+            for row in &rows {
+                let id: i64 = row.try_get("id")?;
+                after_id = id;
+                if self
+                    .take_row(decide, record, &mut transaction, claim, row, &mut taken)
+                    .await?
+                {
+                    count(&mut page_unopened, "unopened")?;
                 }
             }
-            let mut point = (&mut transaction).begin().await?;
-            match self.decide_one(decide, record, &event, &mut point).await {
-                Ok(Decided::Deliver) => {
-                    point.commit().await?;
-                    taken.batch.push(event);
-                }
-                Ok(decided) => {
-                    point.commit().await?;
-                    count(&mut taken.decided, "decided")?;
-                    if matches!(decided, Decided::Refused) {
-                        tracing::info!(
-                            id = event.id,
-                            topic = event.topic,
-                            kind = event.kind,
-                            "outbox event refused by the service's decision"
-                        );
-                    }
-                }
-                Err(error) => {
-                    point.rollback().await?;
-                    count(&mut taken.decided, "decided")?;
-                    self.defer(&mut transaction, &event, &error).await?;
-                }
+            if page_unopened == 0 || i64::try_from(fetched).ok() != Some(remaining) {
+                break;
+            }
+            if page == MAX_UNOPENED_PAGES {
+                resume = after_id;
             }
         }
         if !taken.batch.is_empty() {
@@ -522,7 +517,90 @@ impl Outbox {
                 .await?;
         }
         transaction.commit().await?;
+        self.scan_from.store(resume, Ordering::Relaxed);
         Ok(taken)
+    }
+
+    /// Process one candidate row in `take()`, returning `true` when it was sealed with a
+    /// key this relay does not hold.
+    async fn take_row<D, R>(
+        &self,
+        decide: &D,
+        record: &R,
+        transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        claim: Uuid,
+        row: &PgRow,
+        taken: &mut Taken,
+    ) -> Result<bool, sqlx::Error>
+    where
+        D: AsyncFn(&Claimed, &mut PgConnection) -> Result<Decision, sqlx::Error>,
+        R: AsyncFn(&Attempt, &mut PgConnection) -> Result<(), sqlx::Error>,
+    {
+        let charges: i32 = row.try_get("charges")?;
+        let mut event = Claimed {
+            id: row.try_get("id")?,
+            attempts: charges.checked_add(1).ok_or_else(|| overflow("attempts"))?,
+            event_id: row.try_get("event_id")?,
+            topic: row.try_get("topic")?,
+            kind: row.try_get("kind")?,
+            key: row.try_get("key")?,
+            tenant: row.try_get("tenant")?,
+            payload: Value::Null,
+            relay: self.relay,
+            claim,
+        };
+        match self.payload_of(&event, row)? {
+            Ok(payload) => event.payload = payload,
+            Err(Unread::NoKey) => {
+                count(&mut taken.unopened, "unopened")?;
+                return Ok(true);
+            }
+            Err(Unread::Tampered) => {
+                count(&mut taken.decided, "decided")?;
+                let mut point = (&mut *transaction).begin().await?;
+                match self.tampered(record, &event, &mut point).await {
+                    Ok(()) => {
+                        point.commit().await?;
+                        tracing::error!(
+                            id = event.id,
+                            topic = event.topic,
+                            kind = event.kind,
+                            "outbox event no longer matches what was written, and is not published"
+                        );
+                    }
+                    Err(error) => {
+                        point.rollback().await?;
+                        self.defer(transaction, &event, &error).await?;
+                    }
+                }
+                return Ok(false);
+            }
+        }
+        let mut point = (&mut *transaction).begin().await?;
+        match self.decide_one(decide, record, &event, &mut point).await {
+            Ok(Decided::Deliver) => {
+                point.commit().await?;
+                taken.batch.push(event);
+            }
+            Ok(decided) => {
+                point.commit().await?;
+                count(&mut taken.decided, "decided")?;
+                if matches!(decided, Decided::Refused) {
+                    tracing::info!(
+                        id = event.id,
+                        topic = event.topic,
+                        kind = event.kind,
+                        "outbox event refused by the service's decision"
+                    );
+                }
+            }
+            Err(error) => {
+                point.rollback().await?;
+                count(&mut taken.decided, "decided")?;
+                self.defer(transaction, &event, &error).await?;
+            }
+        }
+        Ok(false)
     }
 
     /// The payload of a candidate row, opened if it was sealed.
@@ -652,6 +730,33 @@ impl Outbox {
         Ok(())
     }
 
+    /// Say that publishing `event` is about to start, and answer whether to publish it:
+    /// `false` once it is erased or its claim has ended. This commits on the outbox's
+    /// own connection, so that from then until the event's next attempt
+    /// [`erase()`](crate::erase) answers [`Refused::InFlight`](crate::Refused::InFlight).
+    /// [`Outbox::run`] does this by itself. A service's own loop calls it right before
+    /// each publish, or an erasure may report success while the publisher still holds
+    /// the payload.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error, and then the event must not be published.
+    pub async fn publishing(&self, event: &Claimed) -> Result<bool, sqlx::Error> {
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query(LOCK_EVENT)
+            .bind(event.event_id)
+            .execute(&mut *transaction)
+            .await?;
+        let marked = sqlx::query(SENDING)
+            .bind(event.event_id)
+            .bind(event.claim)
+            .execute(&mut *transaction)
+            .await?
+            .rows_affected();
+        transaction.commit().await?;
+        Ok(marked > 0)
+    }
+
     /// Say, in the caller's `transaction`, that the broker has `events`, returning the
     /// attempts written, for the caller's audit. Call this only once the broker has
     /// acknowledged them. A claim given up on still counts, as an attempt of its own,
@@ -669,6 +774,10 @@ impl Outbox {
     ) -> Result<Vec<Attempt>, sqlx::Error> {
         let mut written = Vec::new();
         for event in events {
+            sqlx::query(LOCK_EVENT)
+                .bind(event.event_id)
+                .execute(&mut **transaction)
+                .await?;
             sqlx::query(LOCK_OWED)
                 .bind(event.event_id)
                 .execute(&mut **transaction)
@@ -1031,6 +1140,13 @@ impl Outbox {
             if *shutdown.borrow() {
                 self.hand_back(held, None, Duration::ZERO).await?;
                 break;
+            }
+            if !self.publishing(event).await? {
+                tracing::info!(
+                    id = event.id,
+                    "outbox event was erased or its claim ended; skipping publish"
+                );
+                continue;
             }
             let outcome = match self.attend(publish(event.clone()), claim, &mut beat).await {
                 Published::Sent => self.settle(record, event, None).await,

@@ -6,7 +6,7 @@ use axum::{
     Json,
     body::Body,
     http::{HeaderValue, StatusCode, header},
-    response::{Html, IntoResponse, Redirect, Response},
+    response::{Html, IntoResponse, Response},
 };
 use serde::Serialize;
 
@@ -65,9 +65,16 @@ pub fn html(body: &str) -> Result<Response> {
 ///
 /// # Errors
 ///
-/// Infallible in practice.
+/// Fails when `to` is not a valid HTTP header value (for instance, if it contains CR, LF,
+/// or control bytes).
 pub fn redirect(to: &str) -> Result<Response> {
-    Ok(Redirect::to(to).into_response())
+    let target = axum::http::HeaderValue::from_str(to)
+        .map_err(|_| crate::Error::string("redirect target is not a valid header value"))?;
+    Ok((
+        axum::http::StatusCode::SEE_OTHER,
+        [(axum::http::header::LOCATION, target)],
+    )
+        .into_response())
 }
 
 /// The media types a browser may show in place: none of them can run script. Anything
@@ -214,14 +221,13 @@ fn shorten(name: &str, max: usize) -> String {
         .and_then(|dot| name.get(dot..))
         .filter(|extension| extension.len() <= 16 && extension.len() < max)
         .unwrap_or("");
-    // The extension is shorter than `max`, so there is room for a stem.
-    let Some(room) = max.checked_sub(extension.len()) else {
-        return String::new();
-    };
-    let Some(stem) = name.get(..name.floor_char_boundary(room)) else {
-        return String::new();
-    };
+    // ARI-9: the filter above guarantees `extension.len() < max` (or `0` when empty).
+    let room = max.checked_sub(extension.len()).unwrap_or(max);
+    let stem = name.get(..name.floor_char_boundary(room)).unwrap_or("");
     let stem = stem.trim_end_matches(['.', ' ']);
+    if stem.is_empty() && !extension.is_empty() {
+        return "download".to_string();
+    }
     format!("{stem}{extension}")
 }
 
@@ -234,6 +240,7 @@ mod tests {
     fn an_extension_as_long_as_the_limit_is_dropped_for_the_stem() {
         assert_eq!(shorten("abcdefgh.pdf", 4), "abcd");
         assert_eq!(shorten("abcdefgh.pdf", 5), "a.pdf");
+        assert_eq!(shorten("...pdf", 5), "download");
     }
 
     async fn body_text(response: Response) -> String {
@@ -285,6 +292,7 @@ mod tests {
         let response = redirect("/next").unwrap();
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(response.headers()[header::LOCATION], "/next");
+        assert!(redirect("/bad\r\nSet-Cookie: a=b").is_err());
     }
 
     fn disposition(media_type: &str, file_name: &str) -> String {
@@ -388,5 +396,45 @@ mod tests {
                 .unwrap()
                 .starts_with("attachment;")
         );
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+
+    use super::{clean_file_name, content_disposition, is_bidi_control, redirect};
+
+    proptest! {
+        #[test]
+        fn clean_file_name_holds_its_invariants(name in "\\PC{0,120}") {
+            let clean = clean_file_name(&name);
+            prop_assert!(!clean.is_empty() && clean.len() <= 255);
+            prop_assert!(!clean.contains(['/', '\\', '"']));
+            prop_assert!(!clean.chars().any(char::is_control));
+            prop_assert!(!clean.chars().any(is_bidi_control));
+            prop_assert!(!clean.starts_with('.'));
+        }
+
+        #[test]
+        fn content_disposition_always_produces_a_valid_header(
+            media_type in "\\PC{0,40}",
+            name in "\\PC{0,80}",
+        ) {
+            let value = content_disposition(&media_type, &name);
+            let text = value.to_str().unwrap();
+            prop_assert!(text.starts_with("inline") || text.starts_with("attachment;"));
+        }
+
+        #[test]
+        fn redirect_refuses_control_bytes(
+            prefix in "[a-z/]{0,16}",
+            ctrl in 0_u8..32_u8,
+            suffix in "[a-z/]{0,16}",
+        ) {
+            prop_assume!(ctrl != 9_u8);
+            let bad = format!("{prefix}{}{suffix}", char::from(ctrl));
+            prop_assert!(redirect(&bad).is_err());
+        }
     }
 }

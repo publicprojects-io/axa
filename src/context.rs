@@ -52,28 +52,27 @@ pub type Db = ();
 #[cfg(not(axa_db = "none"))]
 pub async fn ping(db: &Db) -> crate::Result<()> {
     #[cfg(axa_db = "postgres_sqlx")]
-    axa_postgres_sqlx::ping(db).await?;
+    return axa_postgres_sqlx::ping(db).await.map_err(Into::into);
     #[cfg(axa_db = "postgres_seaorm")]
-    axa_postgres_seaorm::ping(db).await?;
+    return axa_postgres_seaorm::ping(db).await.map_err(Into::into);
     #[cfg(axa_db = "postgres_diesel")]
-    axa_postgres_diesel::ping(db).await?;
+    return axa_postgres_diesel::ping(db).await.map_err(Into::into);
     #[cfg(axa_db = "postgres_toasty")]
-    axa_postgres_toasty::ping(db).await?;
+    return axa_postgres_toasty::ping(db).await.map_err(Into::into);
     #[cfg(axa_db = "mysql_sqlx")]
-    axa_mysql_sqlx::ping(db).await?;
+    return axa_mysql_sqlx::ping(db).await.map_err(Into::into);
     #[cfg(axa_db = "mysql_seaorm")]
-    axa_mysql_seaorm::ping(db).await?;
+    return axa_mysql_seaorm::ping(db).await.map_err(Into::into);
     #[cfg(axa_db = "mysql_diesel")]
-    axa_mysql_diesel::ping(db).await?;
+    return axa_mysql_diesel::ping(db).await.map_err(Into::into);
     #[cfg(axa_db = "mysql_toasty")]
-    axa_mysql_toasty::ping(db).await?;
+    return axa_mysql_toasty::ping(db).await.map_err(Into::into);
     #[cfg(axa_db = "sqlite_sqlx")]
-    axa_sqlite_sqlx::ping(db).await?;
+    return axa_sqlite_sqlx::ping(db).await.map_err(Into::into);
     #[cfg(axa_db = "sqlite_seaorm")]
-    axa_sqlite_seaorm::ping(db).await?;
+    return axa_sqlite_seaorm::ping(db).await.map_err(Into::into);
     #[cfg(axa_db = "sqlite_diesel")]
-    axa_sqlite_diesel::ping(db).await?;
-    Ok(())
+    return axa_sqlite_diesel::ping(db).await.map_err(Into::into);
 }
 
 /// A database handle that was never opened, so that a test can build a context, and
@@ -144,14 +143,110 @@ fn test_db() -> Db {
 #[cfg(all(test, axa_db = "none"))]
 fn test_db() -> Db {}
 
+/// A database handle that [`crate::health`] can ping for readiness and startup probes.
+///
+/// Implemented automatically for `()` (no database check) and every enabled Axa database
+/// pool (`postgres-*`, `mysql-*`, `sqlite-*`, `mssql`), so [`AppContext<D>`] can hold any
+/// database pool explicitly without relying on feature-selected [`Db`].
+pub trait PingDb: Clone + Send + Sync + 'static {
+    /// Whether `/_health/ready` and `/_health/startup` should register a `"database"` check.
+    fn has_database(&self) -> bool {
+        true
+    }
+
+    /// Check that the database answers.
+    fn ping(&self) -> impl std::future::Future<Output = crate::Result<()>> + Send;
+}
+
+impl PingDb for () {
+    fn has_database(&self) -> bool {
+        false
+    }
+
+    fn ping(&self) -> impl std::future::Future<Output = crate::Result<()>> + Send {
+        std::future::ready(Ok(()))
+    }
+}
+
+#[cfg(feature = "postgres-sqlx")]
+impl PingDb for axa_postgres_sqlx::Pool {
+    async fn ping(&self) -> crate::Result<()> {
+        axa_postgres_sqlx::ping(self).await.map_err(Into::into)
+    }
+}
+
+#[cfg(feature = "mysql-sqlx")]
+impl PingDb for axa_mysql_sqlx::Pool {
+    async fn ping(&self) -> crate::Result<()> {
+        axa_mysql_sqlx::ping(self).await.map_err(Into::into)
+    }
+}
+
+#[cfg(feature = "sqlite-sqlx")]
+impl PingDb for axa_sqlite_sqlx::Pool {
+    async fn ping(&self) -> crate::Result<()> {
+        axa_sqlite_sqlx::ping(self).await.map_err(Into::into)
+    }
+}
+
+#[cfg(has_seaorm)]
+impl PingDb for sea_orm::DatabaseConnection {
+    async fn ping(&self) -> crate::Result<()> {
+        self.ping().await.map_err(Into::into)
+    }
+}
+
+#[cfg(feature = "postgres-diesel")]
+impl PingDb for axa_postgres_diesel::Pool {
+    async fn ping(&self) -> crate::Result<()> {
+        axa_postgres_diesel::ping(self).await.map_err(Into::into)
+    }
+}
+
+#[cfg(feature = "mysql-diesel")]
+impl PingDb for axa_mysql_diesel::Pool {
+    async fn ping(&self) -> crate::Result<()> {
+        axa_mysql_diesel::ping(self).await.map_err(Into::into)
+    }
+}
+
+#[cfg(feature = "sqlite-diesel")]
+impl PingDb for axa_sqlite_diesel::Pool {
+    async fn ping(&self) -> crate::Result<()> {
+        axa_sqlite_diesel::ping(self).await.map_err(Into::into)
+    }
+}
+
+#[cfg(feature = "postgres-toasty")]
+impl PingDb for axa_postgres_toasty::Pool {
+    async fn ping(&self) -> crate::Result<()> {
+        axa_postgres_toasty::ping(self).await.map_err(Into::into)
+    }
+}
+
+#[cfg(all(feature = "mysql-toasty", not(feature = "postgres-toasty")))]
+impl PingDb for axa_mysql_toasty::Pool {
+    async fn ping(&self) -> crate::Result<()> {
+        axa_mysql_toasty::ping(self).await.map_err(Into::into)
+    }
+}
+
+#[cfg(feature = "mssql")]
+impl PingDb for axa_mssql::Pool {
+    async fn ping(&self) -> crate::Result<()> {
+        axa_mssql::ping(self).await.map_err(Into::into)
+    }
+}
+
 /// Shared service state, used as ordinary Axum state with
-/// `State(ctx): State<AppContext>`.
+/// `State(ctx): State<AppContext>` (or `State<AppContext<MyPool>>` when naming the
+/// database pool explicitly so additive Cargo features never change its type).
 #[derive(Clone)]
-pub struct AppContext {
+pub struct AppContext<D = Db> {
     /// The running environment.
     pub environment: Environment,
     /// The database connection pool.
-    pub db: Db,
+    pub db: D,
     /// Service configuration.
     pub config: Arc<Config>,
     /// Values shared across handlers.
@@ -166,12 +261,12 @@ pub struct AppContext {
 
 /// The database is named by its type, as a Diesel pool has no `Debug` text, and
 /// none of them would add anything a reader needs.
-impl std::fmt::Debug for AppContext {
+impl<D> std::fmt::Debug for AppContext<D> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut debug = f.debug_struct("AppContext");
         debug
             .field("environment", &self.environment)
-            .field("db", &std::any::type_name::<Db>())
+            .field("db", &std::any::type_name::<D>())
             .field("config", &self.config)
             .field("shared_store", &self.shared_store)
             .field("health_checks", &self.health_checks);
@@ -181,10 +276,10 @@ impl std::fmt::Debug for AppContext {
     }
 }
 
-impl AppContext {
+impl<D> AppContext<D> {
     /// Build a context with an empty store, no named checks, and no queue.
     #[must_use]
-    pub fn new(environment: Environment, db: Db, config: Config) -> Self {
+    pub fn new(environment: Environment, db: D, config: Config) -> Self {
         crate::tls::install_provider();
         Self {
             environment,
@@ -202,20 +297,11 @@ impl AppContext {
     /// empty store, and `db` as the handle. A service with no database passes `()`:
     ///
     /// ```
-    /// # #[cfg(not(any(feature = "postgres-sqlx", feature = "postgres-seaorm",
-    /// #     feature = "postgres-diesel", feature = "postgres-toasty", feature = "mysql-sqlx",
-    /// #     feature = "mysql-seaorm", feature = "mysql-diesel", feature = "mysql-toasty",
-    /// #     feature = "sqlite-sqlx", feature = "sqlite-seaorm", feature = "sqlite-diesel")))]
     /// # fn main() -> axa::Result<()> {
     /// let ctx = axa::AppContext::for_test(())?;
     /// assert_eq!(ctx.environment, axa::Environment::Test);
     /// # Ok(())
     /// # }
-    /// # #[cfg(any(feature = "postgres-sqlx", feature = "postgres-seaorm",
-    /// #     feature = "postgres-diesel", feature = "postgres-toasty", feature = "mysql-sqlx",
-    /// #     feature = "mysql-seaorm", feature = "mysql-diesel", feature = "mysql-toasty",
-    /// #     feature = "sqlite-sqlx", feature = "sqlite-seaorm", feature = "sqlite-diesel"))]
-    /// # fn main() {}
     /// ```
     ///
     /// No database name is set, so nothing here connects. A service with a database
@@ -225,7 +311,7 @@ impl AppContext {
     ///
     /// None in practice: it fails only if axa's own defaults for the `test`
     /// environment stopped being valid, which a test in axa checks.
-    pub fn for_test(db: Db) -> crate::Result<Self> {
+    pub fn for_test(db: D) -> crate::Result<Self> {
         let defaults = crate::config::Defaults {
             database: "",
             ..crate::config::Defaults::default()
@@ -233,7 +319,9 @@ impl AppContext {
         let config = Config::from_lookup(&Environment::Test, &defaults, |_| None)?;
         Ok(Self::new(Environment::Test, db, config))
     }
+}
 
+impl AppContext {
     /// A context for axa's own tests, whose database was never opened. Toasty connects
     /// when its handle is made, so a Toasty-only build has none.
     #[cfg(all(test, not(any(axa_db = "postgres_toasty", axa_db = "mysql_toasty"))))]
@@ -252,8 +340,8 @@ impl AppContext {
 /// with a `500`, code `webhook_verifier_missing`, and an error logged, so that a service
 /// that forgot its key fails closed and is seen to.
 #[cfg(feature = "webhooks")]
-impl axum::extract::FromRef<AppContext> for axa_webhooks::Verifier {
-    fn from_ref(ctx: &AppContext) -> Self {
+impl<D> axum::extract::FromRef<AppContext<D>> for axa_webhooks::Verifier {
+    fn from_ref(ctx: &AppContext<D>) -> Self {
         ctx.shared_store
             .get::<Self>()
             .filter(Self::has_keys)
@@ -286,7 +374,7 @@ mod webhook_tests {
             ..Defaults::default()
         };
         let config = Config::from_lookup(&Environment::Test, &defaults, |_| None).unwrap();
-        let ctx = AppContext::with_test_db(Environment::Test, config);
+        let ctx = AppContext::new(Environment::Test, (), config);
         if let Some(verifier) = verifier {
             ctx.shared_store.insert(verifier);
         }
@@ -379,5 +467,115 @@ mod tests {
         let expected = Config::from_lookup(&Environment::Test, &defaults, |_| None).unwrap();
         assert_eq!(ctx.config.settings(), expected.settings());
         assert!(ctx.shared_store.get::<u8>().is_none());
+    }
+
+    #[test]
+    fn a_pool_that_does_not_say_otherwise_has_a_database() {
+        use super::PingDb;
+
+        #[derive(Clone)]
+        struct Pool;
+
+        impl PingDb for Pool {
+            fn ping(&self) -> impl std::future::Future<Output = crate::Result<()>> + Send {
+                std::future::ready(Ok(()))
+            }
+        }
+
+        assert!(Pool.has_database());
+    }
+
+    #[tokio::test]
+    async fn ping_db_covers_unit_and_enabled_pool_types() {
+        use super::PingDb;
+
+        assert!(!().has_database());
+        assert!(().ping().await.is_ok());
+
+        #[cfg(feature = "postgres-sqlx")]
+        {
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://axa:axa@127.0.0.1:1/axa")
+                .unwrap();
+            assert!(pool.has_database());
+            pool.close().await;
+            assert!(PingDb::ping(&pool).await.is_err());
+            #[cfg(axa_db = "postgres_sqlx")]
+            assert!(super::ping(&pool).await.is_err());
+        }
+
+        #[cfg(feature = "mysql-sqlx")]
+        {
+            let pool = sqlx::mysql::MySqlPoolOptions::new()
+                .connect_lazy("mysql://axa:axa@127.0.0.1:1/axa")
+                .unwrap();
+            assert!(pool.has_database());
+            pool.close().await;
+            assert!(PingDb::ping(&pool).await.is_err());
+        }
+
+        #[cfg(feature = "sqlite-sqlx")]
+        {
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .connect_lazy("sqlite::memory:")
+                .unwrap();
+            assert!(pool.has_database());
+            assert!(PingDb::ping(&pool).await.is_ok());
+            pool.close().await;
+            assert!(PingDb::ping(&pool).await.is_err());
+        }
+
+        #[cfg(has_seaorm)]
+        {
+            let conn = sea_orm::DatabaseConnection::default();
+            assert!(conn.has_database());
+            assert!(PingDb::ping(&conn).await.is_err());
+        }
+
+        #[cfg(feature = "postgres-diesel")]
+        {
+            let config = axa_postgres_diesel::PoolConfig::new("postgres://axa:axa@127.0.0.1:1/axa");
+            let tls = axa_postgres_diesel::web_tls().unwrap();
+            let pool = axa_postgres_diesel::pool_with_tls(&config, tls).unwrap();
+            assert!(pool.has_database());
+            pool.close();
+            assert!(PingDb::ping(&pool).await.is_err());
+        }
+
+        #[cfg(feature = "mysql-diesel")]
+        {
+            let config = axa_mysql_diesel::PoolConfig::new("mysql://axa:axa@127.0.0.1:1/axa");
+            let pool = axa_mysql_diesel::pool(&config).unwrap();
+            assert!(pool.has_database());
+            pool.close();
+            assert!(PingDb::ping(&pool).await.is_err());
+        }
+
+        #[cfg(feature = "sqlite-diesel")]
+        {
+            let config = axa_sqlite_diesel::PoolConfig::new("sqlite::memory:");
+            let pool = axa_sqlite_diesel::pool(&config).unwrap();
+            assert!(pool.has_database());
+            assert!(PingDb::ping(&pool).await.is_ok());
+
+            let bad = axa_sqlite_diesel::PoolConfig {
+                wait_timeout: std::time::Duration::from_millis(50),
+                ..axa_sqlite_diesel::PoolConfig::new("sqlite:///axa-no-such-folder/never.sqlite3")
+            };
+            let closed = axa_sqlite_diesel::pool(&bad).unwrap();
+            closed.close();
+            assert!(PingDb::ping(&closed).await.is_err());
+        }
+
+        #[cfg(feature = "mssql")]
+        {
+            let config = axa_mssql::PoolConfig::new(
+                "server=tcp:127.0.0.1,1;user=axa;password=axa;database=axa",
+            );
+            let pool = axa_mssql::pool(&config).unwrap();
+            assert!(pool.has_database());
+            pool.close();
+            assert!(PingDb::ping(&pool).await.is_err());
+        }
     }
 }

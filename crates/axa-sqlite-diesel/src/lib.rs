@@ -457,15 +457,16 @@ pub async fn dangerously_recreate<M>(pool: &Pool, migrations: M) -> Result<(), E
 where
     M: MigrationSource<Sqlite> + Send + 'static,
 {
-    blocking(pool, |connection| {
-        connection.batch_execute("PRAGMA foreign_keys = OFF")?;
-        let dropped = drop_everything(connection);
-        let restored = connection.batch_execute("PRAGMA foreign_keys = ON");
-        dropped?;
-        restored?;
-        Ok(())
-    })
-    .await?;
+    let mut connection = Object::take(pool.get().await?);
+    connection
+        .spawn_blocking(
+            |connection| -> std::result::Result<Result<(), Error>, diesel::result::Error> {
+                connection.batch_execute("PRAGMA foreign_keys = OFF")?;
+                Ok(drop_everything(connection))
+            },
+        )
+        .await??;
+    drop(connection);
     migrate(pool, migrations).await?;
     Ok(())
 }

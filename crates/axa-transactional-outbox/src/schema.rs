@@ -74,13 +74,17 @@ const EVENTS_TENANT: &str = "ALTER TABLE axa_outbox_events ADD COLUMN IF NOT EXI
 /// The tenant of each event owed, so that events keep their order per tenant, topic,
 /// and key, and one tenant's event never holds back another's.
 const OWED_TENANT: &str = "ALTER TABLE axa_outbox_owed ADD COLUMN IF NOT EXISTS tenant TEXT";
+/// When publishing of a claimed event started, which [`erase`](crate::erase) waits out.
+/// Cleared by whatever attempt comes next.
+const OWED_SENDING: &str =
+    "ALTER TABLE axa_outbox_owed ADD COLUMN IF NOT EXISTS sending_since TIMESTAMPTZ";
 
 /// What a claim walks, oldest first.
 const OWED_READY: &str = "CREATE INDEX IF NOT EXISTS axa_outbox_owed_ready
     ON axa_outbox_owed (id) WHERE state = 'pending'";
-/// Finds an earlier event for a key. A failed one frees its key.
+/// Finds an earlier event for a key within a tenant. A failed one frees its key.
 const OWED_LINE: &str = "CREATE INDEX IF NOT EXISTS axa_outbox_owed_line
-    ON axa_outbox_owed (topic, key, id) WHERE state <> 'failed'";
+    ON axa_outbox_owed (topic, key, tenant, id) WHERE state <> 'failed'";
 /// What recovery looks at, on every claim.
 const OWED_CLAIMED: &str = "CREATE INDEX IF NOT EXISTS axa_outbox_owed_claimed
     ON axa_outbox_owed (claim) WHERE state = 'claimed'";
@@ -156,10 +160,15 @@ BEGIN
 END
 $$";
 
-/// A new event is owed.
+/// A new event is owed. Runs `SECURITY DEFINER` with a locked `search_path` so the
+/// migration role can revoke direct `INSERT` and `DELETE` on `axa_outbox_owed` from the
+/// runtime service role without breaking trigger-driven maintenance.
 const OWE: &str = "CREATE OR REPLACE FUNCTION axa_outbox_owe() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 BEGIN
+    IF TG_RELID <> 'axa_outbox_events'::regclass THEN
+        RAISE EXCEPTION 'axa_outbox_owe only runs on axa_outbox_events';
+    END IF;
     INSERT INTO axa_outbox_owed (event_id, id, topic, key, tenant)
     VALUES (NEW.event_id, NEW.id, NEW.topic, NEW.key, NEW.tenant);
     RETURN NULL;
@@ -167,33 +176,37 @@ END
 $$";
 
 /// Keeps `axa_outbox_owed` in step with each new attempt, so that the working state is
-/// always what the record says.
+/// always what the record says. Runs `SECURITY DEFINER` with a locked `search_path` so
+/// the runtime role need not hold direct `INSERT`/`DELETE` privileges on `axa_outbox_owed`.
 const FOLLOW: &str = "CREATE OR REPLACE FUNCTION axa_outbox_follow() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 BEGIN
+    IF TG_RELID <> 'axa_outbox_attempts'::regclass THEN
+        RAISE EXCEPTION 'axa_outbox_follow only runs on axa_outbox_attempts';
+    END IF;
     IF NEW.outcome = 'claimed' THEN
         UPDATE axa_outbox_owed
-        SET state = 'claimed', claim = NEW.claim, reason = NULL,
+        SET state = 'claimed', claim = NEW.claim, reason = NULL, sending_since = NULL,
             held_since = NULL, recheck_at = NULL
         WHERE event_id = NEW.event_id;
     ELSIF NEW.outcome IN ('returned', 'imported') THEN
         UPDATE axa_outbox_owed
-        SET state = 'pending', claim = NULL, reason = NEW.reason,
+        SET state = 'pending', claim = NULL, sending_since = NULL, reason = NEW.reason,
             retry_at = coalesce(NEW.retry_at, NEW.at)
         WHERE event_id = NEW.event_id;
     ELSIF NEW.outcome IN ('rejected', 'lost') THEN
         UPDATE axa_outbox_owed
-        SET state = 'pending', claim = NULL, reason = NEW.reason, charges = charges + 1,
+        SET state = 'pending', claim = NULL, sending_since = NULL, reason = NEW.reason, charges = charges + 1,
             retry_at = coalesce(NEW.retry_at, NEW.at)
         WHERE event_id = NEW.event_id;
     ELSIF NEW.outcome IN ('failed', 'abandoned') THEN
         UPDATE axa_outbox_owed
-        SET state = 'failed', claim = NULL, reason = NEW.reason, charges = charges + 1,
+        SET state = 'failed', claim = NULL, sending_since = NULL, reason = NEW.reason, charges = charges + 1,
             held_since = NULL, recheck_at = NULL
         WHERE event_id = NEW.event_id;
     ELSIF NEW.outcome = 'released' THEN
         UPDATE axa_outbox_owed
-        SET state = 'pending', claim = NULL, reason = NULL, charges = 0, retry_at = NEW.at
+        SET state = 'pending', claim = NULL, sending_since = NULL, reason = NULL, charges = 0, retry_at = NEW.at
         WHERE event_id = NEW.event_id;
     ELSE
         -- delivered, refused, and erased: nothing more is owed.
@@ -206,7 +219,8 @@ $$";
 /// Keeps `axa_outbox_owed` what the record says. Only the record's own triggers, which
 /// run one level down, may add, remove, or change its rows. From outside them an update
 /// may change only a hold, `held_since` and `recheck_at`, and only to a time no later
-/// than a day ahead, so that a hold set by hand cannot stop an event for good.
+/// than a day ahead, so that a hold set by hand cannot stop an event for good, or mark a
+/// claimed event as being sent. Only a new attempt takes that mark away.
 /// `pg_trigger_depth()` is 1 for a statement sent directly, and 2 for one sent by
 /// `axa_outbox_owe` or `axa_outbox_follow`.
 const OWED_GUARD: &str = "CREATE OR REPLACE FUNCTION axa_outbox_owed_guard() RETURNS trigger
@@ -219,8 +233,11 @@ BEGIN
         RETURN coalesce(NEW, OLD);
     END IF;
     IF TG_OP = 'UPDATE'
-        AND to_jsonb(NEW) - 'held_since' - 'recheck_at'
-            = to_jsonb(OLD) - 'held_since' - 'recheck_at'
+        AND to_jsonb(NEW) - 'held_since' - 'recheck_at' - 'sending_since'
+            = to_jsonb(OLD) - 'held_since' - 'recheck_at' - 'sending_since'
+        AND (NEW.sending_since IS NOT DISTINCT FROM OLD.sending_since
+            OR (OLD.sending_since IS NULL AND OLD.state = 'claimed'
+                AND NEW.sending_since <= now()))
         AND (NEW.held_since IS NULL OR NEW.held_since <= now())
         AND (NEW.recheck_at IS NULL OR NEW.recheck_at <= now() + interval '1 day')
     THEN
@@ -288,10 +305,12 @@ const LEASES_GUARD_ROWS: &str = "CREATE OR REPLACE TRIGGER axa_outbox_leases_gua
 // which otherwise turns triggers off.
 const ALWAYS_EVENTS: &str = "ALTER TABLE axa_outbox_events
     ENABLE ALWAYS TRIGGER axa_outbox_events_refuse,
-    ENABLE ALWAYS TRIGGER axa_outbox_events_refuse_truncate";
+    ENABLE ALWAYS TRIGGER axa_outbox_events_refuse_truncate,
+    ENABLE TRIGGER axa_outbox_events_owe";
 const ALWAYS_ATTEMPTS: &str = "ALTER TABLE axa_outbox_attempts
     ENABLE ALWAYS TRIGGER axa_outbox_attempts_refuse,
-    ENABLE ALWAYS TRIGGER axa_outbox_attempts_refuse_truncate";
+    ENABLE ALWAYS TRIGGER axa_outbox_attempts_refuse_truncate,
+    ENABLE TRIGGER axa_outbox_attempts_follow";
 const ALWAYS_PAYLOADS: &str = "ALTER TABLE axa_outbox_payloads
     ENABLE ALWAYS TRIGGER axa_outbox_payloads_guard,
     ENABLE ALWAYS TRIGGER axa_outbox_payloads_refuse_truncate";
@@ -305,7 +324,7 @@ const ALWAYS_LEASES: &str =
 /// order, each safe to repeat. A service whose role may not change the schema runs these
 /// in a migration, and calls [`Outbox::connect_existing`](crate::Outbox::connect_existing).
 /// They need Postgres 14 or later.
-pub const SETUP_STATEMENTS: [&str; 36] = [
+pub const SETUP_STATEMENTS: [&str; 37] = [
     EVENTS,
     PAYLOADS,
     ATTEMPTS,
@@ -313,6 +332,7 @@ pub const SETUP_STATEMENTS: [&str; 36] = [
     LEASES,
     EVENTS_TENANT,
     OWED_TENANT,
+    OWED_SENDING,
     OWED_READY,
     OWED_LINE,
     OWED_CLAIMED,

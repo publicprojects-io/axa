@@ -199,8 +199,19 @@ fn load_dir(env: &mut Environment<'static>, dir: &Path, prefix: &str) -> Result<
         if file_name.starts_with('.') {
             continue;
         }
+        let file_type = entry.file_type().map_err(|e| unreadable(&path, e))?;
+        if file_type.is_symlink() {
+            return Err(unreadable(
+                &path,
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "symlinks are not allowed in template directories",
+                ),
+            )
+            .into());
+        }
         let name = format!("{prefix}{file_name}");
-        if path.is_dir() {
+        if file_type.is_dir() {
             load_dir(env, &path, &format!("{name}/"))?;
         } else {
             let source = std::fs::read_to_string(&path).map_err(|e| unreadable(&path, e))?;
@@ -344,6 +355,19 @@ mod tests {
         assert!(Templates::from_dir(&dir).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(Templates::from_dir(&dir).is_err(), "a missing directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_in_a_directory_are_refused() {
+        let dir = scratch_dir("symlink");
+        let outside = scratch_dir("outside");
+        std::fs::write(outside.join("secret.html"), "<p>secret</p>").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.html"), dir.join("secret.html")).unwrap();
+        let result = Templates::from_dir(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+        assert!(result.is_err());
     }
 
     #[test]

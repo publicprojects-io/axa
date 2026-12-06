@@ -291,10 +291,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_task_runs_anywhere_unless_it_says_otherwise() {
+    #[tokio::test]
+    async fn a_task_runs_anywhere_unless_it_says_otherwise() {
         assert!(!Count.development_only());
         assert!(Fixtures.development_only());
+        let defaults = Defaults {
+            database: "",
+            ..Defaults::default()
+        };
+        let config = Config::from_lookup(&Environment::Test, &defaults, |_| None).unwrap();
+        let ctx = AppContext::with_test_db(Environment::Test, config);
+        Fixtures.run(&ctx, &Vars::default()).await.unwrap();
     }
 
     #[test]

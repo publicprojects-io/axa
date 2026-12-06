@@ -235,7 +235,13 @@ impl Rule {
                 // value against the subject before comparing, so a rule
                 // can compare an attribute to the caller's identity
                 // (e.g. `resource.owner: ["$sub"]` = owned by the caller).
-                let resolved = resolve_template(claims, raw);
+                let Some(resolved) = resolve_template(claims, raw) else {
+                    // An empty caller identity (`$sub` or `$email` absent) must never
+                    // positively match an unassigned `""` resource attribute; on a
+                    // negated check, bias to the safe outcome (`Deny` matches, `Allow`
+                    // does not).
+                    return negate && self.effect == Effect::Deny;
+                };
                 if negate && namespaced_absent {
                     // SEC-V2: a **negated** `resource.`/`env.` condition must
                     // not match *vacuously* when the namespace is absent (an
@@ -253,15 +259,14 @@ impl Rule {
 
 /// Resolve a `when` **value** template against the subject: `$sub` →
 /// the caller's `sub`, `$email` → the caller's `email`; any other value
-/// (including one that merely contains `$`) is returned unchanged. This
-/// lets a rule compare an attribute to the caller's own identity rather
-/// than to a fixed literal — the ownership pattern
-/// (`authorization-attributes.md` §4).
-fn resolve_template<'a>(claims: &'a Claims, want: &'a str) -> &'a str {
+/// (including one that merely contains `$`) is returned unchanged. Returns
+/// `None` when `$sub` or `$email` is empty so an omitted claim cannot match
+/// an empty attribute value.
+fn resolve_template<'a>(claims: &'a Claims, want: &'a str) -> Option<&'a str> {
     match want {
-        "$sub" => claims.sub.as_str(),
-        "$email" => claims.email.as_str(),
-        other => other,
+        "$sub" => (!claims.sub.is_empty()).then_some(claims.sub.as_str()),
+        "$email" => (!claims.email.is_empty()).then_some(claims.email.as_str()),
+        other => Some(other),
     }
 }
 
@@ -599,28 +604,59 @@ impl ReloadablePolicy {
         every: std::time::Duration,
     ) -> tokio::task::JoinHandle<()> {
         let path = path.into();
-        let policy = std::sync::Arc::clone(self);
+        let policy = std::sync::Arc::downgrade(self);
         tokio::spawn(async move {
-            let mut seen = std::fs::read(&path).ok();
+            let read = |path: std::path::PathBuf| {
+                tokio::task::spawn_blocking(move || std::fs::read(&path))
+            };
+            let mut seen = read(path.clone()).await.ok().and_then(Result::ok);
             loop {
                 tokio::time::sleep(every).await;
-                let now = std::fs::read(&path).ok();
-                if now == seen {
-                    continue;
-                }
-                seen = now;
-                // Where it failed, never the parser's text, which can quote the file,
-                // and a policy can name people.
-                match policy.reload_from(&path) {
-                    Ok(()) => tracing::info!("abac_policy_reloaded"),
-                    Err(ReloadError::Read(error)) => {
-                        tracing::warn!(kind = %error.kind(), "abac_policy_kept");
+                let Some(policy) = policy.upgrade() else {
+                    return;
+                };
+                let current = match read(path.clone()).await {
+                    Ok(Ok(bytes)) => Ok(bytes),
+                    Ok(Err(error)) => Err(error),
+                    Err(_) => continue,
+                };
+                match current {
+                    Ok(bytes) => {
+                        if seen.as_ref() == Some(&bytes) {
+                            continue;
+                        }
+                        seen = Some(bytes.clone());
+                        // Parse the exact bytes just read (no second read TOCTOU) and
+                        // log only location, never parser text which can quote the file.
+                        let parsed = std::str::from_utf8(&bytes)
+                            .map_err(|_| {
+                                ReloadError::Read(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "policy file is not valid UTF-8",
+                                ))
+                            })
+                            .and_then(|text| Policy::from_json(text).map_err(ReloadError::Parse));
+                        match parsed {
+                            Ok(next) => {
+                                policy.store(next);
+                                tracing::info!("abac_policy_reloaded");
+                            }
+                            Err(ReloadError::Read(error)) => {
+                                tracing::warn!(kind = %error.kind(), "abac_policy_kept");
+                            }
+                            Err(ReloadError::Parse(error)) => tracing::warn!(
+                                line = error.line(),
+                                column = error.column(),
+                                "abac_policy_kept"
+                            ),
+                        }
                     }
-                    Err(ReloadError::Parse(error)) => tracing::warn!(
-                        line = error.line(),
-                        column = error.column(),
-                        "abac_policy_kept"
-                    ),
+                    Err(error) => {
+                        if seen.is_some() {
+                            seen = None;
+                            tracing::warn!(kind = %error.kind(), "abac_policy_kept");
+                        }
+                    }
                 }
             }
         })

@@ -64,9 +64,12 @@
 //! change: `axa_outbox_owed`, which the database keeps in step with the attempts so that
 //! finding work never reads what was delivered, and `axa_outbox_leases`, where a live
 //! relay reports in. Their guards keep them honest: `axa_outbox_owed` changes only as
-//! the record does, apart from a hold, and [`REBUILD_OWED_STATEMENTS`] make it again from
+//! the record does, apart from a hold and the mark that a publish has started, and [`REBUILD_OWED_STATEMENTS`] make it again from
 //! the record. A lease cannot be dated ahead, so changing one can at worst bring a
-//! recovery early, and a recovery is recorded.
+//! recovery early, and a recovery is recorded. Because `axa_outbox_owed_guard` allows
+//! trigger-depth mutations, revoke `CREATE` on writable schemas and `TEMP` on the
+//! database (`REVOKE TEMP ON DATABASE ... FROM PUBLIC`) from the runtime service role so
+//! it cannot install temporary triggers of its own.
 //!
 //! # Deciding, publishing, recording
 //!
@@ -161,8 +164,8 @@
 //! into a service unasked.
 //!
 //! A service that needs more runs its own loop on [`Outbox::claim`], then
-//! [`Outbox::delivered`], [`Outbox::failed`], [`Outbox::refused`], or
-//! [`Outbox::returned`]. Each of those takes the service's transaction, so that its
+//! [`Outbox::publishing`] before each publish, then [`Outbox::delivered`],
+//! [`Outbox::failed`], [`Outbox::refused`], or [`Outbox::returned`]. Each of those last four takes the service's transaction, so that its
 //! audit row commits with the outcome, and there is no form that takes a pool.
 //!
 //! # Personal data
@@ -179,7 +182,8 @@
 //! - [`erase()`] blanks one event's payload and records who and why. An erased event is
 //!   never published. Its fingerprint stays, as the record of what was there, and on a
 //!   plain payload it can confirm a guess of what was erased. A sealed payload's
-//!   fingerprint covers only the ciphertext.
+//!   fingerprint covers only the ciphertext. While the event is being published it fails
+//!   with [`Refused::InFlight`], to be tried again.
 //!
 //! No log line here holds a payload, a key, or a reason, and the `Debug` text of
 //! [`Event`], [`Claimed`], and [`Attempt`] leaves out the payload and the key.
@@ -300,6 +304,9 @@ pub enum Refused {
     /// The event's tenant is not a tenant id: 1 to 63 lower-case letters, digits, and
     /// hyphens, not starting or ending with a hyphen.
     NotATenant,
+    /// [`erase()`] found a relay publishing the event. Nothing was erased: try again
+    /// once the publish has ended.
+    InFlight,
 }
 
 impl fmt::Display for Refused {
@@ -317,6 +324,9 @@ impl fmt::Display for Refused {
                 "`{what}` must be 1 to {MAX_REASON_CHARS} characters with no line breaks"
             ),
             Self::NotATenant => f.write_str("the outbox event's tenant is not a tenant id"),
+            Self::InFlight => {
+                f.write_str("the outbox event is being published: erase it again later")
+            }
         }
     }
 }
@@ -870,8 +880,8 @@ impl OutboxOptions {
     /// everything or spins.
     fn validate(&self) -> Result<(), sqlx::Error> {
         let stale = Duration::from_mins(u64::try_from(self.stale_minutes).unwrap_or(0));
-        let problem = if self.batch_size < 1 {
-            Some("batch_size must be at least 1")
+        let problem = if self.batch_size < 1 || usize::try_from(self.batch_size).is_err() {
+            Some("batch_size must be at least 1 and fit in memory")
         } else if self.stale_minutes < 1_i32 {
             Some("stale_minutes must be at least 1")
         } else if self.heartbeat_interval.is_zero()
@@ -984,10 +994,21 @@ pub async fn release(
 /// is never published, and is no longer owed. Answers whether there was a payload to
 /// erase.
 ///
+/// An event whose publish has started, and has no outcome yet, is not erased, as the
+/// publisher holds its payload. So success means that no relay will start publishing it
+/// and none is known to be. It does not mean the broker never had it: it may have been
+/// delivered, or a publish that failed or timed out may have reached the broker. A relay
+/// not heard from for [`OutboxOptions::stale_minutes`] is given up on, so one that
+/// stalled that long may still be publishing.
+///
 /// # Errors
 ///
 /// Fails on a database error, and with [`Refused::NotACode`] when `by` or `reason` is
-/// empty, longer than [`MAX_REASON_CHARS`], or has a line break.
+/// empty, longer than [`MAX_REASON_CHARS`], or has a line break. Fails with
+/// [`Refused::InFlight`] while the event is being published, writing nothing and leaving
+/// the transaction usable: commit or roll it back, and try again later. A relay that
+/// died mid-publish leaves its event so until its claim is recovered, as any relay's
+/// next claim or [`Outbox::recover`] does.
 pub async fn erase(
     transaction: &mut Transaction<'_, Postgres>,
     event_id: Uuid,
@@ -996,6 +1017,11 @@ pub async fn erase(
 ) -> Result<bool, sqlx::Error> {
     check_code(by, "by")?;
     check_code(reason, "reason")?;
+    // Held to the end of the caller's transaction, so no publish starts meanwhile.
+    sqlx::query(relay::LOCK_EVENT)
+        .bind(event_id)
+        .execute(&mut **transaction)
+        .await?;
     let held = sqlx::query(
         "SELECT 1 FROM axa_outbox_payloads
          WHERE event_id = $1 AND (payload IS NOT NULL OR sealed IS NOT NULL)
@@ -1006,6 +1032,16 @@ pub async fn erase(
     .await?;
     if held.is_none() {
         return Ok(false);
+    }
+    let sending = sqlx::query(
+        "SELECT 1 FROM axa_outbox_owed
+         WHERE event_id = $1 AND state = 'claimed' AND sending_since IS NOT NULL",
+    )
+    .bind(event_id)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    if sending.is_some() {
+        return Err(Refused::InFlight.into());
     }
     sqlx::query(
         "INSERT INTO axa_outbox_attempts (event_id, outcome, relay, claim, reason, by)

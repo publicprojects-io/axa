@@ -17,6 +17,10 @@ const V1_MAX: usize = 107;
 /// length.
 const V2_FIXED: usize = 16;
 
+/// The four bytes after the 12-byte v2 prefix: version/command, family/protocol, and
+/// big-endian length.
+const V2_TAIL: usize = 4;
+
 /// The most bytes of addresses and extensions read after a version 2 header's fixed part.
 /// Load balancers send a few dozen, so a longer one is refused rather than read.
 pub(crate) const V2_MAX_REST: usize = 4096;
@@ -38,28 +42,21 @@ pub(crate) async fn read_header<S: AsyncRead + Unpin>(
     let mut start = [0_u8; 12];
     stream.read_exact(&mut start).await?;
     if start == v2::PROTOCOL_PREFIX {
-        let mut header = Vec::from(start);
-        header.resize(V2_FIXED, 0);
-        let short = || invalid("a PROXY v2 header too short to read".to_string());
-        stream
-            .read_exact(header.get_mut(start.len()..).ok_or_else(short)?)
-            .await?;
-        let Some(&[high, low]) = header.get(14..16) else {
-            return Err(short());
-        };
+        let mut tail = [0_u8; V2_TAIL];
+        stream.read_exact(&mut tail).await?;
+        let [_, _, high, low] = tail;
         let rest = usize::from(u16::from_be_bytes([high, low]));
         if rest > V2_MAX_REST {
             return Err(invalid(format!(
                 "a PROXY v2 header of more than {V2_MAX_REST} bytes"
             )));
         }
-        let whole = V2_FIXED
-            .checked_add(rest)
-            .ok_or_else(|| invalid("a PROXY v2 header too long to read".to_string()))?;
-        header.resize(whole, 0);
-        stream
-            .read_exact(header.get_mut(V2_FIXED..).ok_or_else(short)?)
-            .await?;
+        let mut rest_bytes = vec![0_u8; rest];
+        stream.read_exact(&mut rest_bytes).await?;
+        let mut header = Vec::with_capacity(V2_FIXED.checked_add(rest).unwrap_or(0)); // ARI-9
+        header.extend_from_slice(&start);
+        header.extend_from_slice(&tail);
+        header.extend_from_slice(&rest_bytes);
         let header = v2::Header::try_from(header.as_slice())
             .map_err(|error| invalid(format!("a bad PROXY v2 header: {error}")))?;
         return Ok(match (header.command, header.addresses) {

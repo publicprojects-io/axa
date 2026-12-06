@@ -10,3 +10,5 @@ target/
 /fuzz/artifacts
 /examples/*/target
 /templates/*/target
+/docs/coverage/html
+/docs/coverage/lcov.info

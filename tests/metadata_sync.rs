@@ -1,0 +1,472 @@
+#![allow(
+    clippy::expect_used,
+    reason = "RCA-SCOPE-4: tests may unwrap, expect and index"
+)]
+//! Keeps `llms.json`, `llms.txt`, `Cargo.toml`, and `src/lib.rs` in agreement without
+//! network access or running external binaries.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+fn repo_root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Extract the `package.name` and `package.version` from a Cargo manifest string using
+/// simple line parsing so this integration test adds zero dependencies.
+fn manifest_name_version(toml: &str) -> (String, String) {
+    let mut in_package = false;
+    let mut name = None;
+    let mut version = None;
+    for line in toml.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("name")
+            && let Some(val) = rest.trim_start().strip_prefix('=')
+        {
+            name = Some(val.trim().trim_matches('"').to_string());
+        } else if let Some(rest) = line.strip_prefix("version")
+            && let Some(val) = rest.trim_start().strip_prefix('=')
+            && val.trim_start().starts_with('"')
+        {
+            version = Some(val.trim().trim_matches('"').to_string());
+        }
+    }
+    (
+        name.expect("manifest must have [package] name"),
+        version.expect("manifest must have [package] version"),
+    )
+}
+
+/// Extract non-`default` feature keys from the root `Cargo.toml` `[features]` table.
+fn cargo_features(toml: &str) -> BTreeSet<String> {
+    let mut in_features = false;
+    let mut features = BTreeSet::new();
+    for line in toml.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_features = line == "[features]";
+            continue;
+        }
+        if !in_features || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, _)) = line.split_once('=') {
+            let key = key.trim();
+            if key != "default" {
+                features.insert(key.to_string());
+            }
+        }
+    }
+    features
+}
+
+#[test]
+fn metadata_matches_manifests_and_lib() {
+    let root = repo_root();
+    let llms_json_raw = std::fs::read_to_string(root.join("llms.json")).unwrap();
+    let llms: serde_json::Value = serde_json::from_str(&llms_json_raw).unwrap();
+    let llms_txt = std::fs::read_to_string(root.join("llms.txt")).unwrap();
+    let lib_rs = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+    let cargo_toml = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+
+    assert_eq!(llms["version"].as_str(), Some(env!("CARGO_PKG_VERSION")));
+
+    let mut json_crates = BTreeMap::new();
+    for entry in llms["crates"].as_array().unwrap() {
+        let name = entry["name"].as_str().unwrap().to_string();
+        let version = entry["version"].as_str().unwrap().to_string();
+        assert!(
+            json_crates.insert(name.clone(), version).is_none(),
+            "duplicate crate in llms.json: {name}"
+        );
+    }
+
+    let mut actual_crates = BTreeSet::new();
+    for entry in std::fs::read_dir(root.join("crates")).unwrap() {
+        let path = entry.unwrap().path().join("Cargo.toml");
+        if !path.is_file() {
+            continue;
+        }
+        let manifest = std::fs::read_to_string(&path).unwrap();
+        let (name, version) = manifest_name_version(&manifest);
+        actual_crates.insert(name.clone());
+        assert_eq!(
+            json_crates.get(&name),
+            Some(&version),
+            "crate {name} version mismatch in llms.json"
+        );
+    }
+    assert_eq!(
+        json_crates.keys().cloned().collect::<BTreeSet<_>>(),
+        actual_crates
+    );
+
+    let features = cargo_features(&cargo_toml);
+    let json_features: BTreeSet<String> = llms["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(json_features, features);
+
+    for feature in &features {
+        assert!(
+            lib_rs.contains(&format!("`{feature}`")),
+            "feature `{feature}` missing from src/lib.rs docs"
+        );
+        assert!(
+            llms_txt.contains(feature),
+            "feature `{feature}` missing from llms.txt"
+        );
+    }
+
+    let json_modules: BTreeSet<String> = llms["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap().to_string())
+        .collect();
+    for line in lib_rs.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("pub mod ")
+            && let Some(module) = rest.strip_suffix(';')
+        {
+            assert!(
+                json_modules.contains(module),
+                "public module `{module}` missing from llms.json"
+            );
+        }
+    }
+}
+
+/// Whether a crate's name marks it as cryptographic.
+fn looks_cryptographic(name: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "aes",
+        "aead",
+        "argon",
+        "bcrypt",
+        "blake",
+        "chacha",
+        "cipher",
+        "crypto",
+        "curve25519",
+        "digest",
+        "ecdsa",
+        "ed25519",
+        "elliptic",
+        "ghash",
+        "hkdf",
+        "hmac",
+        "jsonwebtoken",
+        "openssl",
+        "p256",
+        "p384",
+        "paseto",
+        "pbkdf",
+        "poly1305",
+        "polyval",
+        "rsa",
+        "rustls",
+        "scrypt",
+        "sha1",
+        "sha2",
+        "sha3",
+        "signature",
+        "subtle",
+        "tls",
+        "webpki",
+        "x25519",
+        "zeroize",
+    ];
+    name == "ring"
+        || name == "md-5"
+        || name.starts_with("aws-lc")
+        || name
+            .split(['-', '_'])
+            .any(|part| MARKERS.iter().any(|marker| part.starts_with(marker)))
+}
+
+/// The inventory cannot go stale: a cryptographic crate in the build is named in it.
+#[test]
+fn every_cryptographic_crate_is_in_the_inventory() {
+    let root = repo_root();
+    let lock = std::fs::read_to_string(root.join("Cargo.lock")).unwrap();
+    let inventory =
+        std::fs::read_to_string(root.join("help/post-quantum-cryptography/index.md")).unwrap();
+    let missing: BTreeSet<&str> = lock
+        .lines()
+        .filter_map(|line| line.strip_prefix("name = \"")?.strip_suffix('"'))
+        // Axa's own crates are what the inventory describes.
+        .filter(|name| !name.starts_with("axa"))
+        .filter(|name| looks_cryptographic(name))
+        .filter(|name| !inventory.contains(&format!("`{name}`")))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "add to help/post-quantum-cryptography: {missing:?}"
+    );
+}
+
+/// Recursively collect files with `extension` under `dir`, skipping any directory where
+/// `skip_dir(path)` returns true before descending.
+fn collect_files(
+    dir: &Path,
+    extension: &str,
+    skip_dir: &impl Fn(&Path) -> bool,
+    out: &mut Vec<std::path::PathBuf>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            if !skip_dir(&path) {
+                collect_files(&path, extension, skip_dir, out);
+            }
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some(extension) {
+            out.push(path);
+        }
+    }
+}
+
+/// Collect Rust `fn <ident>` names from a source string without slicing or regexes.
+fn collect_fn_names(source: &str, out: &mut BTreeSet<String>) {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0_usize;
+    while i < len {
+        let at_word_start = i.checked_sub(1).is_none_or(|prev| {
+            !bytes
+                .get(prev)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        });
+        if at_word_start
+            && bytes.get(i) == Some(&b'f')
+            && i.checked_add(1).and_then(|k| bytes.get(k)) == Some(&b'n')
+            && i.checked_add(2)
+                .and_then(|k| bytes.get(k))
+                .is_some_and(u8::is_ascii_whitespace)
+            && let Some(mut j) = i.checked_add(3)
+        {
+            while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
+                let Some(next) = j.checked_add(1) else {
+                    break;
+                };
+                j = next;
+            }
+            let mut name = String::new();
+            while let Some(&b) = bytes.get(j)
+                && (b.is_ascii_alphanumeric() || b == b'_')
+            {
+                name.push(char::from(b));
+                let Some(next) = j.checked_add(1) else {
+                    break;
+                };
+                j = next;
+            }
+            if !name.is_empty() {
+                out.insert(name);
+                i = j;
+                continue;
+            }
+        }
+        let Some(next) = i.checked_add(1) else {
+            break;
+        };
+        i = next;
+    }
+}
+
+fn is_requirement_id(cell: &str) -> bool {
+    let Some((prefix, digits)) = cell.trim().split_once('-') else {
+        return false;
+    };
+    (2..=5).contains(&prefix.len())
+        && prefix.bytes().all(|b| b.is_ascii_uppercase())
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+#[test]
+fn spec_requirement_tests_exist_in_tree() {
+    let root = repo_root();
+    let mut rs_files = Vec::new();
+    for dir in ["src", "tests", "crates", "examples", "templates"] {
+        let path = root.join(dir);
+        if path.is_dir() {
+            collect_files(
+                &path,
+                "rs",
+                &|p| p.file_name().is_some_and(|n| n == "target"),
+                &mut rs_files,
+            );
+        }
+    }
+
+    let mut fn_names = BTreeSet::new();
+    for path in rs_files {
+        let source = std::fs::read_to_string(&path).unwrap();
+        collect_fn_names(&source, &mut fn_names);
+    }
+
+    let mut missing = Vec::new();
+    let mut checked = 0_usize;
+    for spec_rel in ["spec/index.md", "spec/health/index.md"] {
+        let content = std::fs::read_to_string(root.join(spec_rel)).unwrap();
+        for line in content.lines() {
+            let trimmed = line.trim();
+            let Some(inner) = trimmed.strip_prefix('|').and_then(|s| s.strip_suffix('|')) else {
+                continue;
+            };
+            let mut cols = inner.split('|').map(str::trim);
+            let Some(req_id) = cols.next().filter(|id| is_requirement_id(id)) else {
+                continue;
+            };
+            let Some(test_col) = cols.next_back() else {
+                continue;
+            };
+            let mut rest = test_col;
+            while let Some((_, after_open)) = rest.split_once('`')
+                && let Some((span, after_close)) = after_open.split_once('`')
+            {
+                rest = after_close;
+                let leaf = span.rsplit("::").next().unwrap_or(span).trim();
+                if leaf.contains('_')
+                    && leaf.starts_with(|c: char| c.is_ascii_lowercase())
+                    && leaf.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && leaf != "compile_fail"
+                    && leaf != "cli_exit"
+                {
+                    checked = checked.checked_add(1).unwrap();
+                    if !fn_names.contains(leaf) {
+                        missing.push(format!("{spec_rel}: {req_id} -> {leaf}"));
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        checked > 1000,
+        "unexpectedly small spec test count: {checked}"
+    );
+    assert!(
+        missing.is_empty(),
+        "missing spec test functions:\n{}",
+        missing.join("\n")
+    );
+}
+
+fn strip_inline_code(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some((before, after_open)) = rest.split_once('`') {
+        out.push_str(before);
+        if let Some((_, after_close)) = after_open.split_once('`') {
+            rest = after_close;
+        } else {
+            out.push('`');
+            out.push_str(after_open);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[test]
+fn relative_markdown_links_resolve() {
+    let root = repo_root();
+    let docs_dir = root.join("docs");
+    let mut md_files = Vec::new();
+    collect_files(
+        root,
+        "md",
+        &|p| {
+            p.file_name().is_some_and(|n| n == ".git" || n == "target")
+                || p == docs_dir.join("coverage")
+        },
+        &mut md_files,
+    );
+
+    let mut broken = Vec::new();
+    let mut checked = 0_usize;
+    for md_path in md_files {
+        let content = std::fs::read_to_string(&md_path).unwrap();
+        let mut fence: Option<&str> = None;
+        for (idx, line) in content.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if let Some(marker) = fence {
+                if trimmed.starts_with(marker) {
+                    fence = None;
+                }
+                continue;
+            }
+            if trimmed.starts_with("```") {
+                fence = Some("```");
+                continue;
+            }
+            if trimmed.starts_with("~~~") {
+                fence = Some("~~~");
+                continue;
+            }
+
+            let cleaned = strip_inline_code(line);
+            let mut rest = cleaned.as_str();
+            while let Some((_, after_sep)) = rest.split_once("](") {
+                let Some(raw_target) = after_sep.split(')').next() else {
+                    break;
+                };
+                rest = after_sep;
+                let url = raw_target
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches(|c| c == '<' || c == '>');
+                if url.is_empty()
+                    || url.starts_with('#')
+                    || url.starts_with("http://")
+                    || url.starts_with("https://")
+                    || url.starts_with("mailto:")
+                    || url.starts_with("file://")
+                    || url.starts_with("conversation://")
+                {
+                    continue;
+                }
+                let without_fragment = url.split('#').next().unwrap_or("");
+                let path_part = without_fragment.split('?').next().unwrap_or("");
+                if path_part.is_empty() {
+                    continue;
+                }
+                checked = checked.checked_add(1).unwrap();
+                let target = md_path.parent().unwrap().join(path_part);
+                if !target.exists() {
+                    let line_no = idx.checked_add(1).unwrap();
+                    let rel = md_path.strip_prefix(root).unwrap_or(&md_path);
+                    broken.push(format!("{}:{}: {}", rel.display(), line_no, url));
+                }
+            }
+        }
+    }
+
+    assert!(
+        checked > 200,
+        "unexpectedly small markdown link count: {checked}"
+    );
+    assert!(
+        broken.is_empty(),
+        "broken relative markdown links:\n{}",
+        broken.join("\n")
+    );
+}

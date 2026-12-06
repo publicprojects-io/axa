@@ -8,9 +8,9 @@ use crate::{AppContext, Result};
 
 /// A booted service, ready to test.
 #[derive(Debug, Clone)]
-pub struct BootResult {
+pub struct BootResult<D = crate::context::Db> {
     /// The service's context.
-    pub app_context: AppContext,
+    pub app_context: AppContext<D>,
     /// The service's full router.
     pub router: Option<Router>,
 }
@@ -39,5 +39,30 @@ pub trait TestApp {
             "this service does not boot from given settings: implement TestApp::boot_test_with"
                 .to_string(),
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    struct DefaultBoot;
+
+    impl TestApp for DefaultBoot {
+        fn boot_test() -> impl Future<Output = Result<BootResult>> {
+            std::future::ready(Err(crate::Error::string("not used")))
+        }
+    }
+
+    #[tokio::test]
+    async fn default_boot_test_with_refuses_to_ignore_given_settings() {
+        assert!(DefaultBoot::boot_test().await.is_err());
+        let lookup: Lookup = Arc::new(|_| None);
+        // Mapped to `()`, as not every database handle is `Debug`.
+        let booted = DefaultBoot::boot_test_with(lookup).await.map(|_| ());
+        let error = booted.unwrap_err();
+        assert!(error.to_string().contains("boot_test_with"), "{error}");
     }
 }

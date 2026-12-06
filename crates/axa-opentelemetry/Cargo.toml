@@ -19,7 +19,7 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = [
   "grpc-tonic",
   "internal-logs",
   "metrics",
-  "tls-ring",
+  "tls-aws-lc",
   "tls-roots",
   "trace",
 ] }
@@ -29,6 +29,8 @@ tracing-opentelemetry = "0.34"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 
 [dev-dependencies]
+# To name the provider of the test's own `https` collector.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 axum = "0.8"
 opentelemetry-proto = { version = "0.33", default-features = false, features = [
   "gen-tonic",
@@ -37,9 +39,9 @@ opentelemetry-proto = { version = "0.33", default-features = false, features = [
 ] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }
 tokio-stream = { version = "0.1", features = ["net"] }
-# `tls-ring` and `rcgen` for a collector on `https`, whose root a test makes (OTL-4).
-rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
-tonic = { version = "0.14", features = ["tls-ring"] }
+# `tls-aws-lc` and `rcgen` for a collector on `https`, whose root a test makes (OTL-4).
+rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs"] }
+tonic = { version = "0.14", features = ["tls-aws-lc"] }
 tower = { version = "0.5", features = ["util"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "registry", "std"] }
 

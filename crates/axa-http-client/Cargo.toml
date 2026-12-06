@@ -11,14 +11,18 @@ license = "MIT OR Apache-2.0 OR BSD-3-Clause OR GPL-2.0-only OR GPL-3.0-only OR 
 keywords = ["ssrf", "http", "client", "reqwest", "security"]
 categories = ["web-programming::http-client"]
 
+[features]
+default = []
+# TLS key exchange prefers the hybrid `X25519MLKEM768`, offering it first.
+# `axa/post-quantum-cryptography` turns it on.
+post-quantum-cryptography = ["rustls/prefer-post-quantum"]
+
 [dependencies]
 bytes = "1"
-# reqwest's TLS with no provider of its own, and rustls with ring, which `build` installs
-# as the process default unless the service installed one first. So no aws-lc-rs, and
-# the same provider as the other crates. Certificates are checked against the system's
-# trust store (`rustls-platform-verifier`), so an image needs `ca-certificates`.
+# reqwest's TLS with no provider of its own, and rustls with aws-lc-rs, which `build`
+# installs as the process default unless the service installed one first.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "charset"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 tokio = { version = "1", features = ["net"] }
 
 [dev-dependencies]

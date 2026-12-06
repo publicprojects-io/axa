@@ -227,6 +227,18 @@ async fn a_tenant_with_no_caller_is_a_401_and_one_with_a_caller_reads_as_text() 
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(response.headers()["www-authenticate"], "Bearer");
 
+    let bare_suspended = Router::new()
+        .route("/api/open", get(|| async { "ok" }))
+        .layer(from_fn_with_state(
+            SuspendedCheck::new(|_| true),
+            refuse_suspended,
+        ));
+    let response = bare_suspended
+        .oneshot(Request::get("/api/open").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
     let idp = TestIdp::start().await;
     let app = app(&idp, GuardConfig::new("place").tenant_attribute("org"));
     let token = with_roles(&idp, &["acme-org"]);

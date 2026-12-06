@@ -211,8 +211,10 @@ an outcome is never on record without its audit, nor the audit without the outco
 ### Its own loop
 
 A broker client that batches can do better with its own loop: `claim(decide, record)`,
-send the batch, flush once, and then, in one transaction with its audit rows, pass the
-events to `delivered`, or to `failed`, `refused`, or `returned`. Each takes the
+call `publishing` for each event and send those it answers `true` for, flush once, and
+then, in one transaction with its audit rows, pass the events to `delivered`, or to
+`failed`, `refused`, or `returned`. Without `publishing`, an erasure may report success
+while the send is under way. Each of those four takes the
 service's transaction, and each answers the attempt it wrote, or nothing if the claim
 was given up on. Anything that claims also recovers what a dead relay left, so there is
 nothing else to run. See `heartbeat` for a batch that takes longer than `stale_minutes`.
@@ -286,6 +288,29 @@ record is, which is for good.
   transaction. An erased event is never published. Its topic, kind, key, and
   fingerprint stay. On a plain payload the fingerprint can confirm a guess of what was
   erased, which a sealed one cannot, as it covers only the ciphertext.
+- While a relay is publishing an event, `erase` changes nothing and fails with
+  `Refused::InFlight`. Keep the request, and try that event again:
+
+  ```rust,ignore
+  use axa::outbox::{Refused, erase};
+
+  match erase(&mut transaction, event_id, "dpo@example.com", "erasure_request").await {
+      Err(sqlx::Error::Encode(error))
+          if error.downcast_ref::<Refused>() == Some(&Refused::InFlight) =>
+      {
+          retry_later(event_id);
+      }
+      result => {
+          result?;
+      }
+  }
+  ```
+
+  A successful erasure means that no relay will publish the event from then on. It does
+  not mean the broker never had it: it may have been delivered, or a failed or timed-out
+  publish may have reached the broker, so tell consumers of an erasure too. A relay that
+  died mid-publish holds the event until its claim is recovered, which any claim does
+  after `stale_minutes`. One that stalled longer than that may still be publishing.
 - Never put a secret in a payload.
 
 ## Moving from a service's own `event_outbox`

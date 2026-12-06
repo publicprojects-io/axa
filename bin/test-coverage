@@ -1,10 +1,11 @@
 #!/bin/sh
-# Measure test coverage with cargo-llvm-cov, as bin/llvm-cov sets, and commit the
-# report in docs/coverage. Extra arguments go to the tests, so with the AXA_TEST_ URLs
-# set, `bin/test-coverage --include-ignored --test-threads=1` adds the database tests.
+# Measure test coverage with cargo-llvm-cov, as bin/llvm-cov sets, and commit only the
+# compact summary in docs/coverage/llvm-cov.json (leaving generated HTML and lcov.info
+# untracked). Extra arguments go to the tests, so with the AXA_TEST_ URLs set,
+# `bin/test-coverage --include-ignored --test-threads=1` adds the database tests.
 set -euf
 BASE=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P) && cd "$BASE"
-dst="docs/coverage"
+dst="docs/coverage/llvm-cov.json"
 bin/llvm-cov "$@"
 git add -- "$dst"
 git commit -m "Update $dst" -- "$dst"

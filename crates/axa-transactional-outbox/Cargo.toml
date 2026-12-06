@@ -1,6 +1,6 @@
 [package]
 name = "axa-transactional-outbox"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 rust-version.workspace = true
 authors = ["Joel Parker Henderson <joel@joelparkerhenderson.com>"]
@@ -18,10 +18,10 @@ encryption = ["dep:chacha20poly1305", "dep:sha2", "dep:zeroize"]
 
 [dependencies]
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "getrandom", "zeroize"], optional = true }
-sea-orm = { version = "2.0", default-features = false, features = ["sqlx-postgres", "runtime-tokio-rustls"], optional = true }
+sea-orm = { version = "2.0", default-features = false, features = ["sqlx-postgres", "runtime-tokio"], optional = true }
 serde_json = "1"
 sha2 = { version = "0.11", features = ["zeroize"], optional = true }
-sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki", "json", "uuid"] }
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-aws-lc-rs", "json", "uuid"] }
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }

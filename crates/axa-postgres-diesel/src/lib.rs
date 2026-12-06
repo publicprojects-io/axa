@@ -1,7 +1,6 @@
-//! Diesel pooling, migrations, and test resets, in pure Rust.
+//! Diesel pooling, migrations, and test resets, with no C client library.
 //!
-//! This uses `diesel-async`, so there is no `libpq` to link and no C in the
-//! database path. It holds the operations every service repeats, and a service
+//! This uses `diesel-async`, so there is no `libpq` to link. It holds the operations every service repeats, and a service
 //! writes its own queries with Diesel as usual.
 //!
 //! ```ignore
@@ -129,7 +128,9 @@ impl PoolConfig {
 }
 
 /// TLS settings trusting the standard web roots, as [`connect`] uses. Pass them to
-/// [`pool_with_tls`] to build a pool that connects only when first used.
+/// [`pool_with_tls`] to build a pool that connects only when first used. They run on
+/// aws-lc-rs, and with the `post-quantum-cryptography` feature offer the hybrid
+/// `X25519MLKEM768` first.
 ///
 /// # Errors
 ///
@@ -139,12 +140,13 @@ pub fn web_tls() -> Result<rustls::ClientConfig, rustls::Error> {
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    Ok(rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .with_root_certificates(roots)
-    .with_no_client_auth())
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    Ok(
+        rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    )
 }
 
 /// Open one connection using `tls`.
@@ -219,20 +221,58 @@ fn session_uri(
     if params.is_empty() {
         return Ok(uri.to_string());
     }
-    let separator = if uri.contains('?') { '&' } else { '?' };
+    let (base, fragment) = uri
+        .split_once('#')
+        .map_or((uri, None), |(b, f)| (b, Some(f)));
+    let separator = if base.contains('?') { '&' } else { '?' };
     let query: Vec<String> = params
         .iter()
         .map(|(name, value)| format!("{name}={}", percent_encode(value)))
         .collect();
-    Ok(format!("{uri}{separator}{}", query.join("&")))
+    match fragment {
+        Some(fragment) => Ok(format!("{base}{separator}{}#{fragment}", query.join("&"))),
+        None => Ok(format!("{base}{separator}{}", query.join("&"))),
+    }
 }
 
-/// Whether the query of `uri` names `name`.
+/// Decode percent-escapes in a parameter name, failing closed (`None`) on invalid `%`.
+fn decode_param_name(raw: &str) -> Option<String> {
+    if !raw.contains('%') {
+        return Some(raw.to_string());
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0_usize;
+    while let Some(&byte) = bytes.get(index) {
+        if byte == b'%' {
+            let hi = bytes.get(index.checked_add(1)?).copied()?;
+            let lo = bytes.get(index.checked_add(2)?).copied()?;
+            if !(hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit()) {
+                return None;
+            }
+            let hex = [hi, lo];
+            let decoded = std::str::from_utf8(&hex)
+                .ok()
+                .and_then(|s| u8::from_str_radix(s, 16).ok())?;
+            out.push(decoded);
+            index = index.checked_add(3)?;
+        } else {
+            out.push(byte);
+            index = index.checked_add(1)?;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Whether the query of `uri` names `name`, treating percent-encoded keys equivalently and
+/// failing closed on malformed `%` escapes.
 fn has_param(uri: &str, name: &str) -> bool {
-    uri.split_once('?').is_some_and(|(_, query)| {
-        query
-            .split('&')
-            .any(|pair| pair.split('=').next() == Some(name))
+    let base = uri.split_once('#').map_or(uri, |(before, _)| before);
+    base.split_once('?').is_some_and(|(_, query)| {
+        query.split('&').any(|pair| {
+            let raw_key = pair.split('=').next().unwrap_or("");
+            decode_param_name(raw_key).is_none_or(|key| key == name)
+        })
     })
 }
 
@@ -775,6 +815,26 @@ mod tests {
         assert_eq!(
             session_uri(with_options, 0, "", false).unwrap(),
             with_options
+        );
+        // Percent-encoded names must be recognised too, and malformed escapes fail closed.
+        assert!(
+            session_uri(
+                "postgres://db/app?%6fptions=-c%20work_mem%3D64MB",
+                5000,
+                "",
+                false
+            )
+            .is_err()
+        );
+        assert_eq!(
+            session_uri(
+                "postgres://db/app?application%5fname=mine",
+                0,
+                "orders",
+                false
+            )
+            .unwrap(),
+            "postgres://db/app?application%5fname=mine"
         );
         for name in ["has space", "a&b=c", "é", &"a".repeat(64)] {
             assert!(

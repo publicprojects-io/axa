@@ -98,6 +98,7 @@ sqlx, then SeaORM, Diesel, and Toasty.
 - [`axa-web-session`](crates/axa-web-session): web sessions over `axum_session`, signed and encrypted in production, with form tokens, and ended a week after sign-in however busy. Nothing is stored for a visitor until they sign in
 - [`axa-transactional-outbox`](crates/axa-transactional-outbox): a transactional outbox and relay on Postgres that keeps a record of what it delivered and refused, with the broker client left in the service. Brings in `axa-postgres-job-queue`
 - [`axa-cursor-pagination`](crates/axa-cursor-pagination): signed cursor pages with `Link: rel="next"` and no total, and `LIKE` escaping
+- `post-quantum-cryptography`: TLS key exchange that prefers the hybrid `X25519MLKEM768`. Off by default; without it the hybrid is still offered, second. It does not reach SQL Server below `Encrypt=strict`: see [the guide](help/post-quantum-cryptography/index.md)
 - `zstd`: Zstd response compression and request decompression, beside gzip, Brotli, and deflate. Off by default, as it builds the C zstd library
 - `upload`, as `axa::upload`: bounded multipart uploads, with limits on the total, each file, each field, and the number of parts, and files written to temporary files
 - [`axa-http-client`](crates/axa-http-client): an outbound HTTP client that refuses private, loopback, link-local, and metadata addresses, after DNS and on every redirect
@@ -257,7 +258,7 @@ From the outside in:
 | Security headers | `x-content-type-options`, `x-frame-options`, `referrer-policy`, `cross-origin-opener-policy` and `cross-origin-resource-policy` of `same-origin`, `permissions-policy`, and optionally HSTS. A handler's own value wins |
 | CORS | Off unless origins are configured |
 | Cross-site write guard | Answers `403` to an unsafe method or WebSocket upgrade that a browser marks `sec-fetch-site: cross-site`, or, with no `sec-fetch-site`, whose `origin` is not the request's host. A request with neither header, an origin CORS lists, and a path in `Http::cross_site_paths` pass |
-| Timeout | Answers `408` after `REQUEST_TIMEOUT_SECONDS`. `Routes::timeout` and `Routes::add_with_timeout` set a route's own, and `Http::timeout_overrides` sets one by path suffix |
+| Timeout | Answers `408` after `REQUEST_TIMEOUT_SECONDS`. `Routes::timeout` and `Routes::add_with_timeout` set a route's own, and `Http::timeout_overrides` sets one by exact path, trailing slashes aside |
 | Not modified | Answers `304` to a `GET` or `HEAD` holding the `ETag` of its answer. See [Conditional requests](#conditional-requests) |
 | No store | `cache-control: no-store` on a response that sets a cookie, unless its handler said how to cache it |
 | Compression | Gzip, Brotli, and deflate when enabled, and Zstd with the `zstd` feature, but never a response that sets a cookie or is `no-store`, which compression can leak (BREACH) |
@@ -653,8 +654,10 @@ written to be repeated, and each retry then waits about twice as long as the las
 spread at random so jobs that failed together do not return together. A job that knows
 when to come back, from a receiver's `Retry-After`, fails with
 `Error::RetryAfter(RetryAfter::new(delay, reason)?)`, for a delay from a second to an hour; any other is refused with `Error::OutOfRange`. A job
-lost with its worker is queued again if it has attempts left and otherwise fails,
-so a crash cannot loop forever. Finished rows are deleted after `retention_days`.
+lost with its worker may have done its work, so it waits for a person, in
+`needs_review`. A worker whose work is safe to repeat says so with
+`BackgroundWorker::safe_to_repeat`, and its lost jobs are queued again while they have
+attempts left, then fail, so a crash cannot loop forever. Finished rows are deleted after `retention_days`.
 
 `queue::enqueue_on` queues a job on the caller's sqlx transaction, so the job and
 the record it is about commit together. `Queue::enqueue` uses its own connection.
@@ -689,7 +692,8 @@ service's audit row commits with it. A service with no rule and no audit passes
 Events and attempts are only ever inserted, and the database's triggers refuse every
 change, so what was delivered, refused, and failed stays on record. A refusal is final.
 A hold charges nothing. Nothing is swept: a payload that must go is erased by a person,
-with `outbox::erase`, and the erasure is kept. A changed row is never published.
+with `outbox::erase`, and the erasure is kept. An event being published is not erased:
+try again once it has its outcome. A changed row is never published.
 
 Delivery is at least once, so a consumer must dedupe on `event_id`, which
 `outbox::inbox::seen` does. Several relays can run at once, and each event normally goes
@@ -803,9 +807,15 @@ router only for one of the `Operator`'s credentials, `Operator::bearer(token)` o
 with `WWW-Authenticate`. A token under 32 bytes, or a password under 16, is refused at
 boot, and `Operator::or` holds a second while one is rotated.
 
+## Running in production
+
+- [Deployment security checklist](help/security-checklist/index.md)
+- [Rotating keys and credentials](help/key-rotation/index.md)
+
 ## Requirements
 
 - Rust 1.98 or newer, on edition 2024
+- A C compiler: TLS runs on aws-lc-rs, which builds AWS-LC
 - PostgreSQL for the `queue`, `outbox`, and `postgres-seaorm` features
 
 ## Development
@@ -845,7 +855,8 @@ how to move a service across.
 
 ## Relationship to Loco
 
-To upgrade from 0.22, read [Upgrading to Axa 0.23](help/upgrading-to-0.23/index.md),
+To upgrade from 0.23, read [Upgrading to Axa 0.24](help/upgrading-to-0.24/index.md),
+from 0.22, [Upgrading to Axa 0.23](help/upgrading-to-0.23/index.md),
 from 0.21, [Upgrading to Axa 0.22](help/upgrading-to-0.22/index.md),
 from 0.20, [Upgrading to Axa 0.21](help/upgrading-to-0.21/index.md),
 from 0.19, [Upgrading to Axa 0.20](help/upgrading-to-0.20/index.md),

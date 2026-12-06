@@ -61,10 +61,12 @@ const POSITION_LEN: usize = 8;
 const TAG_LEN: usize = 32;
 const CURSOR_LEN: usize = 1 + POSITION_LEN + TAG_LEN;
 
-/// The service's secret for signing cursors. Its `Debug` never shows the key.
+/// The service's secret for signing cursors, with optional previous keys accepted during
+/// rotation. Its `Debug` never shows any key.
 #[derive(Clone)]
 pub struct CursorKey {
     mac: Hmac<Sha256>,
+    previous: Vec<Hmac<Sha256>>,
 }
 
 impl fmt::Debug for CursorKey {
@@ -105,11 +107,30 @@ impl CursorKey {
         }
         let mac = Hmac::<Sha256>::new_from_slice(secret)
             .map_err(|_| KeyTooShort { len: secret.len() })?;
-        Ok(Self { mac })
+        Ok(Self {
+            mac,
+            previous: Vec::new(),
+        })
     }
 
-    fn tag(&self, position: u64, query: &[u8; 32]) -> Hmac<Sha256> {
-        let mut mac = self.mac.clone();
+    /// Accept cursors signed by an older key `secret` while issuing new cursors under
+    /// the primary key, so keys can be rotated without invalidating in-flight pages.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyTooShort`] when `secret` is shorter than [`MIN_KEY_LEN`].
+    pub fn with_previous(mut self, secret: &[u8]) -> Result<Self, KeyTooShort> {
+        if secret.len() < MIN_KEY_LEN {
+            return Err(KeyTooShort { len: secret.len() });
+        }
+        let mac = Hmac::<Sha256>::new_from_slice(secret)
+            .map_err(|_| KeyTooShort { len: secret.len() })?;
+        self.previous.push(mac);
+        Ok(self)
+    }
+
+    fn tag_with(mac: &Hmac<Sha256>, position: u64, query: &[u8; 32]) -> Hmac<Sha256> {
+        let mut mac = mac.clone();
         mac.update(&[VERSION]);
         mac.update(&position.to_be_bytes());
         mac.update(query);
@@ -120,7 +141,11 @@ impl CursorKey {
         let mut bytes = Vec::with_capacity(CURSOR_LEN);
         bytes.push(VERSION);
         bytes.extend_from_slice(&position.to_be_bytes());
-        bytes.extend_from_slice(&self.tag(position, query).finalize().into_bytes());
+        bytes.extend_from_slice(
+            &Self::tag_with(&self.mac, position, query)
+                .finalize()
+                .into_bytes(),
+        );
         URL_SAFE_NO_PAD.encode(bytes)
     }
 
@@ -132,9 +157,18 @@ impl CursorKey {
         }
         let (position, tag) = rest.split_at_checked(POSITION_LEN)?;
         let position = u64::from_be_bytes(position.try_into().ok()?);
-        // Constant time, so a caller cannot learn the tag a byte at a time.
-        self.tag(position, query).verify_slice(tag).ok()?;
-        Some(position)
+        // Constant time on every candidate key, so a caller cannot learn a tag byte by byte
+        // or tell which key in the ring verified.
+        let valid =
+            std::iter::once(&self.mac)
+                .chain(self.previous.iter())
+                .fold(false, |found, mac| {
+                    found
+                        | Self::tag_with(mac, position, query)
+                            .verify_slice(tag)
+                            .is_ok()
+                });
+        valid.then_some(position)
     }
 }
 
@@ -354,7 +388,10 @@ impl CursorPage {
             max_limit: limits.max_limit,
         };
         let limit = match named("limit").as_slice() {
-            [] => limits.default_limit,
+            [] => (1..=limits.max_limit)
+                .contains(&limits.default_limit)
+                .then_some(limits.default_limit)
+                .ok_or(bad_limit)?,
             [raw] => raw
                 .parse::<u64>()
                 .ok()
@@ -523,7 +560,12 @@ impl CursorPage {
         K: FnMut(&T) -> bool,
     {
         let want = usize::try_from(self.limit).unwrap_or(usize::MAX);
-        let batch = self.limit.saturating_add(1);
+        let Some(batch) = self.limit.checked_add(1) else {
+            return Ok(Filled {
+                rows: Vec::new(),
+                next: None,
+            });
+        };
         let budget = max_scan.max(batch);
         let mut rows = Vec::new();
         // The next row to read, and where a page after the last row kept starts.
@@ -531,7 +573,13 @@ impl CursorPage {
         let mut after_kept = self.offset;
         let mut scanned = 0_u64;
         loop {
-            let ask = batch.min(budget.saturating_sub(scanned));
+            let Some(left) = budget.checked_sub(scanned) else {
+                return Ok(Filled {
+                    rows,
+                    next: self.next_link_at(position),
+                });
+            };
+            let ask = batch.min(left);
             let (Ok(limit), Ok(offset)) = (i64::try_from(ask), i64::try_from(position)) else {
                 // Past what SQL can name, which a page that is read never starts at.
                 return Ok(Filled { rows, next: None });
@@ -540,7 +588,10 @@ impl CursorPage {
             let got = u64::try_from(read.len()).unwrap_or(u64::MAX);
             for row in read {
                 let at = position;
-                position = position.saturating_add(1);
+                let Some(next_position) = position.checked_add(1) else {
+                    return Ok(Filled { rows, next: None });
+                };
+                position = next_position;
                 if !keep(&row) {
                     continue;
                 }
@@ -552,9 +603,18 @@ impl CursorPage {
                     });
                 }
                 rows.push(row);
-                after_kept = at.saturating_add(1);
+                let Some(next_after) = at.checked_add(1) else {
+                    return Ok(Filled { rows, next: None });
+                };
+                after_kept = next_after;
             }
-            scanned = scanned.saturating_add(got);
+            let Some(next_scanned) = scanned.checked_add(got) else {
+                return Ok(Filled {
+                    rows,
+                    next: self.next_link_at(position),
+                });
+            };
+            scanned = next_scanned;
             if got < ask {
                 return Ok(Filled { rows, next: None });
             }
@@ -1226,5 +1286,47 @@ mod properties {
         assert_eq!(PageError::BadCursor.to_string(), "cursor is not valid");
         let short = CursorKey::new(&[7; 8]).unwrap_err().to_string();
         assert!(short.contains("32"), "{short}");
+    }
+
+    #[test]
+    fn invalid_default_limits_are_refused() {
+        let key = key(7);
+        let uri: Uri = "/things".parse().unwrap();
+        for bad in [
+            CursorLimits {
+                default_limit: 0,
+                max_limit: 50,
+            },
+            CursorLimits {
+                default_limit: 100,
+                max_limit: 50,
+            },
+        ] {
+            assert_eq!(
+                CursorPage::new(&key, bad, &uri).unwrap_err(),
+                PageError::BadLimit {
+                    max_limit: bad.max_limit
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn cursor_key_rotation_accepts_previous_keys_and_signs_with_primary() {
+        let old = key(1);
+        let new_only = key(2);
+        let rotated = key(2).with_previous(&[1; MIN_KEY_LEN]).unwrap();
+        let query = [0xab_u8; 32];
+
+        let old_cursor = old.encode(42, &query);
+        assert_eq!(old.decode(&old_cursor, &query), Some(42));
+        assert_eq!(new_only.decode(&old_cursor, &query), None);
+        assert_eq!(rotated.decode(&old_cursor, &query), Some(42));
+
+        let fresh_cursor = rotated.encode(99, &query);
+        assert_eq!(new_only.decode(&fresh_cursor, &query), Some(99));
+        assert_eq!(old.decode(&fresh_cursor, &query), None);
+
+        assert!(key(2).with_previous(&[1; MIN_KEY_LEN - 1]).is_err());
     }
 }

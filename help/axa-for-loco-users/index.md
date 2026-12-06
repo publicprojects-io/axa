@@ -234,7 +234,7 @@ Loco is far broader than Axa, and much of that breadth is useful. The
   allows entries with no expiry and has a database driver.
 - Jobs live in the same database as the records they are about, so `queue::enqueue_on`
   commits a job with its record. Axa has no Redis queue for that reason.
-- Jobs report a heartbeat, a job lost with its worker is retried or failed, not looped,
+- Jobs report a heartbeat, a job lost with its worker waits for a person unless it is safe to repeat,
   and `queue::cancel` and `queue::retry` are acts of a named person, kept as records.
 - Bearer auth is PASETO or Keycloak, not JWTs signed with a shared HMAC key.
 - The scheduler runs jobs, never shell text from configuration.

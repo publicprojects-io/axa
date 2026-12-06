@@ -26,13 +26,20 @@ tokio::task_local! {
 /// mint one when nothing usable remains. Behind `axa`'s own middleware this changes
 /// nothing, and on a router without it the header is still only caller input.
 fn sanitize(headers: &HeaderMap) -> Arc<str> {
-    headers
-        .get(&X_REQUEST_ID)
-        .and_then(|value| value.to_str().ok())
+    let mut values = headers.get_all(&X_REQUEST_ID).iter();
+    let Some(first) = values.next() else {
+        return Uuid::new_v4().to_string().into();
+    };
+    if values.next().is_some() {
+        return Uuid::new_v4().to_string().into();
+    }
+    first
+        .to_str()
+        .ok()
         .map(|value| {
             value
                 .chars()
-                .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '@'))
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '@'))
                 .take(MAX_REQUEST_ID_LEN)
                 .collect::<String>()
         })
@@ -127,6 +134,24 @@ mod tests {
         );
         let long = "a".repeat(400);
         assert_eq!(id_seen_by_a_handler(Some(&long)).await.len(), 255);
+    }
+
+    #[tokio::test]
+    async fn duplicate_or_unusable_ids_are_replaced() {
+        let mut headers = HeaderMap::new();
+        headers.append(X_REQUEST_ID, HeaderValue::from_static("one"));
+        headers.append(X_REQUEST_ID, HeaderValue::from_static("two"));
+        let minted = sanitize(&headers);
+        assert_eq!(minted.len(), 36);
+        assert_ne!(minted.as_ref(), "one");
+
+        let mut non_ascii = HeaderMap::new();
+        non_ascii.insert(
+            X_REQUEST_ID,
+            HeaderValue::from_bytes("éé".as_bytes()).unwrap(),
+        );
+        let minted = sanitize(&non_ascii);
+        assert_eq!(minted.len(), 36);
     }
 
     #[tokio::test]

@@ -89,10 +89,18 @@
 //!
 //! A running job reports in every [`QueueOptions::heartbeat_interval`], so a job
 //! may run for as long as it needs. One not heard from for
-//! [`QueueOptions::stale_minutes`] is assumed lost with its worker. If it has
-//! attempts left it is queued again, and otherwise it is marked failed, so a crash
-//! can never loop for ever. Each claim is identified by its attempt, so a run that
-//! was given up on cannot then overwrite the result of its replacement.
+//! [`QueueOptions::stale_minutes`] is assumed lost with its worker. It may have done
+//! part of its work, or all of it, or still be running, cut off from the database, so
+//! it is marked `needs_review` and nothing runs it again until a person calls
+//! [`retry()`].
+//!
+//! A job written to be repeated says so with [`NewJob::safe_to_repeat`]. A lost one is
+//! queued again if it has attempts left, and otherwise it is marked failed, so a crash
+//! can never loop for ever. Attempts alone do not say this: they are for a run that
+//! reported its failure.
+//!
+//! Each claim is identified by its attempt, so a run that was given up on cannot then
+//! overwrite the result of its replacement.
 //!
 //! # How many at once
 //!
@@ -296,6 +304,10 @@ const SETUP_TIMEOUT: &str = "ALTER TABLE axa_queue ADD COLUMN IF NOT EXISTS time
 /// The tenant a job runs for, when it has one, as an auth crate's `Tenant` names it.
 const SETUP_TENANT: &str = "ALTER TABLE axa_queue ADD COLUMN IF NOT EXISTS tenant TEXT
     CONSTRAINT axa_queue_tenant_id CHECK (tenant ~ '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$')";
+/// Whether a job lost with its worker may run again. No job queued before this column
+/// said so.
+const SETUP_SAFE_TO_REPEAT: &str =
+    "ALTER TABLE axa_queue ADD COLUMN IF NOT EXISTS safe_to_repeat BOOLEAN NOT NULL DEFAULT FALSE";
 /// The key a job is unique by while it is queued or running, when it has one.
 const SETUP_UNIQUE_KEY: &str = "ALTER TABLE axa_queue ADD COLUMN IF NOT EXISTS unique_key TEXT
     CONSTRAINT axa_queue_unique_key_code
@@ -382,15 +394,17 @@ const NO_TENANT_HANDLER: &str =
 const SETUP_LOCK: i64 = 0x0061_7861_5F71;
 
 const ENQUEUE: &str = "INSERT INTO axa_queue
-    (id, name, args, max_attempts, priority, run_at, timeout_ms, tenant)
-    VALUES ($1, $2, $3, $4, $5, COALESCE($6, now() + make_interval(secs => $7)), $8, $9)";
+    (id, name, args, max_attempts, priority, run_at, timeout_ms, tenant,
+        safe_to_repeat)
+    VALUES ($1, $2, $3, $4, $5, COALESCE($6, now() + make_interval(secs => $7)), $8, $9, $10)";
 /// Queue a job with a key, or find the one of its name, tenant, and key already
 /// queued or running. `DO UPDATE`, which changes nothing, rather than `DO NOTHING`,
 /// because it returns the job there even when it committed after this statement
 /// began, as a job queued in another transaction may have. `inserted` tells which.
 const ENQUEUE_UNIQUE: &str = "INSERT INTO axa_queue
-    (id, name, args, max_attempts, priority, run_at, timeout_ms, tenant, unique_key)
-    VALUES ($1, $2, $3, $4, $5, COALESCE($6, now() + make_interval(secs => $7)), $8, $9, $10)
+    (id, name, args, max_attempts, priority, run_at, timeout_ms, tenant,
+        safe_to_repeat, unique_key)
+    VALUES ($1, $2, $3, $4, $5, COALESCE($6, now() + make_interval(secs => $7)), $8, $9, $10, $11)
     ON CONFLICT (name, (COALESCE(tenant, '')), unique_key)
         WHERE unique_key IS NOT NULL AND status IN ('queued', 'running')
     DO UPDATE SET unique_key = EXCLUDED.unique_key
@@ -415,14 +429,20 @@ const RETRY: &str = "UPDATE axa_queue
     SET status = 'queued', error = $3, started_at = NULL, updated_at = now(),
         run_at = now() + make_interval(secs => $4)
     WHERE id = $1 AND attempts = $2 AND status = 'running'";
+/// A job lost with its worker may have done part of its work, so it waits for a person,
+/// unless it was queued as safe to repeat.
+const REVIEW_STALE: &str = "UPDATE axa_queue
+    SET status = 'needs_review', error = 'abandoned by its worker', updated_at = now()
+    WHERE status = 'running' AND updated_at < now() - make_interval(mins => $1)
+      AND NOT safe_to_repeat";
 const REQUEUE_STALE: &str = "UPDATE axa_queue
     SET status = 'queued', started_at = NULL, updated_at = now()
     WHERE status = 'running' AND updated_at < now() - make_interval(mins => $1)
-      AND attempts < COALESCE(max_attempts, $2)";
+      AND safe_to_repeat AND attempts < COALESCE(max_attempts, $2)";
 const FAIL_STALE: &str = "UPDATE axa_queue
     SET status = 'failed', error = 'abandoned by its worker', updated_at = now()
     WHERE status = 'running' AND updated_at < now() - make_interval(mins => $1)
-      AND attempts >= COALESCE(max_attempts, $2)";
+      AND safe_to_repeat AND attempts >= COALESCE(max_attempts, $2)";
 const PURGE: &str = "DELETE FROM axa_queue
     WHERE status IN ('completed', 'failed', 'cancelled')
       AND updated_at < now() - make_interval(days => $1)";
@@ -483,8 +503,7 @@ const COUNTS: &str = "SELECT
     FROM axa_queue";
 /// Make the row, or say this schedule is still in code: restore it if it was
 /// archived, and note the interval or pattern. A changed pattern takes its next time,
-/// `$5`, from the new pattern. `seen_at` moves at most once a minute, so a tick does
-/// not write each poll. A cron schedule's first time is `$2`, its next after now.
+/// `$2`, from the new pattern. A cron schedule's first time is `$2`, its next after now.
 const SCHEDULE_CREATE: &str = "INSERT INTO axa_schedule (name, due_at, interval_ms, cron)
     VALUES ($1, COALESCE($2, now()), $3, $4)
     ON CONFLICT (name) DO UPDATE
@@ -492,11 +511,7 @@ const SCHEDULE_CREATE: &str = "INSERT INTO axa_schedule (name, due_at, interval_
         cron = EXCLUDED.cron,
         due_at = CASE WHEN EXCLUDED.cron IS NOT NULL
                        AND axa_schedule.cron IS DISTINCT FROM EXCLUDED.cron
-                  THEN EXCLUDED.due_at ELSE axa_schedule.due_at END
-    WHERE axa_schedule.archived_at IS NOT NULL
-       OR axa_schedule.interval_ms IS DISTINCT FROM EXCLUDED.interval_ms
-       OR axa_schedule.cron IS DISTINCT FROM EXCLUDED.cron
-       OR axa_schedule.seen_at < now() - interval '1 minute'";
+                  THEN EXCLUDED.due_at ELSE axa_schedule.due_at END";
 const SCHEDULE_LOCK: &str =
     "SELECT last_job, due_at <= now() AS due, now() AS now FROM axa_schedule
     WHERE name = $1 AND archived_at IS NULL FOR UPDATE SKIP LOCKED";
@@ -516,17 +531,17 @@ const SCHEDULE_BUSY: &str = "SELECT EXISTS (SELECT 1 FROM axa_queue
 const SCHEDULE_ADVANCE: &str = "UPDATE axa_schedule
     SET due_at = due_at + make_interval(secs => $2)
             * (floor(EXTRACT(EPOCH FROM now() - due_at)::float8 / $2) + 1),
-        last_job = COALESCE($3, last_job), updated_at = now()
+        last_job = COALESCE($3, last_job), seen_at = now(), updated_at = now()
     WHERE name = $1";
 /// A cron schedule's next due time, `$2`, the pattern's next after now.
 const SCHEDULE_ADVANCE_TO: &str = "UPDATE axa_schedule
-    SET due_at = $2, last_job = COALESCE($3, last_job), updated_at = now()
+    SET due_at = $2, last_job = COALESCE($3, last_job), seen_at = now(), updated_at = now()
     WHERE name = $1";
 
 /// The statements that make the queue's tables, in order, each safe to repeat. A
 /// service whose role may not change the schema runs these in a migration, and calls
 /// [`Queue::connect_existing`]. They need Postgres 14 or later.
-pub const SETUP_STATEMENTS: [&str; 20] = [
+pub const SETUP_STATEMENTS: [&str; 21] = [
     SETUP,
     SETUP_ATTEMPTS,
     SETUP_MAX_ATTEMPTS,
@@ -534,6 +549,7 @@ pub const SETUP_STATEMENTS: [&str; 20] = [
     SETUP_PRIORITY,
     SETUP_TIMEOUT,
     SETUP_TENANT,
+    SETUP_SAFE_TO_REPEAT,
     SETUP_UNIQUE_KEY,
     SETUP_UNIQUE_INDEX,
     SETUP_CLAIM_INDEX,
@@ -729,6 +745,7 @@ pub struct NewJob {
     name: String,
     args: serde_json::Value,
     max_attempts: Option<i32>,
+    safe_to_repeat: bool,
     priority: i16,
     when: When,
     timeout: Option<Duration>,
@@ -741,6 +758,7 @@ impl fmt::Debug for NewJob {
         f.debug_struct("NewJob")
             .field("name", &self.name)
             .field("max_attempts", &self.max_attempts)
+            .field("safe_to_repeat", &self.safe_to_repeat)
             .field("priority", &self.priority)
             .field("when", &self.when)
             .field("timeout", &self.timeout)
@@ -758,6 +776,7 @@ impl NewJob {
             name: name.into(),
             args,
             max_attempts: None,
+            safe_to_repeat: false,
             priority: 0,
             when: When::Now,
             timeout: None,
@@ -801,6 +820,17 @@ impl NewJob {
     #[must_use]
     pub const fn max_attempts(mut self, max_attempts: Option<i32>) -> Self {
         self.max_attempts = max_attempts;
+        self
+    }
+
+    /// Declare that this job's work may be done again after a run of it was lost,
+    /// with part or all of the work done, or while the lost run still goes on. A lost
+    /// job that says so is queued again if it has attempts left, which
+    /// [`NewJob::max_attempts`] or [`QueueOptions::max_attempts`] gives, and fails
+    /// otherwise. A job that does not say so waits for a person, in `needs_review`.
+    #[must_use]
+    pub const fn safe_to_repeat(mut self) -> Self {
+        self.safe_to_repeat = true;
         self
     }
 
@@ -882,6 +912,9 @@ pub async fn enqueue_on<'e, E: PgExecutor<'e>>(executor: E, job: &NewJob) -> Res
     if let Some(key) = job.unique_key.as_deref() {
         check_code(key, "unique key")?;
     }
+    if job.max_attempts.is_some_and(|attempts| attempts < 1_i32) {
+        return Err(Error::OutOfRange("max_attempts"));
+    }
     let id = Uuid::new_v4();
     let (at, delay) = match job.when {
         When::Now => (None, 0.0_f64),
@@ -901,7 +934,8 @@ pub async fn enqueue_on<'e, E: PgExecutor<'e>>(executor: E, job: &NewJob) -> Res
     .bind(at.map(jiff_sqlx::Timestamp::from))
     .bind(delay)
     .bind(job.timeout.map(millis))
-    .bind(job.tenant.as_deref());
+    .bind(job.tenant.as_deref())
+    .bind(job.safe_to_repeat);
     if let Some(key) = job.unique_key.as_deref() {
         Ok(query.bind(key).fetch_one(executor).await?.try_get("id")?)
     } else {
@@ -976,7 +1010,32 @@ pub async fn retry(
     by: &str,
     reason: &str,
 ) -> Result<bool> {
-    act(transaction, RETRY_FAILED, id, by, reason).await
+    check_code(by, "by")?;
+    check_code(reason, "reason")?;
+    // A concurrent `enqueue_on` or `retry` with the same unique key can win the unique
+    // index after the `NOT EXISTS` check; a savepoint keeps the caller's transaction
+    // intact so this returns `Ok(false)` instead of aborting it.
+    let mut point = sqlx::Acquire::begin(&mut **transaction).await?;
+    match sqlx::query(RETRY_FAILED)
+        .bind(id)
+        .bind(by)
+        .bind(reason)
+        .execute(&mut *point)
+        .await
+    {
+        Ok(done) => {
+            point.commit().await?;
+            Ok(done.rows_affected() == 1)
+        }
+        Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
+            point.rollback().await?;
+            Ok(false)
+        }
+        Err(error) => {
+            let _ = point.rollback().await;
+            Err(error.into())
+        }
+    }
 }
 
 /// Run one act's statement, which changes the job and keeps the act together.
@@ -1306,6 +1365,11 @@ impl Schedule {
     /// found at boot.
     pub fn cron(name: impl Into<String>, pattern: &str, job: NewJob) -> Result<Self> {
         let name = checked_name(name.into())?;
+        if pattern.len() > 255 {
+            return Err(Error::Schedule(format!(
+                "the schedule {name} has a cron pattern over 255 bytes"
+            )));
+        }
         let cron: croner::Cron = pattern.parse().map_err(|error| {
             Error::Schedule(format!(
                 "the schedule {name} has a bad cron pattern: {error}"
@@ -1358,7 +1422,7 @@ impl Schedule {
 
 /// Refuse a schedule name that is empty or over 200 characters.
 fn checked_name(name: String) -> Result<String> {
-    if name.is_empty() || name.len() > 200 {
+    if name.is_empty() || name.chars().count() > 200 {
         return Err(Error::Schedule(
             "a schedule name must be 1 to 200 characters".to_string(),
         ));
@@ -1424,16 +1488,18 @@ impl QueueOptions {
     /// # Errors
     ///
     /// [`Error::OutOfRange`], naming the setting: `workers` that do not fit a `u32`;
-    /// `stale_minutes` under one or too many to count in seconds; or a
+    /// `stale_minutes` under one or too many to count in seconds; a
     /// `heartbeat_interval` under 20 ms or over a quarter of `stale_minutes`, so that a
-    /// run gives up two heartbeats before it is stale, and no earlier than half of it.
+    /// run gives up two heartbeats before it is stale, and no earlier than half of it;
+    /// zero `poll_interval` or `maintenance_interval`; `max_attempts` under one; or
+    /// negative `retention_days`.
     pub fn check(&self) -> Result<()> {
         if u32::try_from(self.workers).is_err() {
             return Err(Error::OutOfRange("workers"));
         }
         let stale = u64::try_from(self.stale_minutes)
             .ok()
-            .filter(|minutes| *minutes >= 1)
+            .filter(|minutes| *minutes >= 1 && *minutes <= 5_256_000)
             .and_then(|minutes| minutes.checked_mul(60))
             .map(Duration::from_secs)
             .ok_or(Error::OutOfRange("stale_minutes"))?;
@@ -1444,6 +1510,18 @@ impl QueueOptions {
                 .is_some_and(|four| four <= stale);
         if !fits {
             return Err(Error::OutOfRange("heartbeat_interval"));
+        }
+        if self.poll_interval.is_zero() {
+            return Err(Error::OutOfRange("poll_interval"));
+        }
+        if self.maintenance_interval.is_zero() {
+            return Err(Error::OutOfRange("maintenance_interval"));
+        }
+        if self.max_attempts < 1_i32 {
+            return Err(Error::OutOfRange("max_attempts"));
+        }
+        if !(0_i32..=36_500_i32).contains(&self.retention_days) {
+            return Err(Error::OutOfRange("retention_days"));
         }
         Ok(())
     }
@@ -1470,6 +1548,7 @@ pub struct Queue {
     handlers: HashMap<String, Handler>,
     limits: HashMap<String, Arc<Semaphore>>,
     schedules: Vec<Schedule>,
+    synced: std::sync::Mutex<HashMap<String, tokio::time::Instant>>,
     options: QueueOptions,
 }
 
@@ -1517,6 +1596,7 @@ impl Queue {
             handlers: HashMap::new(),
             limits: HashMap::new(),
             schedules: Vec::new(),
+            synced: std::sync::Mutex::new(HashMap::new()),
             options,
         })
     }
@@ -1581,7 +1661,7 @@ impl Queue {
     /// or a trigger is missing or turned off.
     pub async fn check(&self) -> Result<()> {
         sqlx::query(
-            "SELECT attempts, max_attempts, priority, timeout_ms, tenant, unique_key FROM axa_queue LIMIT 0",
+            "SELECT attempts, max_attempts, priority, timeout_ms, tenant, unique_key, safe_to_repeat FROM axa_queue LIMIT 0",
         )
         .execute(&self.pool)
         .await?;
@@ -1834,13 +1914,22 @@ impl Queue {
         Ok(())
     }
 
-    /// Recover jobs abandoned by a worker that died: queue again those with
-    /// attempts left and fail the rest, returning how many were queued again.
+    /// Recover jobs abandoned by a worker that died, returning how many were queued
+    /// again. A job queued as [`NewJob::safe_to_repeat`] is queued again if it has
+    /// attempts left, and fails otherwise. Any other is marked `needs_review`.
     ///
     /// # Errors
     ///
     /// Fails on a database error.
     pub async fn requeue_stale(&self) -> Result<u64> {
+        let lost = sqlx::query(REVIEW_STALE)
+            .bind(self.options.stale_minutes)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        if lost > 0 {
+            tracing::warn!(jobs = lost, "jobs lost with their workers wait for review");
+        }
         sqlx::query(FAIL_STALE)
             .bind(self.options.stale_minutes)
             .bind(self.options.max_attempts)
@@ -1887,26 +1976,49 @@ impl Queue {
         Ok(queued)
     }
 
+    fn needs_schedule_sync(&self, name: &str) -> bool {
+        let Some(half) = self.options.heartbeat_interval.checked_div(2) else {
+            return true;
+        };
+        let gap = half.min(Duration::from_secs(30));
+        self.synced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(name)
+            .is_none_or(|last| last.elapsed() >= gap)
+    }
+
+    fn mark_schedule_synced(&self, name: &str) {
+        self.synced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(name.to_string(), tokio::time::Instant::now());
+    }
+
     /// One schedule's tick, returning whether it queued a job.
     async fn tick(&self, schedule: &Schedule) -> Result<bool> {
         // Outside the transaction: an upsert locks the row it meets, and replicas
-        // would then wait on each other instead of skipping.
-        let first = match &schedule.times {
-            Times::Every(_) => schedule.first,
-            Times::Cron(cron, _) => {
-                let now: jiff_sqlx::Timestamp = sqlx::query_scalar("SELECT now()")
-                    .fetch_one(&self.pool)
-                    .await?;
-                Some(next_after(cron, now.to_jiff())?)
-            }
-        };
-        sqlx::query(SCHEDULE_CREATE)
-            .bind(&schedule.name)
-            .bind(first.map(jiff_sqlx::Timestamp::from))
-            .bind(schedule.times.interval().map(millis))
-            .bind(schedule.times.pattern())
-            .execute(&self.pool)
-            .await?;
+        // would then wait on each other instead of skipping. Sync only on the first
+        // tick and periodically thereafter to avoid per-second upsert churn.
+        if self.needs_schedule_sync(&schedule.name) {
+            let first = match &schedule.times {
+                Times::Every(_) => schedule.first,
+                Times::Cron(cron, _) => {
+                    let now: jiff_sqlx::Timestamp = sqlx::query_scalar("SELECT now()")
+                        .fetch_one(&self.pool)
+                        .await?;
+                    Some(next_after(cron, now.to_jiff())?)
+                }
+            };
+            sqlx::query(SCHEDULE_CREATE)
+                .bind(&schedule.name)
+                .bind(first.map(jiff_sqlx::Timestamp::from))
+                .bind(schedule.times.interval().map(millis))
+                .bind(schedule.times.pattern())
+                .execute(&self.pool)
+                .await?;
+            self.mark_schedule_synced(&schedule.name);
+        }
         let mut transaction = self.pool.begin().await?;
         // Another process holding the row is queuing this time already.
         let Some(row) = sqlx::query(SCHEDULE_LOCK)
@@ -2127,7 +2239,8 @@ impl Queue {
     }
 
     /// Mark a run's job for review, trying until the database answers, as the
-    /// run must not be taken for a crash and retried.
+    /// run must not be taken for a crash, after which a job safe to repeat runs again. A shutdown does not stop it: a
+    /// caller with a time limit drops the future at it, as [`Queue::run`] says.
     async fn mark_lost(&self, claim: &Claimed, reason: &str) {
         let text = Error::Job(format!("stopped: {reason}")).to_string();
         let every = self.options.heartbeat_interval;
@@ -2800,13 +2913,85 @@ mod tests {
     }
 
     #[test]
-    fn a_schedule_name_may_be_200_bytes_and_no_more() {
+    fn a_schedule_name_may_be_200_characters_and_no_more() {
         let job = || NewJob::new("J", serde_json::Value::Null);
         let every = |name: String| Schedule::every(name, Duration::from_secs(5), job());
         assert!(every("s".repeat(200)).is_ok());
+        assert!(every("é".repeat(200)).is_ok());
         assert!(matches!(every("s".repeat(201)), Err(Error::Schedule(_))));
+        assert!(matches!(every("é".repeat(201)), Err(Error::Schedule(_))));
         assert!(Schedule::cron("s".repeat(200), "0 2 * * *", job()).is_ok());
         assert!(Schedule::cron("s".repeat(201), "0 2 * * *", job()).is_err());
+    }
+
+    #[test]
+    fn queue_options_refuses_zero_intervals_and_impossible_limits() {
+        for (opts, name) in [
+            (
+                QueueOptions {
+                    poll_interval: Duration::ZERO,
+                    ..QueueOptions::default()
+                },
+                "poll_interval",
+            ),
+            (
+                QueueOptions {
+                    maintenance_interval: Duration::ZERO,
+                    ..QueueOptions::default()
+                },
+                "maintenance_interval",
+            ),
+            (
+                QueueOptions {
+                    max_attempts: 0,
+                    ..QueueOptions::default()
+                },
+                "max_attempts",
+            ),
+            (
+                QueueOptions {
+                    retention_days: -1,
+                    ..QueueOptions::default()
+                },
+                "retention_days",
+            ),
+            (
+                QueueOptions {
+                    retention_days: 36_501,
+                    ..QueueOptions::default()
+                },
+                "retention_days",
+            ),
+            (
+                QueueOptions {
+                    stale_minutes: 5_256_001,
+                    ..QueueOptions::default()
+                },
+                "stale_minutes",
+            ),
+        ] {
+            let err = opts.check().unwrap_err();
+            assert!(
+                matches!(err, Error::OutOfRange(field) if field == name),
+                "{name}: {err:?}"
+            );
+        }
+        assert!(
+            Schedule::cron(
+                "too-long",
+                &"0 2 * * * ".repeat(30),
+                NewJob::new("J", serde_json::Value::Null)
+            )
+            .is_err()
+        );
+        assert!(
+            QueueOptions {
+                retention_days: 0,
+                ..QueueOptions::default()
+            }
+            .check()
+            .is_ok()
+        );
     }
 
     #[test]

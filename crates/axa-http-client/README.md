@@ -67,5 +67,5 @@ to send, so treat it as untrusted. Section 4.23 of the spec gives the full threa
 
 ## TLS
 
-TLS is rustls on ring. Certificates are checked against the system's trust store, so a
+TLS is rustls on aws-lc-rs, which builds AWS-LC, so the build needs a C compiler. Certificates are checked against the system's trust store, so a
 container image needs its CA certificates, such as the `ca-certificates` package.

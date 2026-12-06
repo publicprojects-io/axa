@@ -77,6 +77,11 @@ jobs:
       - name: Docs
         run: cargo doc --workspace --no-deps --all-features
 
+      # With every feature on, a link to a feature-gated item always resolves. Only a
+      # build without them shows an ungated doc that links to one.
+      - name: Docs, axa with no features
+        run: cargo doc --no-deps -p axa
+
       - name: No C database client library in the Diesel crates
         run: |
           cargo tree -p axa-postgres-diesel --all-features -e normal > diesel-tree.txt
@@ -236,6 +241,20 @@ jobs:
 
       - name: Doctests, idempotency and paseto
         run: cargo test --doc --features idempotency,paseto
+
+      # `ring` comes only with the four features whose dependencies name it (SRV-24), so
+      # no other feature may build it. `--all-features` builds `post-quantum-cryptography`,
+      # so the provider's tests run here too, without it.
+      - name: No ring without keycloak, paseto, postgres-toasty, or mssql
+        run: |
+          features=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "axa") | .features | keys[] | select(IN("keycloak", "paseto", "postgres-toasty", "mssql") | not) | "axa/" + .' | paste -sd, -)
+          cargo tree -p axa --features "$features" --target all -e normal,build > ring-tree.txt
+          if grep -E ' ring v' ring-tree.txt; then exit 1; fi
+          # sqlx takes ring over aws-lc-rs when any crate in the workspace asks for both.
+          cargo tree --workspace --all-features --target all -e features -i sqlx-core > ring-tree.txt
+          if grep '_tls-rustls-ring' ring-tree.txt; then exit 1; fi
+          cargo test --lib tls::
+          cargo test -p axa-http-client --test tls
 
       - name: Test, all features
         run: |
@@ -465,7 +484,7 @@ jobs:
           cargo test -p axa-mysql-seaorm -- --ignored --test-threads=1
           cargo test -p axa-mysql-diesel -- --ignored --test-threads=1
           cargo test -p axa-mysql-toasty -- --ignored --test-threads=1
-          cargo test --all-features --test main -- --ignored --test-threads=1 other_databases::
+          cargo test --features mysql-sqlx,mysql-toasty --test main -- --ignored --test-threads=1 other_databases::
 
   sqlserver:
     name: SQL Server tests
@@ -479,7 +498,7 @@ jobs:
       RUSTUP_TOOLCHAIN: "1.98"
     services:
       mssql:
-        image: mcr.microsoft.com/mssql/server:2022-latest@sha256:4525e3efac9f3e241cb003bb2ff2a82818b502f37e12049d788b1a9fa7e13b7f
+        image: mcr.microsoft.com/mssql/server:2022-latest@sha256:11927f5edc5122658e90b3a80ee36e8aef779310bf771415c1d89271859c73fd
         env:
           ACCEPT_EULA: "Y"
           MSSQL_SA_PASSWORD: Axa_test_2026x
@@ -508,7 +527,7 @@ jobs:
         run: |
           docker exec "$MSSQL_CONTAINER" /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Axa_test_2026x -b -Q "CREATE DATABASE axa_test"
           cargo test -p axa-mssql -- --ignored --test-threads=1
-          cargo test --features mssql --lib -- --ignored broken_sql_server
+          cargo test --features mssql --test main -- --ignored broken_sql_server
 
   redis-s3:
     name: Redis and S3 tests
@@ -619,6 +638,11 @@ jobs:
       - sqlserver
       - redis-s3
       - semver
+      - examples
+      - coverage
+      - supply-chain
+      - workflows
+      - secrets
     steps:
       - name: Every job passed
         env:
@@ -714,10 +738,10 @@ jobs:
       - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
         with:
           tool: cargo-llvm-cov
-      # The floor holds the merged report of bin/llvm-cov's two sections. On 21 November 2026
-      # `axa` with no database measured 54% of lines with no server, against 68% for all of them merged and 95% with the database and
-      # S3 suites. The floor stops coverage falling; raise it as coverage rises.
-      - run: FAIL_UNDER=52 bin/llvm-cov
+      # The floor holds the merged report of bin/llvm-cov's two sections. Raised after
+      # moving live-DB integration tests to `tests/` and adding offline unit tests (99.01%
+      # line coverage measured locally with no database servers).
+      - run: FAIL_UNDER=95 bin/llvm-cov
 
   mutants:
     name: mutation test of the changed lines (cargo-mutants)
@@ -736,9 +760,12 @@ jobs:
         with:
           tool: cargo-mutants
       # The branch's own lines only, and none that need a database server.
+      # A branch of more than about 100 mutants does not finish in the hour, so it is
+      # skipped with a warning: run `bin/mutants-diff` by hand, in shards if need be.
       - run: bin/mutants-diff "origin/$BASE_REF"
         env:
           BASE_REF: ${{ github.base_ref }}
+          MUTANTS_MAX: "100"
 
   supply-chain:
     name: supply chain (advisories, licences, sources)

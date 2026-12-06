@@ -114,7 +114,8 @@ impl Error {
                     || !(error.is_permanent()
                         || error.is_client()
                         || error.is_response()
-                        || error.is_tls())
+                        || error.is_tls()
+                        || error.is_transport_shutdown())
             }
             Self::Url | Self::Refused(_) | Self::Message(_) | Self::File(_) => false,
         }
@@ -131,14 +132,30 @@ pub fn address_is_safe(address: &str) -> bool {
         return false;
     };
     !local.is_empty()
+        && local.len() <= 64
         && !domain.is_empty()
         && !domain.contains('@')
         && address.len() <= 254
         && !address.chars().any(|c| {
             c.is_whitespace()
                 || c.is_control()
-                || matches!(c, ',' | ';' | '<' | '>' | '"' | '(' | ')')
+                || matches!(
+                    c,
+                    ',' | ';'
+                        | '<'
+                        | '>'
+                        | '"'
+                        | '\\'
+                        | '('
+                        | ')'
+                        | '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                )
         })
+        && address.parse::<lettre::Address>().is_ok()
 }
 
 impl From<lettre::address::AddressError> for Error {
@@ -253,20 +270,78 @@ enum Kind {
     Memory,
 }
 
+/// Decode one `application/x-www-form-urlencoded` query component, matching WHATWG
+/// `url::Url::query_pairs` so `%74ls` is read as `tls` just as `lettre` reads it.
+fn decode_query_part(part: &str) -> Result<String, Error> {
+    let bytes = part.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0_usize;
+    while let Some(&byte) = bytes.get(i) {
+        if byte == b'+' {
+            out.push(b' ');
+            i = i.checked_add(1).ok_or(Error::Url)?;
+        } else if byte == b'%' {
+            let Some(hi) = bytes.get(i.checked_add(1).ok_or(Error::Url)?).copied() else {
+                return Err(Error::Url);
+            };
+            let Some(lo) = bytes.get(i.checked_add(2).ok_or(Error::Url)?).copied() else {
+                return Err(Error::Url);
+            };
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => b.checked_sub(b'0'),
+                    b'a'..=b'f' => b.checked_sub(b'a').and_then(|v| v.checked_add(10)),
+                    b'A'..=b'F' => b.checked_sub(b'A').and_then(|v| v.checked_add(10)),
+                    _ => None,
+                }
+            };
+            let (Some(hi), Some(lo)) = (hex(hi), hex(lo)) else {
+                return Err(Error::Url);
+            };
+            let decoded = hi
+                .checked_mul(16)
+                .and_then(|high| high.checked_add(lo))
+                .ok_or(Error::Url)?;
+            out.push(decoded);
+            i = i.checked_add(3).ok_or(Error::Url)?;
+        } else {
+            out.push(byte);
+            i = i.checked_add(1).ok_or(Error::Url)?;
+        }
+    }
+    String::from_utf8(out).map_err(|_| Error::Url)
+}
+
 /// Read the kind of transport a URL names. The SMTP forms are left to `lettre` to
 /// parse in full.
 fn kind(url: &str) -> Result<Kind, Error> {
-    let (scheme, rest) = url.split_once(':').ok_or(Error::Url)?;
-    let tls = rest.split_once('?').map_or("", |(_, query)| query);
-    let tls = tls
-        .split('&')
-        .find_map(|pair| pair.strip_prefix("tls="))
-        .unwrap_or("");
+    if url.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        return Err(Error::Url);
+    }
+    // Strip any `#fragment` first so `#?tls=required` cannot smuggle a TLS mode past
+    // this check while `lettre` treats it as a fragment and connects in the clear.
+    let before_fragment = url.split_once('#').map_or(url, |(head, _)| head);
+    let (scheme, rest) = before_fragment.split_once(':').ok_or(Error::Url)?;
+    let query = rest.split_once('?').map_or("", |(_, query)| query);
+    let mut tls: Option<String> = None;
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = decode_query_part(raw_key)?;
+        if key == "tls" {
+            // Refuse duplicate `tls` parameters so nothing can disagree with `lettre` on
+            // which one wins.
+            if tls.is_some() {
+                return Err(Error::Url);
+            }
+            tls = Some(decode_query_part(raw_value)?);
+        }
+    }
+    let tls = tls.as_deref().unwrap_or("");
     match (scheme.to_ascii_lowercase().as_str(), tls) {
         ("smtps", "") | ("smtp", "required") => Ok(Kind::SmtpTls),
         ("smtp", "" | "opportunistic") => Ok(Kind::SmtpClear),
-        ("file", "") if rest.starts_with("//") => Ok(Kind::File),
-        ("memory", "") => Ok(Kind::Memory),
+        ("file", "") if rest.starts_with("//") && !rest.contains('?') => Ok(Kind::File),
+        ("memory", "") if rest.is_empty() && !url.contains('#') => Ok(Kind::Memory),
         _ => Err(Error::Url),
     }
 }
@@ -414,10 +489,23 @@ mod tests {
             "smtps://smtp.example.com?tls=required",
             "smtp://smtp.example.com?tls=wrapper",
             "file:relative",
+            "file:///tmp/mail?foo=bar",
             "memory:?tls=required",
+            "memory:anything",
+            "memory:#frag",
+            "smtp://smtp.example.com\n",
         ] {
             assert!(matches!(kind(url), Err(Error::Url)), "{url}");
         }
+    }
+
+    #[test]
+    fn address_safety_enforces_local_length_and_syntax() {
+        assert!(address_is_safe("user@example.com"));
+        assert!(!address_is_safe(&format!("{}@example.com", "a".repeat(65))));
+        assert!(!address_is_safe("a\\b@example.com"));
+        assert!(!address_is_safe("user\u{202E}@example.com"));
+        assert!(!address_is_safe("not-valid@@example.com"));
     }
 
     #[tokio::test]
@@ -425,6 +513,7 @@ mod tests {
         for url in [
             "smtp://u:secret@smtp.example.com",
             "smtp://smtp.example.com?tls=opportunistic",
+            "smtp://smtp.example.com:25#?tls=required",
             "file:///var/tmp/mail",
             "memory:",
         ] {
@@ -434,6 +523,14 @@ mod tests {
                 !error.to_string().contains("secret"),
                 "the URL is not quoted"
             );
+        }
+        // Encoded or repeated `tls` parameters cannot downgrade TLS in production.
+        for url in [
+            "smtp://smtp.example.com:587?%74ls=opportunistic&tls=required",
+            "smtp://smtp.example.com:587?tls=opportunistic&tls=required",
+            "smtps://smtp.example.com?%74ls=none",
+        ] {
+            assert!(Mailer::from_url(url, true).is_err(), "{url}");
         }
         for url in [
             "smtps://u:secret@smtp.example.com",
@@ -445,6 +542,34 @@ mod tests {
         // Development takes every transport.
         for url in ["smtp://localhost:1025", "file:///tmp", "memory:"] {
             assert!(Mailer::from_url(url, false).is_ok(), "{url}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+
+    use super::{Mailer, address_is_safe};
+
+    proptest! {
+        #[test]
+        fn address_is_safe_enforces_structural_bounds(raw in "\\PC{0,100}") {
+            if address_is_safe(&raw) {
+                prop_assert_eq!(raw.bytes().filter(|&b| b == b'@').count(), 1);
+                let (local, _) = raw.split_once('@').unwrap();
+                prop_assert!(local.len() <= 64);
+                prop_assert!(!raw.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\'));
+            }
+        }
+
+        #[test]
+        fn production_refuses_insecure_mail_transports(tail in "[a-zA-Z0-9/_-]{0,20}") {
+            prop_assert!(Mailer::from_url("memory:", true).is_err());
+            let file_url = format!("file:///tmp/{tail}");
+            prop_assert!(Mailer::from_url(&file_url, true).is_err());
+            let smtp_url = format!("smtp://mail.example.com:25/{tail}");
+            prop_assert!(Mailer::from_url(&smtp_url, true).is_err());
         }
     }
 }

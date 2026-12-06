@@ -111,6 +111,20 @@ where
         None
     }
 
+    /// Whether a job of this worker may be done again after a run of it was lost with
+    /// its process, with part or all of the work done, or while the lost run still goes
+    /// on. `false`, the default, makes a lost job wait for a person, in `needs_review`.
+    /// When `true`, it is queued again if it has attempts left, which
+    /// [`BackgroundWorker::max_attempts`] or `QueueOptions::max_attempts` gives, and
+    /// fails otherwise.
+    #[must_use]
+    fn safe_to_repeat() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
     /// The job's work.
     async fn perform(&self, args: A) -> Result<()>;
 
@@ -482,5 +496,47 @@ mod tests {
         .await
         .unwrap();
         assert!(eventually(|| LATER_TENANTS.lock().unwrap().len() == 2).await);
+    }
+
+    #[tokio::test]
+    async fn tenant_worker_without_tenant_calls_perform() {
+        let ctx = context("ForegroundBlocking");
+        let error = TenantWorker::perform_later(&ctx, ()).await.unwrap_err();
+        assert!(error.to_string().contains("needs a tenant"), "{error}");
+    }
+
+    #[cfg(feature = "queue")]
+    #[tokio::test]
+    async fn queued_jobs_with_a_queue_forward_to_the_queue_provider() {
+        let queue = crate::queue::Queue::unreachable();
+        queue.pool().close().await;
+        let mut ctx = context("BackgroundQueue");
+        ctx.queue_provider = Some(std::sync::Arc::new(queue));
+        let error = AddWorker::perform_later(
+            &ctx,
+            Args {
+                amount: 1,
+                fail: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, Error::Sqlx(_)), "{error:?}");
+        let delayed = AddWorker::perform_in(
+            &ctx,
+            Args {
+                amount: 1,
+                fail: false,
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(delayed, Error::Sqlx(_)), "{delayed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eventually_returns_false_when_condition_never_holds() {
+        assert!(!eventually(|| false).await);
     }
 }

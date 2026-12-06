@@ -1,10 +1,9 @@
-//! SQL Server pooling, migrations, and test resets, in pure Rust.
+//! SQL Server pooling, migrations, and test resets.
 //!
 //! This has the same shape as `axa-postgres-diesel` and the other Axa database
 //! crates, so a service can move between them by changing names. It uses the
 //! [`mssql`] driver, a maintained fork of Tiberius, over Tokio, with TLS through
-//! `rustls` and `ring`, so there is no ODBC, no OpenSSL, and no C in the database
-//! path. A service writes its own queries with [`mssql`] as usual, on a
+//! `rustls` on `aws-lc-rs`, so there is no ODBC and no OpenSSL in the database path. A service writes its own queries with [`mssql`] as usual, on a
 //! [`Connection`] from the [`Pool`].
 //!
 //! ```no_run
@@ -297,6 +296,9 @@ impl managed::Manager for Manager {
 
     async fn recycle(&self, client: &mut Client, _: &Metrics) -> RecycleResult<DbError> {
         run(client, RECYCLE).await?;
+        if let Some(setup) = &self.setup {
+            run(client, setup).await?;
+        }
         Ok(())
     }
 }
@@ -308,6 +310,9 @@ impl managed::Manager for Manager {
 /// Fails when the connection string cannot be read or the pool's settings are
 /// invalid.
 pub fn pool(config: &PoolConfig) -> Result<Pool, Error> {
+    // The driver takes the process's rustls provider. It builds ring too, so rustls
+    // would pick neither by itself.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut parsed = parse_connection_string(&config.connection_string)?;
     parsed.command_timeout(config.command_timeout);
     let manager = Manager {
@@ -371,12 +376,35 @@ pub fn violation(error: &DbError) -> Option<Violation> {
     match token.code() {
         2627 | 2601 => Some(Violation::Unique),
         515 => Some(Violation::NotNull),
-        // One number for both: the message names the kind of constraint, in words
-        // SQL Server does not translate.
-        547 if token.message().contains("CHECK constraint") => Some(Violation::Check),
+        // One number (547) for both CHECK and FOREIGN KEY: SQL Server keeps the keyword
+        // `CHECK` in uppercase across locales (e.g. `CHECK constraint`,
+        // `CHECK-Einschränkung`, `contrainte CHECK`), so look for standalone `CHECK`
+        // outside double-quoted identifiers.
+        547 if is_check_message(token.message()) => Some(Violation::Check),
         547 => Some(Violation::ForeignKey),
         _ => None,
     }
+}
+
+/// Whether SQL Server's error 547 message names a `CHECK` constraint rather than a
+/// `FOREIGN KEY` / `REFERENCE` constraint, independent of the login's language.
+fn is_check_message(message: &str) -> bool {
+    let mut token = String::new();
+    for ch in message.chars() {
+        if ch == '"' {
+            // Everything after the first quote names the constraint object, never the kind.
+            return token == "CHECK";
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            token.push(ch);
+        } else {
+            if token == "CHECK" {
+                return true;
+            }
+            token.clear();
+        }
+    }
+    token == "CHECK"
 }
 
 /// Whether an error is a violated unique constraint, which a service usually
@@ -499,7 +527,13 @@ impl Migration {
             .up
             .bytes()
             .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+                let Some(prod) =
+                    u128::from(hash ^ u64::from(byte)).checked_mul(0x0100_0000_01b3_u128)
+                else {
+                    return hash;
+                };
+                let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = prod.to_le_bytes();
+                u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
             });
         i64::from_ne_bytes(hash.to_ne_bytes())
     }
@@ -532,17 +566,78 @@ fn check_migrations(migrations: &[Migration]) -> Result<(), Error> {
     Ok(())
 }
 
-/// The batches of a migration's T-SQL, split on lines that hold only `GO`, leaving
-/// out any that are only white space.
+/// The batches of a migration's T-SQL, split on standalone `GO` lines outside string
+/// literals, comments, and quoted identifiers, leaving out any that are only white space.
 fn batches(sql: &str) -> Vec<String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Code,
+        SingleQuote,
+        DoubleQuote,
+        Bracket,
+        LineComment,
+        BlockComment(usize),
+    }
+
+    let mut state = State::Code;
     let mut batches = Vec::new();
     let mut current = String::new();
     for line in sql.lines() {
-        if line.trim().eq_ignore_ascii_case("go") {
+        if state == State::Code && line.trim().eq_ignore_ascii_case("go") {
             batches.push(std::mem::take(&mut current));
-        } else {
-            current.push_str(line);
-            current.push('\n');
+            continue;
+        }
+        current.push_str(line);
+        current.push('\n');
+        let mut chars = line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match state {
+                State::Code => match ch {
+                    '-' if chars.next_if_eq(&'-').is_some() => state = State::LineComment,
+                    '/' if chars.next_if_eq(&'*').is_some() => state = State::BlockComment(1),
+                    '\'' => state = State::SingleQuote,
+                    '"' => state = State::DoubleQuote,
+                    '[' => state = State::Bracket,
+                    _ => {}
+                },
+                State::SingleQuote => {
+                    if ch == '\'' && chars.next_if_eq(&'\'').is_none() {
+                        state = State::Code;
+                    }
+                }
+                State::DoubleQuote => {
+                    if ch == '"' && chars.next_if_eq(&'"').is_none() {
+                        state = State::Code;
+                    }
+                }
+                State::Bracket => {
+                    if ch == ']' && chars.next_if_eq(&']').is_none() {
+                        state = State::Code;
+                    }
+                }
+                State::LineComment => {
+                    if ch == '\n' {
+                        state = State::Code;
+                    }
+                }
+                State::BlockComment(depth) => match ch {
+                    '/' if chars.next_if_eq(&'*').is_some() => {
+                        if let Some(deeper) = depth.checked_add(1) {
+                            state = State::BlockComment(deeper);
+                        }
+                    }
+                    '*' if chars.next_if_eq(&'/').is_some() => {
+                        state = match depth.checked_sub(1) {
+                            Some(0) | None => State::Code,
+                            Some(shallower) => State::BlockComment(shallower),
+                        };
+                    }
+                    _ => {}
+                },
+            }
+        }
+        if state == State::LineComment {
+            state = State::Code;
         }
     }
     batches.push(current);
@@ -618,18 +713,16 @@ const UNLOCK_MIGRATIONS: &str =
     "EXEC sp_releaseapplock @Resource = N'axa_migrations', @LockOwner = 'Session'";
 
 /// Run `work` on one connection holding the migration lock, and let the lock go
-/// after. A connection whose lock could not be let go is dropped rather than
-/// handed to the next caller, which lets the lock go with it.
+/// after. The connection is detached from the pool before taking the session lock so
+/// dropping the future mid-migration closes the connection and releases the lock.
 async fn with_migration_lock<T>(
     pool: &Pool,
     work: impl AsyncFnOnce(&mut Client) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    let mut connection = pool.get().await?;
-    lock_migrations(&mut connection).await?;
-    let outcome = work(&mut connection).await;
-    if run(&mut connection, UNLOCK_MIGRATIONS).await.is_err() {
-        drop(Object::take(connection));
-    }
+    let mut client = Object::take(pool.get().await?);
+    lock_migrations(&mut client).await?;
+    let outcome = work(&mut client).await;
+    let _ = run(&mut client, UNLOCK_MIGRATIONS).await;
     outcome
 }
 
@@ -825,39 +918,35 @@ pub async fn truncate<S: AsRef<str>>(pool: &Pool, tables: &[S]) -> Result<(), Er
         return Ok(());
     }
     let tables = quote_all(tables)?;
-    let mut connection = pool.get().await?;
+    // Detach the connection before turning `XACT_ABORT` off so cancelling the future
+    // cannot return a connection with `XACT_ABORT OFF` to the pool.
+    let mut client = Object::take(pool.get().await?);
     // A statement a foreign key stops must leave the transaction open for the next
     // round, which `XACT_ABORT` would not.
-    run(&mut connection, "SET XACT_ABORT OFF").await?;
-    let outcome = in_transaction(&mut connection, async |client| {
+    run(&mut client, "SET XACT_ABORT OFF").await?;
+    in_transaction(&mut client, async |client| {
         delete_all(client, &tables).await
     })
-    .await;
-    let restored = match &pool.manager().setup {
-        Some(setup) => run(&mut connection, setup).await,
-        None => Ok(()),
-    };
-    if restored.is_err() {
-        drop(Object::take(connection));
-    }
-    outcome?;
-    restored?;
-    Ok(())
+    .await
 }
 
 /// Drop everything in the default schema that migrations make: system-versioned
 /// tables first made plain, then foreign keys, views, procedures, tables, functions,
 /// sequences, synonyms, and types, in that order, as one batch the server builds
-/// from its own catalog.
+/// from its own catalog using `STRING_AGG` (avoiding undefined `SELECT @sql += ... ORDER BY`).
 const DROP_ALL: &str = "DECLARE @sql NVARCHAR(MAX) = N'';
-SELECT @sql += N'ALTER TABLE ' + QUOTENAME(SCHEMA_NAME(schema_id)) + N'.' + QUOTENAME(name)
-    + N' SET (SYSTEM_VERSIONING = OFF);'
+SELECT @sql += COALESCE(STRING_AGG(CAST(
+    N'ALTER TABLE ' + QUOTENAME(SCHEMA_NAME(schema_id)) + N'.' + QUOTENAME(name)
+    + N' SET (SYSTEM_VERSIONING = OFF);' AS NVARCHAR(MAX)), N''), N'')
     FROM sys.tables WHERE schema_id = SCHEMA_ID() AND temporal_type = 2;
-SELECT @sql += N'ALTER TABLE ' + QUOTENAME(SCHEMA_NAME(t.schema_id)) + N'.' + QUOTENAME(t.name)
-    + N' DROP CONSTRAINT ' + QUOTENAME(f.name) + N';'
+SELECT @sql += COALESCE(STRING_AGG(CAST(
+    N'ALTER TABLE ' + QUOTENAME(SCHEMA_NAME(t.schema_id)) + N'.' + QUOTENAME(t.name)
+    + N' DROP CONSTRAINT ' + QUOTENAME(f.name) + N';' AS NVARCHAR(MAX)), N''), N'')
     FROM sys.foreign_keys AS f JOIN sys.tables AS t ON f.parent_object_id = t.object_id
     WHERE t.schema_id = SCHEMA_ID();
-SELECT @sql += N'DROP ' + kind + N' ' + QUOTENAME(SCHEMA_NAME(schema_id)) + N'.' + QUOTENAME(name) + N';'
+SELECT @sql += COALESCE(STRING_AGG(CAST(
+    N'DROP ' + kind + N' ' + QUOTENAME(SCHEMA_NAME(schema_id)) + N'.' + QUOTENAME(name) + N';'
+    AS NVARCHAR(MAX)), N'') WITHIN GROUP (ORDER BY step), N'')
 FROM (
     SELECT schema_id, name, is_ms_shipped,
         CASE type WHEN 'V' THEN N'VIEW' WHEN 'P' THEN N'PROCEDURE' WHEN 'U' THEN N'TABLE'
@@ -867,9 +956,10 @@ FROM (
             ELSE 4 END AS step
     FROM sys.objects WHERE type IN ('V', 'P', 'U', 'FN', 'IF', 'TF', 'SO', 'SN')
 ) AS found
-WHERE schema_id = SCHEMA_ID() AND is_ms_shipped = 0
-ORDER BY step;
-SELECT @sql += N'DROP TYPE ' + QUOTENAME(SCHEMA_NAME(schema_id)) + N'.' + QUOTENAME(name) + N';'
+WHERE schema_id = SCHEMA_ID() AND is_ms_shipped = 0;
+SELECT @sql += COALESCE(STRING_AGG(CAST(
+    N'DROP TYPE ' + QUOTENAME(SCHEMA_NAME(schema_id)) + N'.' + QUOTENAME(name) + N';'
+    AS NVARCHAR(MAX)), N''), N'')
     FROM sys.types WHERE is_user_defined = 1 AND schema_id = SCHEMA_ID();
 EXEC sp_executesql @sql";
 
@@ -1126,6 +1216,99 @@ mod tests {
         // A deadlock, a lock timeout, and a broken constraint are this request's.
         for number in [1205, 1222, 2627, 547] {
             assert!(!UNAVAILABLE.contains(&number), "{number}");
+        }
+    }
+
+    #[test]
+    fn check_constraints_are_recognised_across_locales_without_matching_fk_names() {
+        for message in [
+            r#"The INSERT statement conflicted with the CHECK constraint "ck_positive"."#,
+            r#"Die INSERT-Anweisung steht in Konflikt mit der CHECK-Einschränkung "ck_positive"."#,
+            r#"L'instruction INSERT est en conflit avec la contrainte CHECK "ck_positive"."#,
+            r#"Instrucción INSERT en conflicto con la restricción CHECK "ck_positive"."#,
+            r#"INSERT ステートメントは CHECK 制約 "ck_positive" と競合しています。"#,
+        ] {
+            assert!(is_check_message(message), "{message}");
+        }
+        for message in [
+            r#"The INSERT statement conflicted with the FOREIGN KEY constraint "FK_CHECK_ITEMS"."#,
+            r#"The DELETE statement conflicted with the REFERENCE constraint "fk_check"."#,
+            r#"The INSERT statement conflicted with the FOREIGN KEY constraint "CHECK" in table "t"."#,
+            r#"The INSERT statement conflicted with the FOREIGN KEY constraint "FK_CHECK"#,
+        ] {
+            assert!(!is_check_message(message), "{message}");
+        }
+    }
+
+    #[test]
+    fn checksum_uses_fnv1a_64() {
+        let empty = Migration::new(1, "empty", "");
+        assert_eq!(
+            empty.checksum(),
+            i64::from_ne_bytes(0xcbf2_9ce4_8422_2325_u64.to_ne_bytes())
+        );
+        let select_one = Migration::new(2, "one", "SELECT 1;");
+        let again = Migration::new(2, "one", "SELECT 1;");
+        assert_eq!(select_one.checksum(), again.checksum());
+        assert_ne!(select_one.checksum(), empty.checksum());
+    }
+
+    #[test]
+    fn batches_ignores_go_inside_literals_identifiers_and_comments() {
+        let sql = "\
+SELECT 'line1\nGO\nline2';
+/* outer /* nested */
+GO
+*/
+SELECT [GO], \"GO\"; -- GO
+-- another comment
+GO
+SELECT 2;
+";
+        let split = batches(sql);
+        assert_eq!(split.len(), 2, "{split:?}");
+        assert!(split[0].contains("SELECT 'line1\nGO\nline2';"));
+        assert_eq!(split[1].trim(), "SELECT 2;");
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+
+    use super::{batches, quote_identifier};
+
+    proptest! {
+        #[test]
+        fn batches_ignores_go_inside_quotes_brackets_and_comments(
+            lit in "[a-zA-Z0-9 ]{0,20}",
+            comment in "[a-zA-Z0-9 ]{0,20}",
+        ) {
+            let first = format!("SELECT '{lit}\nGO\n{lit}', [col\nGO\nname]; /* {comment}\nGO\n*/");
+            let second = format!("SELECT N'{lit}'; -- {comment} GO");
+            let script = format!("{first}\nGO\n{second}\nGO");
+            let split = batches(&script);
+            prop_assert_eq!(split.len(), 2, "{:?}", split);
+        }
+
+        #[test]
+        fn quote_identifier_accepts_only_bounded_lowercase_ascii_identifiers(
+            raw in "\\PC{0,150}",
+        ) {
+            let valid = !raw.is_empty()
+                && raw.len() <= 128
+                && raw
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+                && raw
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+            let quoted = quote_identifier(&raw);
+            prop_assert_eq!(quoted.is_some(), valid);
+            if let Some(quoted) = quoted {
+                prop_assert_eq!(quoted, format!("[{raw}]"));
+            }
         }
     }
 }

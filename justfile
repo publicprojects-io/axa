@@ -34,7 +34,10 @@ test-db:
     AXA_TEST_DB_URL=postgres://axa:axa@localhost:5432/axa_test \
       AXA_TEST_MYSQL_URL=mysql://axa:axa@localhost:3307/axa_test \
       AXA_TEST_REDIS_URL=redis://localhost:6379 \
-      cargo test --all-features -- --ignored
+      AXA_TEST_MSSQL_URL='server=tcp:localhost,1434;user=sa;password=Axa_test_2026x;database=axa_test;TrustServerCertificate=true' \
+      cargo test --all-features -- --ignored --test-threads=1
+    AXA_TEST_MSSQL_URL='server=tcp:localhost,1434;user=sa;password=Axa_test_2026x;database=axa_test;TrustServerCertificate=true' \
+      cargo test -p axa-mssql -- --ignored --test-threads=1
 
 # Generate documentation
 doc:
@@ -68,10 +71,6 @@ down:
 # View container logs
 logs:
     podman-compose -f podman-compose.yml logs -f
-
-# Run the example (if exists)
-run:
-    cargo run
 
 # Audit dependencies
 # Requires: cargo install cargo-audit
@@ -108,7 +107,3 @@ outdated:
 # Run a specific clippy check
 clippy-one PACKAGE:
     cargo clippy -p {{PACKAGE}} --all-targets --all-features -- -D warnings
-
-# Build and run in release mode
-run-release:
-    cargo build --release && ./target/release/example_service

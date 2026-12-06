@@ -106,10 +106,11 @@ impl PoolConfig {
         }
     }
 
-    /// The `SeaORM` options these settings describe.
+    /// The `SeaORM` options these settings describe, including session settings when valid.
     #[must_use]
     pub fn options(&self) -> ConnectOptions {
-        self.options_for(self.uri.clone())
+        let uri = self.connection_uri().unwrap_or_else(|_| self.uri.clone());
+        self.options_for(uri)
     }
 
     /// These settings, connecting to `uri`.
@@ -152,18 +153,22 @@ fn sqlx_error(error: &DbErr) -> Option<&sea_orm::sqlx::Error> {
 }
 
 /// Whether `error` is Postgres refusing a statement this connection prepared before a
-/// migration changed what it returns: SQLSTATE `0A000` with "cached plan must not
-/// change result type". Each pooled connection that cached the statement fails so
-/// once, and a fresh connection does not.
+/// migration changed what it returns: SQLSTATE `0A000` from `RevalidateCachedQuery`
+/// (in English: "cached plan must not change result type"). Each pooled connection that
+/// cached the statement fails so once, and a fresh connection does not.
 #[must_use]
 pub fn is_stale_plan(error: &DbErr) -> bool {
     sqlx_error(error)
         .and_then(sea_orm::sqlx::Error::as_database_error)
         .is_some_and(|error| {
             error.code().as_deref() == Some("0A000")
-                && error
-                    .message()
-                    .contains("cached plan must not change result type")
+                && (error
+                    .try_downcast_ref::<sea_orm::sqlx::postgres::PgDatabaseError>()
+                    .and_then(sea_orm::sqlx::postgres::PgDatabaseError::routine)
+                    == Some("RevalidateCachedQuery")
+                    || error
+                        .message()
+                        .contains("cached plan must not change result type"))
         })
 }
 
@@ -264,17 +269,24 @@ fn session_uri(
     if params.is_empty() {
         return Ok(uri.to_string());
     }
-    let separator = if uri.contains('?') { '&' } else { '?' };
+    let (base, fragment) = uri
+        .split_once('#')
+        .map_or((uri, None), |(b, f)| (b, Some(f)));
+    let separator = if base.contains('?') { '&' } else { '?' };
     let query: Vec<String> = params
         .iter()
         .map(|(name, value)| format!("{name}={}", percent_encode(value)))
         .collect();
-    Ok(format!("{uri}{separator}{}", query.join("&")))
+    match fragment {
+        Some(fragment) => Ok(format!("{base}{separator}{}#{fragment}", query.join("&"))),
+        None => Ok(format!("{base}{separator}{}", query.join("&"))),
+    }
 }
 
 /// Whether the query of `uri` names `name`.
 fn has_param(uri: &str, name: &str) -> bool {
-    uri.split_once('?').is_some_and(|(_, query)| {
+    let base = uri.split_once('#').map_or(uri, |(before, _)| before);
+    base.split_once('?').is_some_and(|(_, query)| {
         query
             .split('&')
             .any(|pair| pair.split('=').next() == Some(name))

@@ -183,8 +183,8 @@ impl Checks {
     /// migration that its code needs has not run. With this, both probes answer `503`
     /// naming `migrations` until it has, so the pod gets no traffic against the old
     /// schema. An error asking is a failure too. Only the count and the error text are
-    /// logged. Start workers with [`crate::server::run_once_migrated`], so that they
-    /// wait as well.
+    /// logged. Start workers with `server::run_once_migrated`, of the `queue` feature,
+    /// so that they wait as well.
     #[must_use]
     pub fn migrations<F, Fut, E>(mut self, pending: F) -> Self
     where
@@ -214,10 +214,17 @@ impl Checks {
         };
         let mut told = false;
         loop {
-            match timeout(self.time_limit, (check.run)()).await {
-                Ok(Ok(())) => return,
-                Ok(Err(error)) if !told => {
+            // Call and await the caller's check in a task of its own, as `round()` does,
+            // so a panic in either cannot kill `server::run_once_migrated`.
+            let (run, limit) = (check.run.clone(), self.time_limit);
+            match tokio::spawn(async move { timeout(limit, run()).await }).await {
+                Ok(Ok(Ok(()))) => return,
+                Ok(Ok(Err(error))) if !told => {
                     tracing::info!(%error, "waiting_for_migrations");
+                    told = true;
+                }
+                Err(error) if !told => {
+                    tracing::error!(%error, "migrations_check_panicked");
                     told = true;
                 }
                 _ => {}
@@ -265,6 +272,13 @@ impl Checks {
         named: bool,
         keep_passing: bool,
     ) -> Answer {
+        // Fast path: return a fresh cached answer without spawning a task.
+        if let Ok(last) = slot.try_lock()
+            && let Some((at, answer)) = last.as_ref()
+            && ((keep_passing && answer.ok) || at.elapsed() < self.reuse_for)
+        {
+            return answer.clone();
+        }
         let checks = self.clone();
         let slot = slot.clone();
         tokio::spawn(async move {
@@ -279,13 +293,7 @@ impl Checks {
             answer
         })
         .await
-        .unwrap_or_else(|error| {
-            tracing::error!(%error, "readiness_round_failed");
-            Answer {
-                ok: false,
-                failed: vec!["readiness".to_string()],
-            }
-        })
+        .unwrap_or_else(|error| round_failed(&error))
     }
 
     /// Run every check at once. Each runs in its own task, so a check that
@@ -298,13 +306,11 @@ impl Checks {
             let (run, limit, name) = (check.run.clone(), self.time_limit, check.name.clone());
             running.spawn(async move { (index, name, timeout(limit, run()).await) });
         }
-        let mut passed = vec![false; checks.len()];
+        let mut passed = std::collections::HashSet::with_capacity(checks.len());
         while let Some(finished) = running.join_next().await {
             match finished {
                 Ok((index, _, Ok(Ok(())))) => {
-                    if let Some(slot) = passed.get_mut(index) {
-                        *slot = true;
-                    }
+                    passed.insert(index);
                 }
                 Ok((_, name, Ok(Err(error)))) => {
                     tracing::error!(check = name, %error, "readiness_check_failed");
@@ -317,14 +323,22 @@ impl Checks {
         }
         let failed: Vec<String> = checks
             .into_iter()
-            .zip(passed)
-            .filter(|(_, passed)| !passed)
-            .map(|(check, _)| check.name)
+            .enumerate()
+            .filter(|(index, _)| !passed.contains(index))
+            .map(|(_, check)| check.name)
             .collect();
         Answer {
             ok: failed.is_empty(),
             failed,
         }
+    }
+}
+
+fn round_failed(error: &tokio::task::JoinError) -> Answer {
+    tracing::error!(%error, "readiness_round_failed");
+    Answer {
+        ok: false,
+        failed: vec!["readiness".to_string()],
     }
 }
 
@@ -339,14 +353,13 @@ async fn ok() -> Json<Health> {
 
 /// The checks Axa can write itself: the database it holds, the queue too unless
 /// `database_only`, and the migrations when the service named them.
-fn built_in(ctx: &AppContext, database_only: bool) -> Vec<Check> {
+fn built_in<D: crate::context::PingDb>(ctx: &AppContext<D>, database_only: bool) -> Vec<Check> {
     let mut checks = Vec::new();
-    #[cfg(not(axa_db = "none"))]
-    {
+    if ctx.db.has_database() {
         let db = ctx.db.clone();
         checks.push(Check::new("database", move || {
             let db = db.clone();
-            async move { crate::context::ping(&db).await }
+            async move { db.ping().await }
         }));
     }
     #[cfg(feature = "queue")]
@@ -366,7 +379,10 @@ fn built_in(ctx: &AppContext, database_only: bool) -> Vec<Check> {
     checks
 }
 
-async fn readiness(State(ctx): State<AppContext>, shutdown: Shutdown) -> Response {
+async fn readiness<D: crate::context::PingDb>(
+    State(ctx): State<AppContext<D>>,
+    shutdown: Shutdown,
+) -> Response {
     // A service shutting down takes itself out of rotation, whatever its checks say.
     if shutdown.has_begun() {
         return respond(
@@ -381,7 +397,7 @@ async fn readiness(State(ctx): State<AppContext>, shutdown: Shutdown) -> Respons
     respond(answer, "not_ready")
 }
 
-async fn startup(State(ctx): State<AppContext>) -> Response {
+async fn startup<D: crate::context::PingDb>(State(ctx): State<AppContext<D>>) -> Response {
     let answer = ctx.health_checks.startup_answer(built_in(&ctx, true)).await;
     respond(answer, "not_started")
 }
@@ -401,10 +417,16 @@ fn respond(answer: Answer, code: &'static str) -> Response {
 /// The health routes: [`LIVE`], [`READY`], and [`STARTUP`].
 #[must_use]
 pub fn routes() -> Routes {
-    Routes::new()
+    routes_for()
+}
+
+/// The health routes for an explicit [`AppContext<D>`] database type `D`.
+#[must_use]
+pub fn routes_for<D: crate::context::PingDb>() -> Routes<D> {
+    Routes::with_db()
         .add(LIVE, get(ok))
-        .add(READY, get(readiness))
-        .add(STARTUP, get(startup))
+        .add(READY, get(readiness::<D>))
+        .add(STARTUP, get(startup::<D>))
 }
 
 // With a database in the context, a context that was never opened fails readiness.
@@ -674,9 +696,8 @@ mod tests {
     async fn a_check_past_its_time_limit_fails() {
         let checks = Checks::new()
             .time_limit(Duration::from_secs(1))
-            .add("slow", || async {
-                tokio::time::sleep(Duration::from_hours(1)).await;
-                Ok::<(), String>(())
+            .add("slow", || {
+                std::future::pending::<std::result::Result<(), String>>()
             });
         let (status, body) = answer(with_checks(checks)).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -791,6 +812,95 @@ mod tests {
         let text = format!("{:?}", Checks::new().add("search", passes));
         assert!(text.contains("search"), "{text}");
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panicking_migrations_check_retries_until_ready() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let checks = Checks::new()
+            .reuse_for(Duration::from_millis(10))
+            .migrations(move || {
+                let seen = seen.clone();
+                async move {
+                    let n = seen.fetch_add(1, Ordering::SeqCst);
+                    assert!(n > 0, "first call panics");
+                    Ok::<Vec<String>, crate::Error>(Vec::new())
+                }
+            });
+        checks.migrated().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_migrations_check_that_panics_before_its_future_is_retried() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let checks = Checks::new()
+            .reuse_for(Duration::from_millis(10))
+            .migrations(move || {
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                assert!(n > 0, "first call panics before there is a future");
+                async { Ok::<Vec<String>, crate::Error>(Vec::new()) }
+            });
+        checks.migrated().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_reuse_asks_again_even_within_the_same_instant() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let checks = Checks::new()
+            .reuse_for(Duration::ZERO)
+            .add("counted", move || {
+                seen.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<(), String>(()) }
+            });
+        // The paused clock does not move, so an answer is exactly as old as it was made.
+        assert!(checks.answer(Vec::new()).await.ok);
+        assert!(checks.answer(Vec::new()).await.ok);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_readiness_callers_reuse_the_completed_round() {
+        let checks = Checks::new()
+            .reuse_for(Duration::from_secs(30))
+            .add("slow_ok", || async {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                Ok::<(), String>(())
+            });
+        let (a, b) = tokio::join!(checks.answer(Vec::new()), checks.answer(Vec::new()));
+        assert!(a.ok && b.ok);
+        let (sa, sb) = tokio::join!(
+            checks.startup_answer(Vec::new()),
+            checks.startup_answer(Vec::new())
+        );
+        assert!(sa.ok && sb.ok);
+
+        let panicked = tokio::spawn(async {
+            assert_eq!(1_u8, 2_u8, "forced join failure");
+        })
+        .await
+        .unwrap_err();
+        let failed = round_failed(&panicked);
+        assert!(!failed.ok);
+    }
 }
 
 // Every database but Toasty, which connects when its handle is made.
@@ -898,5 +1008,33 @@ mod sqlx_tests {
         });
         let answer = checks.answer(Vec::new()).await;
         assert_eq!(answer.failed, ["database"]);
+    }
+}
+
+#[cfg(all(test, feature = "queue"))]
+mod queue_health_tests {
+    use super::*;
+    use crate::{
+        Environment,
+        config::{Config, Defaults},
+    };
+
+    #[tokio::test]
+    async fn built_in_checks_include_queue_for_readiness_and_skip_it_for_startup() {
+        let queue = crate::queue::Queue::unreachable();
+        queue.pool().close().await;
+        let defaults = Defaults {
+            database: "",
+            ..Defaults::default()
+        };
+        let config = Config::from_lookup(&Environment::Test, &defaults, |_| None).unwrap();
+        let mut ctx = AppContext::new(Environment::Test, (), config);
+        ctx.queue_provider = Some(Arc::new(queue));
+
+        let ready = ctx.health_checks.answer(built_in(&ctx, false)).await;
+        assert_eq!(ready.failed, ["queue"]);
+
+        let startup = ctx.health_checks.startup_answer(built_in(&ctx, true)).await;
+        assert!(startup.ok, "{startup:?}");
     }
 }

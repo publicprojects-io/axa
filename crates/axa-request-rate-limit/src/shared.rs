@@ -118,7 +118,8 @@ ON CONFLICT (key) DO UPDATE SET
 RETURNING count, $2 - (SELECT second FROM now) % $2 AS reset";
 
 impl Store {
-    /// A Postgres store on `pool`, making its table if needed. The table is
+    /// A Postgres store on `pool`, making its table if needed under a transaction-scoped
+    /// advisory lock so replicas booting together do not race on DDL. The table is
     /// `UNLOGGED`: counts are lost if Postgres crashes, which costs at most one window.
     ///
     /// # Errors
@@ -126,12 +127,24 @@ impl Store {
     /// Fails when the table cannot be made.
     #[cfg(feature = "postgres")]
     pub async fn postgres(pool: sqlx::PgPool) -> Result<Self, sqlx::Error> {
-        sqlx::query(POSTGRES_SETUP).execute(&pool).await?;
-        sqlx::query(POSTGRES_WINDOW_COLUMN).execute(&pool).await?;
+        // Advisory lock key derived from "axa_rate_limits" so concurrent boots serialize
+        // DDL without colliding with other Axa locks.
+        const SETUP_LOCK: i64 = 0x6178_615f_7261_7465;
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(SETUP_LOCK)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(POSTGRES_SETUP).execute(&mut *tx).await?;
+        sqlx::query(POSTGRES_WINDOW_COLUMN)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(Self::Postgres(pool))
     }
 
-    /// A Redis store over `connection`.
+    /// A Redis store over `connection`. Requires Redis 7.0 or later (or Valkey 7.2+)
+    /// because window expiry uses `EXPIRE ... NX`.
     #[cfg(feature = "redis")]
     #[must_use]
     pub const fn redis(connection: redis::aio::ConnectionManager) -> Self {
@@ -407,7 +420,7 @@ impl SharedLimiter {
             remaining: u32::try_from(limit.checked_sub(count).unwrap_or(0)).unwrap_or(0), // ARI-3
             reset_seconds: reset.max(1),
             overflowed: false,
-            first_refusal: count == limit + 1,
+            first_refusal: limit.checked_add(1).is_some_and(|first| count == first),
         })
     }
 

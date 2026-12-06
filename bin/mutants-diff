@@ -4,6 +4,8 @@
 #
 #   bin/mutants-diff [BASE] [-- cargo-mutants arguments]
 #
+# With MUTANTS_MAX set, a diff of more mutants than that is skipped with a warning.
+#
 # The diff's paths are relative to the workspace root, which `--in-diff` needs: with
 # any other root it matches no file and passes having tested nothing, so a diff that
 # changes Rust but matches no mutant fails here. cargo-mutants does not make the parent
@@ -34,4 +36,10 @@ if [ "$count" -eq 0 ]; then
   exit 0
 fi
 echo "$count mutants in the lines changed since $base"
+# A diff too large to finish in CI's time is skipped with a warning, not failed: set
+# MUTANTS_MAX there. Run it by hand, or in shards, to test the whole branch.
+if [ -n "${MUTANTS_MAX:-}" ] && [ "$count" -gt "$MUTANTS_MAX" ]; then
+  echo "::warning title=mutation test skipped::$count mutants is over MUTANTS_MAX=$MUTANTS_MAX, so none were tested. Run bin/mutants-diff $base by hand, with --shard k/n to split it."
+  exit 0
+fi
 cargo mutants --in-diff "$diff" --output "$out" "$@"

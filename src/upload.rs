@@ -165,7 +165,10 @@ fn too_large(detail: impl Into<String>) -> Error {
 /// A failure reading the body, which keeps its status, such as `413` from the body
 /// limit, and says nothing of what was read.
 fn unreadable(error: &axum::extract::multipart::MultipartError) -> Error {
-    let status = error.status();
+    unreadable_status(error.status())
+}
+
+fn unreadable_status(status: StatusCode) -> Error {
     if status == StatusCode::PAYLOAD_TOO_LARGE {
         return too_large("The request body is too large");
     }
@@ -317,8 +320,17 @@ async fn read_file(mut field: Field<'_>, name: String, tally: &mut Tally<'_>) ->
         ));
     }
     let file_name = clean_file_name(field.file_name().unwrap_or(""));
-    let temp = tempfile::NamedTempFile::new().map_err(Error::IO)?;
-    let mut writer = tokio::fs::File::from_std(temp.reopen().map_err(Error::IO)?);
+    // Create and reopen the temporary file on the blocking pool so disk I/O does not
+    // stall Tokio worker threads during concurrent uploads.
+    let (temp, std_file) = tokio::task::spawn_blocking(|| {
+        let temp = tempfile::NamedTempFile::new()?;
+        let reopened = temp.reopen()?;
+        Ok::<_, std::io::Error>((temp, reopened))
+    })
+    .await
+    .map_err(|error| Error::IO(std::io::Error::other(error)))?
+    .map_err(Error::IO)?;
+    let mut writer = tokio::fs::File::from_std(std_file);
     let mut size: u64 = 0;
     while let Some(chunk) = field.chunk().await.map_err(|e| unreadable(&e))? {
         tally.add(chunk.len())?;
@@ -654,5 +666,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(matches!(
+            unreadable_status(StatusCode::INTERNAL_SERVER_ERROR),
+            Error::InternalServerError
+        ));
     }
 }

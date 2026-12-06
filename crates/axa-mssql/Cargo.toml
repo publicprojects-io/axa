@@ -14,11 +14,15 @@ categories = ["database"]
 [dependencies]
 deadpool = { version = "0.13", default-features = false, features = ["managed", "rt_tokio_1"] }
 mssql = { version = "3", default-features = false, features = ["tds73", "rustls"] }
+# To install aws-lc-rs as the process's TLS provider before connecting, as the driver
+# builds `ring` too, and rustls then picks neither by itself.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 thiserror = "2"
 tokio = { version = "1", features = ["net"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 
 [dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 
 [lints]

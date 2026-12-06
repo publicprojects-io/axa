@@ -389,5 +389,6 @@ mod tests {
         assert!(filter.to_string().contains("my_service=debug"), "{filter}");
         let filter = choose_filter(None, "my_service", None, LogLevel::Debug, &["x=y=z"]);
         assert!(filter.to_string().contains("my_service=debug"), "{filter}");
+        let _json = init_layer(std::io::sink, &Format::Json, false);
     }
 }

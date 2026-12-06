@@ -33,6 +33,8 @@
 //! - [`quote_identifier`] uses backticks.
 //! - [`truncate`] empties each table on one connection with foreign key checks off,
 //!   then turns them back on. `TRUNCATE` restarts each table's `AUTO_INCREMENT`.
+//!   Once started it runs to the end, even if the caller stops waiting, and the
+//!   connection is closed after it. So it needs a Tokio runtime, as Toasty does.
 //! - [`dangerously_recreate`] drops every table in `DATABASE()`, with foreign key
 //!   checks off, then migrates.
 //! - MySQL commits each DDL statement as it goes, so a migration that fails part way
@@ -130,7 +132,10 @@ impl PoolConfig {
         session_statement(self.statement_timeout_ms, self.read_only)
     }
 
-    /// A Toasty builder with these settings and `models`, ready to connect.
+    /// A Toasty builder with these pool settings and `models`, ready to connect.
+    ///
+    /// Note that session settings (`statement_timeout_ms` and `read_only`) are applied
+    /// by [`connect`] via its driver wrapper rather than on the raw `Db::builder()`.
     ///
     /// # Errors
     ///
@@ -158,18 +163,13 @@ impl PoolConfig {
 /// Fails when the URL is not one Toasty reads, or the database cannot be reached.
 pub async fn connect(config: &PoolConfig, models: ModelSet) -> Result<Pool, Error> {
     let builder = &mut config.builder(models)?;
-    let db = match config.session_statement() {
-        Some(setup) => {
-            let driver = toasty::db::Connect::new(&config.uri).await?;
-            builder
-                .build(Setting {
-                    driver,
-                    setup: setup.into(),
-                })
-                .await?
-        }
-        None => builder.connect(&config.uri).await?,
-    };
+    let driver = toasty::db::Connect::new(&config.uri).await?;
+    let db = builder
+        .build(Setting {
+            driver,
+            setup: config.session_statement().map(Arc::from),
+        })
+        .await?;
     ping(&db).await?;
     Ok(db)
 }
@@ -197,14 +197,16 @@ type Boxed<'a, T> = Pin<Box<dyn Future<Output = toasty::Result<T>> + Send + 'a>>
 #[derive(Debug)]
 struct Setting {
     driver: toasty::db::Connect,
-    setup: Arc<str>,
+    setup: Option<Arc<str>>,
 }
 
-/// A connection, and the settings it has still to set, if any.
+/// A connection, the settings it has still to set, if any, and whether it is spent:
+/// foreign key checks were turned off on it, and it is not to be used again.
 #[derive(Debug)]
 struct SettingConnection {
     inner: Box<dyn Connection>,
     setup: Option<Arc<str>>,
+    spent: bool,
 }
 
 impl Driver for Setting {
@@ -226,7 +228,8 @@ impl Driver for Setting {
             let inner = self.driver.connect(cx).await?;
             let connection: Box<dyn Connection> = Box::new(SettingConnection {
                 inner,
-                setup: Some(self.setup.clone()),
+                setup: self.setup.clone(),
+                spent: false,
             });
             Ok(connection)
         })
@@ -271,12 +274,18 @@ impl Connection for SettingConnection {
                 self.inner.exec(schema, set.into()).await?;
                 self.setup = None;
             }
+            // The last statement of `without_foreign_key_checks`, whether or not it
+            // works. Toasty asks `is_valid` after every operation and closes a
+            // connection that says no, so no earlier statement may mark it.
+            if matches!(&plan, Operation::RawSql(raw) if raw.sql == FOREIGN_KEY_CHECKS_ON) {
+                self.spent = true;
+            }
             self.inner.exec(schema, plan).await
         })
     }
 
     fn is_valid(&self) -> bool {
-        self.inner.is_valid()
+        !self.spent && self.inner.is_valid()
     }
 
     fn ping<'a, 'c>(&'a mut self) -> Boxed<'c, ()>
@@ -482,29 +491,38 @@ fn quote_all<S: AsRef<str>>(names: &[S]) -> Result<Vec<String>, Error> {
         .collect()
 }
 
+const FOREIGN_KEY_CHECKS_OFF: &str = "SET FOREIGN_KEY_CHECKS = 0";
+const FOREIGN_KEY_CHECKS_ON: &str = "SET FOREIGN_KEY_CHECKS = 1";
+
 /// Run `statements` on one connection with foreign key checks off, and turn them
-/// back on afterwards, whether or not a statement failed.
-async fn without_foreign_key_checks(pool: &Pool, statements: &[String]) -> Result<(), Error> {
+/// back on afterwards, whether or not a statement failed. The work is a task of its
+/// own, so a caller that stops waiting does not stop it between the two. A pool from
+/// [`connect`] then closes the connection rather than lend it again.
+async fn without_foreign_key_checks(pool: &Pool, statements: Vec<String>) -> Result<(), Error> {
+    // Waited for here, so a caller that gives up before there is a connection leaves
+    // nothing to run later.
     let mut conn = pool.connection().await?;
-    toasty::sql::statement("SET FOREIGN_KEY_CHECKS = 0")
-        .exec(&mut conn)
-        .await?;
-    let mut outcome = Ok(());
-    for statement in statements {
-        if let Err(error) = toasty::sql::statement(statement.as_str())
+    let work = async move {
+        toasty::sql::statement(FOREIGN_KEY_CHECKS_OFF)
             .exec(&mut conn)
-            .await
-        {
-            outcome = Err(error);
-            break;
+            .await?;
+        let mut outcome = Ok(());
+        for statement in statements {
+            if let Err(error) = toasty::sql::statement(statement).exec(&mut conn).await {
+                outcome = Err(error);
+                break;
+            }
         }
-    }
-    let restored = toasty::sql::statement("SET FOREIGN_KEY_CHECKS = 1")
-        .exec(&mut conn)
-        .await;
-    outcome?;
-    restored?;
-    Ok(())
+        let restored = toasty::sql::statement(FOREIGN_KEY_CHECKS_ON)
+            .exec(&mut conn)
+            .await;
+        outcome?;
+        restored?;
+        Ok(())
+    };
+    tokio::spawn(work)
+        .await
+        .map_err(Error::driver_operation_failed)?
 }
 
 /// Empty `tables` and restart their `AUTO_INCREMENT`, for a test, with foreign key
@@ -523,7 +541,7 @@ pub async fn truncate<S: AsRef<str>>(pool: &Pool, tables: &[S]) -> Result<(), Er
         .into_iter()
         .map(|table| format!("TRUNCATE TABLE {table}"))
         .collect();
-    without_foreign_key_checks(pool, &statements).await
+    without_foreign_key_checks(pool, statements).await
 }
 
 /// Drop every table in the connection's database, `DATABASE()`, Toasty's record of
@@ -547,7 +565,7 @@ pub async fn dangerously_recreate(pool: &Pool, migrations: &MigrationSet) -> Res
     let tables = first_strings(&rows)?;
     if !tables.is_empty() {
         let names = quote_all(&tables)?.join(", ");
-        without_foreign_key_checks(pool, &[format!("DROP TABLE {names}")]).await?;
+        without_foreign_key_checks(pool, vec![format!("DROP TABLE {names}")]).await?;
     }
     migrate(pool, migrations).await?;
     Ok(())

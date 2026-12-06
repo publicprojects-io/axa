@@ -439,22 +439,13 @@ pub async fn dangerously_recreate(
     pool: &SqlitePool,
     migrator: &Migrator,
 ) -> Result<(), MigrateError> {
-    let mut conn = pool.acquire().await?;
-    // `foreign_keys` cannot change inside a transaction, so it is set first.
+    let mut conn = pool.acquire().await?.detach();
+    // `foreign_keys` cannot change inside a transaction, and the detached connection closes on drop.
     sqlx::query("PRAGMA foreign_keys = OFF")
-        .execute(&mut *conn)
+        .execute(&mut conn)
         .await?;
-    let dropped = drop_everything(&mut conn).await;
-    let restored = sqlx::query("PRAGMA foreign_keys = ON")
-        .execute(&mut *conn)
-        .await;
-    if let Err(error) = restored {
-        // Never give the pool a connection that might not check foreign keys.
-        drop(conn.detach());
-        return Err(error.into());
-    }
+    drop_everything(&mut conn).await?;
     drop(conn);
-    dropped?;
     migrate(pool, migrator).await
 }
 

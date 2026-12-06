@@ -47,6 +47,9 @@ impl From<ValidationErrors> for ModelValidationErrors {
                         params: failure
                             .params
                             .iter()
+                            // Never reflect caller input (`value` or `must_match`'s `other`),
+                            // which can hold passwords, card numbers, or other personal data.
+                            .filter(|(name, _)| !matches!(name.as_ref(), "value" | "other"))
                             .map(|(name, value)| (name.to_string(), value.clone()))
                             .collect(),
                     })
@@ -152,6 +155,27 @@ mod tests {
     fn a_rules_parameters_are_kept() {
         let errors = model("A", "a@example.org").validate().unwrap_err();
         assert_eq!(errors.errors["name"][0].params["min"], 2_i32);
+        assert!(!errors.errors["name"][0].params.contains_key("value"));
+    }
+
+    #[test]
+    fn caller_values_are_never_reflected_in_validation_params() {
+        #[derive(Validate)]
+        struct Credentials {
+            #[validate(length(min = 12_u64))]
+            password: String,
+            #[validate(must_match(other = "password"))]
+            confirm: String,
+        }
+        let creds = Credentials {
+            password: "short-pw".to_string(),
+            confirm: "wrong-confirm".to_string(),
+        };
+        let errors = ModelValidationErrors::from(creds.validate().unwrap_err());
+        let json = serde_json::to_string(&errors).unwrap();
+        assert!(!json.contains("short-pw"), "{json}");
+        assert!(!json.contains("wrong-confirm"), "{json}");
+        assert_eq!(errors.errors["password"][0].params["min"], 12_i32);
     }
 
     #[cfg(has_seaorm)]
@@ -160,12 +184,10 @@ mod tests {
         use sea_orm::DbErr;
 
         let errors = model("Alice", "nope").validate().unwrap_err();
-        let DbErr::Custom(text) = DbErr::from(errors) else {
-            panic!("expected a custom error");
-        };
-        assert_eq!(
-            text,
-            r#"{"email":[{"code":"email","message":"invalid email"}]}"#
-        );
+        assert!(matches!(
+            DbErr::from(errors),
+            DbErr::Custom(ref text)
+                if text == r#"{"email":[{"code":"email","message":"invalid email"}]}"#
+        ));
     }
 }

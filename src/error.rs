@@ -805,11 +805,17 @@ fn broken_toasty(error: &toasty_crate::Error) -> Option<Broken> {
 /// What a SQL Server error that broke a constraint answers, from its error number.
 #[cfg(feature = "mssql")]
 fn broken_mssql(error: &axa_mssql::Error) -> Option<Broken> {
-    use axa_mssql::Violation;
     let axa_mssql::Error::Query(error) = error else {
         return None;
     };
-    match axa_mssql::violation(error)? {
+    broken_mssql_violation(axa_mssql::violation(error)?)
+}
+
+/// Map a SQL Server constraint violation kind to its HTTP problem status and detail.
+#[cfg(feature = "mssql")]
+fn broken_mssql_violation(violation: axa_mssql::Violation) -> Option<Broken> {
+    use axa_mssql::Violation;
+    match violation {
         Violation::Unique => Some(ALREADY_EXISTS),
         Violation::ForeignKey => Some(REFERENCE),
         Violation::Check => Some(OUT_OF_RANGE),
@@ -965,7 +971,10 @@ impl IntoResponse for Error {
                 ErrorDetail {
                     code: Some("validation".to_string()),
                     detail: None,
-                    errors: Some(serde_json::to_value(&errors.errors).unwrap_or_default()),
+                    errors: Some(
+                        serde_json::to_value(&errors.errors)
+                            .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new())),
+                    ),
                 },
             ),
             // Spelled out rather than `_` so a new variant has to choose.
@@ -1181,55 +1190,22 @@ mod tests {
             broken(&axa_mssql::Error::Migration("x".into()).into()),
             None
         );
-    }
-
-    #[cfg(feature = "mssql")]
-    #[tokio::test]
-    #[ignore = "needs AXA_TEST_MSSQL_URL"]
-    async fn a_broken_sql_server_constraint_answers_as_on_other_databases() {
-        let uri = std::env::var("AXA_TEST_MSSQL_URL").expect("AXA_TEST_MSSQL_URL");
-        let pool = axa_mssql::connect(&axa_mssql::PoolConfig::new(uri))
-            .await
-            .unwrap();
-        let mut connection = pool.get().await.unwrap();
-        let mut run = async |sql: &str| -> std::result::Result<(), axa_mssql::mssql::error::Error> {
-            connection.simple_query(sql).await?.into_results().await?;
-            Ok(())
-        };
-        run("DROP TABLE IF EXISTS axa_error_check").await.unwrap();
-        run(
-            "CREATE TABLE axa_error_check (id INT PRIMARY KEY, size INT NOT NULL CHECK (size > 0),
-            parent INT REFERENCES axa_error_check (id))",
-        )
-        .await
-        .unwrap();
-        run("INSERT INTO axa_error_check VALUES (1, 1, NULL)")
-            .await
-            .unwrap();
-        for (sql, status) in [
-            (
-                "INSERT INTO axa_error_check VALUES (1, 1, NULL)",
-                StatusCode::CONFLICT,
-            ),
-            (
-                "INSERT INTO axa_error_check VALUES (2, 0, NULL)",
-                StatusCode::UNPROCESSABLE_ENTITY,
-            ),
-            (
-                "INSERT INTO axa_error_check VALUES (3, NULL, NULL)",
-                StatusCode::UNPROCESSABLE_ENTITY,
-            ),
-            (
-                "INSERT INTO axa_error_check VALUES (4, 1, 99)",
-                StatusCode::CONFLICT,
-            ),
-        ] {
-            let error: Error = run(sql).await.unwrap_err().into();
-            let (got, body) = problem_of(error).await;
-            assert_eq!(got, status, "{sql}: {body}");
-            assert!(!body.to_string().contains("axa_error_check"), "{body}");
-        }
-        run("DROP TABLE axa_error_check").await.unwrap();
+        assert_eq!(
+            broken_mssql_violation(axa_mssql::Violation::Unique),
+            Some(ALREADY_EXISTS)
+        );
+        assert_eq!(
+            broken_mssql_violation(axa_mssql::Violation::ForeignKey),
+            Some(REFERENCE)
+        );
+        assert_eq!(
+            broken_mssql_violation(axa_mssql::Violation::Check),
+            Some(OUT_OF_RANGE)
+        );
+        assert_eq!(
+            broken_mssql_violation(axa_mssql::Violation::NotNull),
+            Some(MISSING)
+        );
     }
 
     #[cfg(has_diesel)]
@@ -1683,6 +1659,30 @@ mod tests {
     #[test]
     fn empty_description_is_omitted() {
         assert_eq!(ErrorDetail::new("x", "").detail, None);
+        let no_code = problem(
+            StatusCode::from_u16(599).unwrap(),
+            ErrorDetail {
+                code: None,
+                detail: None,
+                errors: None,
+            },
+        );
+        assert_eq!(no_code.into_response().status().as_u16(), 599);
+        assert_eq!(
+            refusal_response(StatusCode::from_u16(599).unwrap())
+                .status()
+                .as_u16(),
+            599
+        );
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let _ = Error::NotFound.into_response();
+            let _ = Error::Unauthorized("denied".into()).into_response();
+            let _ = Error::InternalServerError.into_response();
+        });
     }
 
     #[cfg(feature = "cursor-pagination")]
@@ -1706,5 +1706,81 @@ mod tests {
             assert!(body.contains("unprocessable_entity"), "{body}");
             assert!(!body.contains("secret"), "{body}");
         }
+    }
+
+    #[cfg(all(feature = "model", has_sqlx))]
+    #[test]
+    fn broke_helper_exposes_database_error_interface() {
+        use sqlx::error::{DatabaseError, ErrorKind};
+
+        let mut broke = Broke(|| ErrorKind::UniqueViolation);
+        assert!(broke.to_string().contains("secret"));
+        assert!(broke.message().contains("secret"));
+        assert_eq!(broke.as_error().to_string(), broke.to_string());
+        assert_eq!(broke.as_error_mut().to_string(), broke.to_string());
+        let boxed = Box::new(broke).into_error();
+        assert!(boxed.to_string().contains("secret"));
+    }
+
+    #[cfg(has_diesel)]
+    #[tokio::test]
+    async fn diesel_crate_errors_convert_and_non_database_errors_are_not_broken_constraints() {
+        use diesel_crates::diesel::result::Error as QueryError;
+
+        assert!(broken_diesel(&DieselError::Query(QueryError::NotFound)).is_none());
+
+        #[cfg(feature = "postgres-diesel")]
+        {
+            let err: Error = axa_postgres_diesel::Error::Query(QueryError::NotFound).into();
+            let (status, _) = problem_of(err).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+
+            let pool_cfg =
+                axa_postgres_diesel::PoolConfig::new("postgres://axa:axa@127.0.0.1:1/axa");
+            let tls = axa_postgres_diesel::web_tls().unwrap();
+            let pool = axa_postgres_diesel::pool_with_tls(&pool_cfg, tls).unwrap();
+            pool.close();
+            let pool_err = axa_postgres_diesel::ping(&pool).await.unwrap_err();
+            assert_unavailable(Error::from(pool_err)).await;
+        }
+
+        #[cfg(feature = "mysql-diesel")]
+        {
+            let err: Error = axa_mysql_diesel::Error::Query(QueryError::NotFound).into();
+            let (status, _) = problem_of(err).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+
+            let pool_cfg = axa_mysql_diesel::PoolConfig::new("mysql://axa:axa@127.0.0.1:1/axa");
+            let pool = axa_mysql_diesel::pool(&pool_cfg).unwrap();
+            pool.close();
+            let pool_err = axa_mysql_diesel::ping(&pool).await.unwrap_err();
+            assert_unavailable(Error::from(pool_err)).await;
+        }
+    }
+
+    #[cfg(has_toasty)]
+    #[tokio::test]
+    async fn toasty_errors_distinguish_unavailable_from_internal() {
+        let lost = toasty_crate::Error::connection_lost(std::io::Error::other("secret drop"));
+        assert_unavailable(Error::from(lost)).await;
+
+        let internal = toasty_crate::Error::invalid_result("secret row");
+        assert!(broken_toasty(&internal).is_none());
+        let (status, body) = problem_of(Error::from(internal)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!body.to_string().contains("secret"), "{body}");
+    }
+
+    #[cfg(feature = "sqlite-sqlx")]
+    #[tokio::test]
+    async fn sqlite_sqlx_database_error_checks_sqlite_unavailability_code() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let err = sqlx::query("SELECT * FROM no_such_table")
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        assert!(!sqlx_unavailable(&err));
+        let (status, _) = problem_of(Error::from(err)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

@@ -14,5 +14,12 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs"] }
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+
 # Standalone, not a member of the axa workspace.
 [workspace]

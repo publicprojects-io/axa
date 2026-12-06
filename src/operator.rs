@@ -75,6 +75,15 @@ struct Credential {
     expected: Vec<u8>,
 }
 
+impl Drop for Credential {
+    fn drop(&mut self) {
+        for byte in &mut self.expected {
+            *byte = std::hint::black_box(0_u8);
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// The credentials an operator route accepts.
 #[derive(Clone)]
 pub struct Operator {
@@ -189,23 +198,25 @@ impl Operator {
     }
 
     fn challenges(&self) -> Vec<&'static str> {
-        let mut challenges: Vec<_> = self
-            .credentials
-            .iter()
-            .map(|held| held.scheme.challenge())
-            .collect();
-        challenges.dedup();
+        let mut challenges = Vec::new();
+        for held in &self.credentials {
+            let challenge = held.scheme.challenge();
+            if !challenges.contains(&challenge) {
+                challenges.push(challenge);
+            }
+        }
         challenges
     }
 }
 
-/// Compare in time that depends only on the length of `expected`.
+/// Compare in time that depends only on `expected`'s length.
 fn same_bytes(expected: &[u8], sent: &[u8]) -> bool {
-    let mut difference = u8::from(expected.len() != sent.len());
-    for (index, byte) in expected.iter().enumerate() {
-        difference |= byte ^ sent.get(index).copied().unwrap_or(0);
+    let mut diff = u8::from(expected.len() != sent.len());
+    for (index, &byte) in expected.iter().enumerate() {
+        let other = sent.get(index).copied().unwrap_or(0_u8);
+        diff |= byte ^ other;
     }
-    difference == 0
+    std::hint::black_box(diff) == 0
 }
 
 /// Standard base64 with padding, as a client encodes Basic credentials.
@@ -226,7 +237,11 @@ fn encode_base64(bytes: &[u8]) -> String {
         for index in 0..4 {
             if index <= chunk.len() {
                 let six = (triple >> (18 - 6 * index)) & 0x3f;
-                if let Some(&letter) = usize::try_from(six).ok().and_then(|at| ALPHABET.get(at)) {
+                if let Some(letter) = usize::try_from(six)
+                    .ok()
+                    .and_then(|at| ALPHABET.get(at))
+                    .copied()
+                {
                     encoded.push(char::from(letter));
                 }
             } else {
@@ -237,30 +252,40 @@ fn encode_base64(bytes: &[u8]) -> String {
     encoded
 }
 
-/// Refuse every request to a route of `router` that does not send one of
-/// `operator`'s credentials. A path under it that matches no route is answered by the
-/// app it is nested in, as any unknown path is, with a `404` that says nothing of
-/// which operator routes there are.
+/// Refuse every request to `router` that does not send one of `operator`'s credentials,
+/// including unmatched paths under it, so an unauthenticated caller sees `401` across the
+/// whole mounted prefix and learns nothing about which operator routes exist. Authenticated
+/// requests to unknown paths under it still receive `404`.
 pub fn protect<S>(router: Router<S>, operator: &Operator) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
     let operator = operator.clone();
-    router.layer(middleware::from_fn(move |request: Request, next: Next| {
-        let operator = operator.clone();
-        async move { check(&operator, request, next).await }
-    }))
+    router
+        .fallback(|| async { Error::NotFound })
+        .layer(middleware::from_fn(move |request: Request, next: Next| {
+            let operator = operator.clone();
+            async move { check(&operator, request, next).await }
+        }))
 }
 
-async fn check(operator: &Operator, request: Request, next: Next) -> Response {
-    let sent = request
-        .headers()
-        .get(AUTHORIZATION)
-        .map(HeaderValue::as_bytes);
-    if sent.is_some_and(|sent| operator.accepts(sent)) {
-        return next.run(request).await;
+enum SentAuthorization<'a> {
+    None,
+    One(&'a [u8]),
+    Duplicate,
+}
+
+fn sent_authorization(headers: &axum::http::HeaderMap) -> SentAuthorization<'_> {
+    let mut values = headers.get_all(AUTHORIZATION).iter();
+    match (values.next(), values.next()) {
+        (None, _) => SentAuthorization::None,
+        (Some(first), None) => SentAuthorization::One(first.as_bytes()),
+        (Some(_), Some(_)) => SentAuthorization::Duplicate,
     }
-    let reason = if sent.is_some() {
+}
+
+fn unauthorized(operator: &Operator, had_header: bool) -> Response {
+    let reason = if had_header {
         "operator credential refused"
     } else {
         "operator credential missing"
@@ -272,6 +297,14 @@ async fn check(operator: &Operator, request: Request, next: Next) -> Response {
             .append(WWW_AUTHENTICATE, HeaderValue::from_static(challenge));
     }
     response
+}
+
+async fn check(operator: &Operator, request: Request, next: Next) -> Response {
+    match sent_authorization(request.headers()) {
+        SentAuthorization::One(sent) if operator.accepts(sent) => next.run(request).await,
+        SentAuthorization::One(_) | SentAuthorization::Duplicate => unauthorized(operator, true),
+        SentAuthorization::None => unauthorized(operator, false),
+    }
 }
 
 #[cfg(test)]
@@ -341,10 +374,38 @@ mod tests {
     #[tokio::test]
     async fn a_path_matching_no_operator_route_is_the_apps_404() {
         let app = app(&Operator::bearer(TOKEN).unwrap());
+        // Unauthenticated requests under the operator prefix get `401` even for unknown
+        // paths, so probing cannot enumerate which operator routes exist.
         let unknown = call(&app, "/ops/nothing-here", None).await;
-        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+        assert_eq!(unknown.status(), StatusCode::UNAUTHORIZED);
         let known = call(&app, "/ops/queue", None).await;
         assert_eq!(known.status(), StatusCode::UNAUTHORIZED);
+        // Authenticated requests to an unknown path under `/ops` still get `404`.
+        let bearer = format!("Bearer {TOKEN}");
+        let authed_unknown = call(&app, "/ops/nothing-here", Some(&bearer)).await;
+        assert_eq!(authed_unknown.status(), StatusCode::NOT_FOUND);
+        // Unknown paths outside `/ops` are unaffected.
+        let outside = call(&app, "/elsewhere", None).await;
+        assert_eq!(outside.status(), StatusCode::NOT_FOUND);
+        // Duplicate `Authorization` headers must fail closed even if the first is valid.
+        let dup = Request::get("/ops/queue")
+            .header(AUTHORIZATION, &bearer)
+            .header(AUTHORIZATION, "Bearer wrong")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(dup).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let dup_unknown = Request::get("/ops/nothing-here")
+            .header(AUTHORIZATION, &bearer)
+            .header(AUTHORIZATION, "Bearer wrong")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(dup_unknown).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[tokio::test]
@@ -370,6 +431,13 @@ mod tests {
         assert_eq!(offered.len(), 2);
         assert!(offered[0].to_str().unwrap().starts_with("Basic realm="));
         assert_eq!(offered[1], "Bearer");
+
+        // Non-adjacent duplicate schemes must also be deduplicated.
+        let combined = Operator::bearer(TOKEN)
+            .unwrap()
+            .or(Operator::basic("ops", "a-long-password-1").unwrap())
+            .or(Operator::bearer(&"b".repeat(MIN_TOKEN_BYTES)).unwrap());
+        assert_eq!(combined.challenges().len(), 2);
     }
 
     #[test]
@@ -428,5 +496,72 @@ mod tests {
         assert!(!same_bytes(b"abc", b"abcd"));
         assert!(!same_bytes(b"abc", b"ab"));
         assert!(!same_bytes(b"abc", b""));
+    }
+
+    #[tokio::test]
+    async fn unmatched_operator_paths_require_auth_and_answer_404_once_authenticated() {
+        let operator = Operator::bearer(TOKEN).unwrap();
+        let router = app(&operator);
+        let unauth = call(&router, "/ops/does-not-exist", None).await;
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        let authed = call(
+            &router,
+            "/ops/does-not-exist",
+            Some(&format!("Bearer {TOKEN}")),
+        )
+        .await;
+        assert_eq!(authed.status(), StatusCode::NOT_FOUND);
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+
+    use super::{Operator, encode_base64};
+
+    proptest! {
+        #[test]
+        fn bearer_accepts_only_exact_token_and_hides_secret_in_debug(
+            token in "[!-~]{32,96}",
+            flip in 0_usize..32_usize,
+        ) {
+            let op = Operator::bearer(&token).unwrap();
+            let debug = format!("{op:?}");
+            prop_assert!(!debug.contains(&token));
+            let wire = format!("Bearer {token}");
+            prop_assert!(op.accepts(wire.as_bytes()));
+
+            let mut mutated = wire.into_bytes();
+            let prefix_len = "Bearer ".len();
+            if let Some(byte) = flip.checked_add(prefix_len).and_then(|idx| mutated.get_mut(idx)) {
+                *byte ^= 0x01_u8;
+                prop_assert!(!op.accepts(&mutated));
+            }
+        }
+
+        #[test]
+        fn basic_accepts_only_exact_credential_and_hides_password_in_debug(
+            user in "[a-zA-Z0-9_-]{1,20}",
+            password in "[!-~]{16,64}",
+            flip in 0_usize..16_usize,
+        ) {
+            let op = Operator::basic(&user, &password).unwrap();
+            let debug = format!("{op:?}");
+            prop_assert!(!debug.contains(&password));
+            let combined = format!("{user}:{password}");
+            let wire = format!("Basic {}", encode_base64(combined.as_bytes()));
+            prop_assert!(op.accepts(wire.as_bytes()));
+
+            let mut mutated_pw = password.into_bytes();
+            if let Some(byte) = mutated_pw.get_mut(flip) {
+                *byte ^= 0x01_u8;
+                let mut mutated_combined = user.into_bytes();
+                mutated_combined.push(b':');
+                mutated_combined.extend_from_slice(&mutated_pw);
+                let bad_wire = format!("Basic {}", encode_base64(&mutated_combined));
+                prop_assert!(!op.accepts(bad_wire.as_bytes()));
+            }
+        }
     }
 }

@@ -16,8 +16,9 @@ postgres = ["dep:axum_session_sqlx", "dep:sqlx"]
 
 [dependencies]
 axum_session = "0.23"
-axum_session_sqlx = { version = "0.13", default-features = false, features = ["postgres", "tls-rustls"], optional = true }
-sqlx = { version = "0.9", default-features = false, features = ["postgres"], optional = true }
+axum_session_sqlx = { version = "0.13", default-features = false, features = ["postgres"], optional = true }
+# TLS on aws-lc-rs: `axum_session_sqlx`'s own TLS feature builds `ring`.
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-aws-lc-rs"], optional = true }
 http = "1"
 thiserror = "2"
 time = "0.3"
@@ -28,7 +29,7 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 axum = "0.8"
 serde_json = "1"
-sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki"] }
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-aws-lc-rs"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 tower = { version = "0.5", features = ["util"] }
 

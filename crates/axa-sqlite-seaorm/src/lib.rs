@@ -154,6 +154,15 @@ impl PoolConfig {
 /// Fails when the database cannot be opened, such as a file that does not exist
 /// and a URL without `?mode=rwc`.
 pub async fn connect(config: &PoolConfig) -> Result<DatabaseConnection, DbErr> {
+    if !config
+        .uri
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("sqlite:"))
+    {
+        return Err(DbErr::Custom(
+            "a SQLite URL must start with sqlite:".to_string(),
+        ));
+    }
     Database::connect(config.options()).await
 }
 
@@ -260,26 +269,20 @@ async fn drop_every_table(conn: &mut SqliteConnection) -> Result<(), sqlx::Error
 ///
 /// Fails on a database error.
 pub async fn dangerously_recreate<M: MigratorTrait>(pool: &Pool) -> Result<(), DbErr> {
+    if pool.get_database_backend() != sea_orm::DbBackend::Sqlite {
+        return Err(DbErr::Custom("pool is not a SQLite connection".to_string()));
+    }
     let mut conn = pool
         .get_sqlite_connection_pool()
         .acquire()
         .await
+        .map_err(sqlx_error)?
+        .detach();
+    sqlx::raw_sql("PRAGMA foreign_keys = OFF")
+        .execute(&mut conn)
+        .await
         .map_err(sqlx_error)?;
-    let dropped = async {
-        sqlx::raw_sql("PRAGMA foreign_keys = OFF")
-            .execute(&mut *conn)
-            .await?;
-        drop_every_table(&mut conn).await?;
-        sqlx::raw_sql("PRAGMA foreign_keys = ON")
-            .execute(&mut *conn)
-            .await
-            .map(|_| ())
-    }
-    .await;
-    if let Err(error) = dropped {
-        conn.close().await.ok();
-        return Err(sqlx_error(error));
-    }
+    drop_every_table(&mut conn).await.map_err(sqlx_error)?;
     drop(conn);
     M::up(pool, None).await
 }

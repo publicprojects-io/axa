@@ -50,16 +50,16 @@ use crate::{AppContext, Error, Result, config::Config, health, middleware};
 
 /// One route in a [`Routes`] group.
 #[derive(Clone, Debug)]
-pub struct Handler {
+pub struct Handler<D = crate::context::Db> {
     /// The path, relative to the group's prefix.
     pub uri: String,
     /// The Axum method router serving it.
-    pub method: MethodRouter<AppContext>,
+    pub method: MethodRouter<AppContext<D>>,
     /// Its own time limit, in place of the group's and the standard stack's.
     pub timeout: Option<Duration>,
 }
 
-impl Handler {
+impl<D> Handler<D> {
     /// The methods this route answers, in upper case. `HEAD` is left out
     /// beside `GET`, and a handler for every method shows as `ANY`.
     #[must_use]
@@ -75,7 +75,7 @@ impl Handler {
 /// Axum keeps this private, and its debug text is the one place that says, so
 /// this reads that. `the_debug_text_still_says_what_is_mounted` fails if it
 /// changes.
-fn methods_of(router: &MethodRouter<AppContext>) -> Vec<String> {
+fn methods_of<D>(router: &MethodRouter<AppContext<D>>) -> Vec<String> {
     const FIELDS: [&str; 9] = [
         "get", "head", "delete", "options", "patch", "post", "put", "trace", "connect",
     ];
@@ -98,20 +98,38 @@ fn methods_of(router: &MethodRouter<AppContext>) -> Vec<String> {
 ///
 /// The fields are public so a service's tests can check what is mounted
 /// without booting it.
-#[derive(Clone, Default, Debug)]
-pub struct Routes {
+#[derive(Clone, Debug)]
+pub struct Routes<D = crate::context::Db> {
     /// The prefix shared by the group, if any.
     pub prefix: Option<String>,
     /// The group's routes, in declaration order.
-    pub handlers: Vec<Handler>,
+    pub handlers: Vec<Handler<D>>,
     /// A time limit for the whole group, in place of the standard stack's.
     pub timeout: Option<Duration>,
 }
 
+impl<D> Default for Routes<D> {
+    fn default() -> Self {
+        Self {
+            prefix: None,
+            handlers: Vec::new(),
+            timeout: None,
+        }
+    }
+}
+
 impl Routes {
-    /// An empty group.
+    /// An empty group using the default [`crate::context::Db`] context type.
     #[must_use]
     pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl<D> Routes<D> {
+    /// An empty group for an explicit [`AppContext<D>`] database type `D`.
+    #[must_use]
+    pub fn with_db() -> Self {
         Self::default()
     }
 
@@ -133,7 +151,7 @@ impl Routes {
 
     /// Add a handler. `"/"` means the prefix itself.
     #[must_use]
-    pub fn add(mut self, path: &str, handler: MethodRouter<AppContext>) -> Self {
+    pub fn add(mut self, path: &str, handler: MethodRouter<AppContext<D>>) -> Self {
         self.handlers.push(Handler {
             uri: path.to_string(),
             method: handler,
@@ -148,7 +166,7 @@ impl Routes {
     pub fn add_with_timeout(
         mut self,
         path: &str,
-        handler: MethodRouter<AppContext>,
+        handler: MethodRouter<AppContext<D>>,
         limit: Duration,
     ) -> Self {
         self.handlers.push(Handler {
@@ -189,9 +207,15 @@ fn join(prefixes: &[&str]) -> String {
 }
 
 /// All of a service's route groups.
-#[derive(Clone, Default, Debug)]
-pub struct AppRoutes {
-    groups: Vec<Routes>,
+#[derive(Clone, Debug)]
+pub struct AppRoutes<D = crate::context::Db> {
+    groups: Vec<Routes<D>>,
+}
+
+impl<D> Default for AppRoutes<D> {
+    fn default() -> Self {
+        Self { groups: Vec::new() }
+    }
 }
 
 impl AppRoutes {
@@ -206,10 +230,27 @@ impl AppRoutes {
     pub fn empty() -> Self {
         Self::default()
     }
+}
+
+impl<D: crate::context::PingDb> AppRoutes<D> {
+    /// Start with the `/_health/live`, `/_health/ready`, and `/_health/startup` routes
+    /// for an explicit [`AppContext<D>`] database type `D`.
+    #[must_use]
+    pub fn with_default_routes_for() -> Self {
+        Self::empty_for().add_route(health::routes_for::<D>())
+    }
+}
+
+impl<D> AppRoutes<D> {
+    /// Start with no routes for an explicit [`AppContext<D>`] database type `D`.
+    #[must_use]
+    pub fn empty_for() -> Self {
+        Self::default()
+    }
 
     /// Add a group.
     #[must_use]
-    pub fn add_route(mut self, group: Routes) -> Self {
+    pub fn add_route(mut self, group: Routes<D>) -> Self {
         self.groups.push(group);
         self
     }
@@ -238,10 +279,12 @@ impl AppRoutes {
     pub fn mounted(&self) -> Vec<(String, String)> {
         self.groups.iter().flat_map(Routes::mounted).collect()
     }
+}
 
+impl<D: Clone + Send + Sync + 'static> AppRoutes<D> {
     /// Every full path, with each group's handler, in declaration order. A
     /// handler's own limit beats its group's.
-    fn collect(self) -> Vec<(String, MethodRouter<AppContext>)> {
+    fn collect(self) -> Vec<(String, MethodRouter<AppContext<D>>)> {
         self.groups
             .into_iter()
             .flat_map(|group| {
@@ -261,7 +304,7 @@ impl AppRoutes {
     /// The routes as a stateless router with no middleware applied. A path that
     /// matches no route, but would without its trailing slashes, is a `308` to that
     /// form.
-    pub fn into_router(self, ctx: AppContext) -> Router {
+    pub fn into_router(self, ctx: AppContext<D>) -> Router {
         let mut router = Router::new();
         // The same paths with handlers that only say a path matched, so the
         // redirect asks whether the other form is mounted without serving it.
@@ -283,7 +326,7 @@ impl AppRoutes {
     /// # Errors
     ///
     /// Fails when a configured CORS origin is invalid.
-    pub fn into_app(self, ctx: AppContext) -> Result<Router> {
+    pub fn into_app(self, ctx: AppContext<D>) -> Result<Router> {
         self.into_app_with(ctx, Ok)
     }
 
@@ -291,6 +334,8 @@ impl AppRoutes {
     /// authentication guard, and then the standard middleware around them all.
     ///
     /// `layers` gets the routes with no middleware and gives them back with its own.
+    /// Use `router.layer(...)` (not `route_layer`) for authentication guards so they also
+    /// cover the trailing-slash fallback and prevent route-existence probing via `308`.
     /// They sit inside the standard stack, so a refusal one of them writes, such as a
     /// `429` or a `401`, has a request id and the security headers, is shaped as a
     /// problem, and is bound by the timeout and the panic guard. A layer added to the
@@ -319,7 +364,7 @@ impl AppRoutes {
     /// Fails when `layers` does, or as [`into_app`](Self::into_app) does.
     pub fn into_app_with(
         self,
-        ctx: AppContext,
+        ctx: AppContext<D>,
         layers: impl FnOnce(Router) -> Result<Router>,
     ) -> Result<Router> {
         let config: std::sync::Arc<Config> = ctx.config.clone();
@@ -332,8 +377,12 @@ impl AppRoutes {
 async fn slash_redirect(mounted: Router, uri: Uri) -> Response {
     let path = uri.path();
     let trimmed = path.trim_end_matches('/');
-    // `//host` would send a browser to another site.
-    if trimmed.len() == path.len() || trimmed.is_empty() || trimmed.starts_with("//") {
+    // `//host` or `/\host` would send a browser to another site.
+    if trimmed.len() == path.len()
+        || trimmed.is_empty()
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("/\\")
+    {
         return Error::NotFound.into_response();
     }
     let Ok(probe) = Request::get(trimmed).body(Body::empty()) else {
@@ -408,9 +457,7 @@ mod tests {
 
     #[test]
     fn groups_expose_what_they_mount() {
-        let group = Routes::new()
-            .prefix("/fhir")
-            .add("/metadata", get(|| async { "" }));
+        let group = Routes::new().prefix("/fhir").add("/metadata", get(noop));
         assert_eq!(group.prefix.as_deref(), Some("/fhir"));
         assert!(group.handlers.iter().any(|h| h.uri == "/metadata"));
         assert_eq!(Routes::new().prefix, None);
@@ -473,6 +520,13 @@ mod tests {
             assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
             assert_eq!(location, None, "{path}");
         }
+        // Even with a root dynamic segment, `/\host/` must never become a `308` to `/\host`.
+        let dynamic = AppRoutes::empty()
+            .add_route(Routes::new().add("/{slug}", get(noop)))
+            .into_router(context());
+        let (status, location) = answer(dynamic, "GET", "/\\evil.example/").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(location, None);
     }
 
     #[tokio::test]
@@ -487,12 +541,15 @@ mod tests {
             }),
         ));
         let app = routes.into_app(context()).unwrap();
-        let (status, location) = answer(app, "GET", "/admin/").await;
+        let (status, location) = answer(app.clone(), "GET", "/admin/").await;
         assert_eq!(
             (status, location.as_deref()),
             (StatusCode::PERMANENT_REDIRECT, Some("/admin"))
         );
         assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let (direct_status, _) = answer(app, "GET", "/admin").await;
+        assert_eq!(direct_status, StatusCode::OK);
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -561,27 +618,28 @@ mod tests {
         methods_of(router)
     }
 
+    async fn noop() {}
+
     #[test]
     fn the_debug_text_still_says_what_is_mounted() {
-        async fn answer() {}
         let cases: [(MethodRouter<AppContext>, &str); 8] = [
-            (get(answer), "GET"),
-            (delete(answer), "DELETE"),
-            (options(answer), "OPTIONS"),
-            (patch(answer), "PATCH"),
-            (post(answer), "POST"),
-            (put(answer), "PUT"),
-            (trace(answer), "TRACE"),
-            (connect(answer), "CONNECT"),
+            (get(noop), "GET"),
+            (delete(noop), "DELETE"),
+            (options(noop), "OPTIONS"),
+            (patch(noop), "PATCH"),
+            (post(noop), "POST"),
+            (put(noop), "PUT"),
+            (trace(noop), "TRACE"),
+            (connect(noop), "CONNECT"),
         ];
         for (router, method) in cases {
             assert_eq!(method_names(&router), [method]);
         }
-        assert_eq!(method_names(&head(answer)), ["HEAD"]);
-        assert_eq!(method_names(&any(answer)), ["ANY"]);
+        assert_eq!(method_names(&head(noop)), ["HEAD"]);
+        assert_eq!(method_names(&any(noop)), ["ANY"]);
         // The shape everything above depends on, so that a change in Axum
         // fails here by name.
-        let text = format!("{:?}", get::<_, _, AppContext>(answer));
+        let text = format!("{:?}", get::<_, _, AppContext>(noop));
         for field in [
             "get: BoxedHandler",
             "head: None",
@@ -598,18 +656,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn methods_survive_a_layer() {
-        async fn answer() {}
-        let router: MethodRouter<AppContext> = get(answer).post(answer);
+    #[tokio::test]
+    async fn methods_survive_a_layer() {
+        noop().await;
+        let router: MethodRouter<AppContext> = get(noop).post(noop);
         let layered = middleware::limit_route(router, Duration::from_secs(1));
         assert_eq!(method_names(&layered), ["GET", "POST"]);
     }
 
     #[test]
     fn head_is_left_out_beside_get() {
-        async fn answer() {}
-        let router: MethodRouter<AppContext> = get(answer).head(answer).post(answer);
+        let router: MethodRouter<AppContext> = get(noop).head(noop).post(noop);
         assert_eq!(method_names(&router), ["GET", "POST"]);
     }
 
@@ -617,7 +674,7 @@ mod tests {
     fn mounted_lists_every_method_and_full_path() {
         let group = Routes::new()
             .prefix("/fhir")
-            .add("/metadata", get(|| async { "" }).delete(|| async { "" }));
+            .add("/metadata", get(noop).delete(noop));
         let routes = table().add_route(group);
         let want = [
             ("GET", "/api/things"),
@@ -632,8 +689,8 @@ mod tests {
 
     #[test]
     fn mounted_includes_the_health_routes_and_a_handler_for_any_method() {
-        let routes = AppRoutes::with_default_routes()
-            .add_route(Routes::new().add("/hook", any(|| async { "" })));
+        let routes =
+            AppRoutes::with_default_routes().add_route(Routes::new().add("/hook", any(noop)));
         let all = routes.mounted();
         assert!(all.contains(&("GET".to_string(), "/_health/ready".to_string())));
         assert!(all.contains(&("ANY".to_string(), "/hook".to_string())));
@@ -774,5 +831,19 @@ mod tests {
         assert_eq!(join(&["/api/folders", "/{id}"]), "/api/folders/{id}");
         assert_eq!(join(&["", "/healthz"]), "/healthz");
         assert_eq!(join(&["/", "/"]), "/");
+    }
+
+    #[tokio::test]
+    async fn explicit_database_type_routes_serve_default_health_probes() {
+        let ctx = AppContext::for_test(()).unwrap();
+        let router = AppRoutes::<()>::with_default_routes_for().into_router(ctx);
+        assert_eq!(
+            status(router.clone(), "GET", "/_health/live").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status(router, "GET", "/_health/ready").await,
+            StatusCode::OK
+        );
     }
 }

@@ -12,9 +12,14 @@ cargo-fuzz = true
 arbitrary = { version = "1.5", features = ["derive"] }
 axa = { path = ".." }
 axa-cursor-pagination = { path = "../crates/axa-cursor-pagination" }
+axa-mail = { path = "../crates/axa-mail" }
+axa-openapi-docs = { path = "../crates/axa-openapi-docs" }
+axa-paseto-auth = { path = "../crates/axa-paseto-auth" }
+axa-storage-with-apache-arrow-and-aws = { path = "../crates/axa-storage-with-apache-arrow-and-aws" }
 axa-webhooks = { path = "../crates/axa-webhooks" }
 axum = "0.8"
 libfuzzer-sys = "0.4.13"
+serde_json = "1"
 
 # Standalone, not a member of the axa workspace, as cargo fuzz builds it on nightly.
 [workspace]
@@ -50,6 +55,55 @@ bench = false
 [[bin]]
 name = "webhook_verify"
 path = "fuzz_targets/webhook_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "db_url_privacy"
+path = "fuzz_targets/db_url_privacy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "operator_auth"
+path = "fuzz_targets/operator_auth.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config_settings"
+path = "fuzz_targets/config_settings.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mail_address"
+path = "fuzz_targets/mail_address.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "storage_key"
+path = "fuzz_targets/storage_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "paseto_guard_path"
+path = "fuzz_targets/paseto_guard_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "openapi_refs"
+path = "fuzz_targets/openapi_refs.rs"
 test = false
 doc = false
 bench = false

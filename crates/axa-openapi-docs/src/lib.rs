@@ -89,9 +89,13 @@ fn escape_html(text: &str) -> String {
 #[must_use]
 pub fn swagger_html(title: &str, spec_url: &str) -> String {
     let title = escape_html(title);
-    // A JSON string is a valid JavaScript string, and escaping `<` keeps it
-    // from closing the script element.
-    let spec_url = json!(spec_url).to_string().replace('<', "\\u003c");
+    // A JSON string is a valid JavaScript string, and escaping HTML-sensitive characters
+    // keeps it from breaking out of the `<script>` element.
+    let spec_url = json!(spec_url)
+        .to_string()
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026");
     let base = format!("https://unpkg.com/swagger-ui-dist@{SWAGGER_UI_VERSION}");
     format!(
         r#"<!DOCTYPE html>
@@ -292,5 +296,29 @@ mod tests {
         let spec = spec_of::<Doc>();
         assert_eq!(spec["info"]["title"], "Places");
         assert_eq!(spec["info"]["version"], "1.2.3");
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+
+    use super::swagger_html;
+
+    proptest! {
+        #[test]
+        fn swagger_html_cannot_break_out_of_title_or_script(
+            title in "\\PC{0,60}",
+            spec_url in "\\PC{0,60}",
+        ) {
+            let html = swagger_html(&title, &spec_url);
+            if let Some((_, after_title_start)) = html.split_once("<title>")
+                && let Some((title_body, _)) = after_title_start.split_once("</title>")
+            {
+                prop_assert!(!title_body.contains('<') && !title_body.contains('>'));
+            }
+            let lower = html.to_ascii_lowercase();
+            prop_assert_eq!(lower.matches("</script>").count(), 2, "{}", html);
+        }
     }
 }

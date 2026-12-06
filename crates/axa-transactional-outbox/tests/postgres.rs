@@ -2581,6 +2581,150 @@ async fn an_erased_event_is_not_published_and_is_not_tampered() {
     assert!(!release_as(&pool, &erased, "ops@example.com").await);
 }
 
+/// `erase` in a transaction of its own, committed whether or not it was refused.
+async fn try_erase(pool: &PgPool, event_id: Uuid) -> Result<bool, Option<Refused>> {
+    let mut transaction = pool.begin().await.unwrap();
+    let erased = erase(
+        &mut transaction,
+        event_id,
+        "dpo@example.com",
+        "erasure_request",
+    )
+    .await
+    .map_err(|error| match error {
+        sqlx::Error::Encode(source) => source.downcast_ref::<Refused>().cloned(),
+        _ => None,
+    });
+    transaction.commit().await.unwrap();
+    erased
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn an_event_being_published_is_not_erased_until_its_outcome() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    let first = add(&pool, "1").await;
+    let second = add(&pool, "2").await;
+    // The publisher holds the first event, before its send.
+    let broker = Broker::default();
+    let started = Arc::new(Notify::new());
+    let gate = Arc::new(Notify::new());
+    let (taken, told, waited) = (broker.clone(), started.clone(), gate.clone());
+    let relay = Relay::start(&outbox, move |event| {
+        let (broker, told, gate) = (taken.clone(), told.clone(), waited.clone());
+        async move {
+            told.notify_one();
+            gate.notified().await;
+            broker.take(event);
+            Ok(())
+        }
+    });
+    started.notified().await;
+
+    // Publishing has started: nothing is erased, and the caller is told to try again.
+    assert_eq!(
+        try_erase(&pool, first.event_id).await,
+        Err(Some(Refused::InFlight))
+    );
+    assert!(payload_of(&pool, &first).await.0.is_some());
+    assert_eq!(outcomes(&pool, &first).await, ["claimed"]);
+    // The second is claimed and not yet started: it is erased, and never sent.
+    assert_eq!(try_erase(&pool, second.event_id).await, Ok(true));
+
+    gate.notify_one();
+    drained(&outbox).await;
+    relay.stop().await;
+    assert_eq!(broker.event_ids(), [first.event_id]);
+    assert_eq!(try_erase(&pool, first.event_id).await, Ok(true));
+    assert_eq!(
+        outcomes(&pool, &first).await,
+        ["claimed", "delivered", "erased"]
+    );
+    assert_eq!(outcomes(&pool, &second).await, ["claimed", "erased"]);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_loop_of_its_own_marks_a_publish_that_an_erasure_waits_out() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    let event = add(&pool, "1").await;
+
+    // An attempt that may or may not have reached the broker ends the wait.
+    let batch = take(&outbox).await;
+    assert!(outbox.publishing(&batch[0]).await.unwrap());
+    assert!(outbox.publishing(&batch[0]).await.unwrap());
+    assert_eq!(
+        try_erase(&pool, event.event_id).await,
+        Err(Some(Refused::InFlight))
+    );
+    fail(&outbox, &pool, &batch[0], "timed_out").await.unwrap();
+
+    // The mark went with that claim: the next one starts unmarked.
+    let again = take(&outbox).await;
+    let marked: bool = sqlx::query_scalar(
+        "SELECT sending_since IS NOT NULL FROM axa_outbox_owed WHERE event_id = $1",
+    )
+    .bind(event.event_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!marked);
+    assert!(
+        !outbox.publishing(&batch[0]).await.unwrap(),
+        "an ended claim"
+    );
+
+    // A relay that died mid-publish holds off an erasure until its claim is recovered.
+    assert!(outbox.publishing(&again[0]).await.unwrap());
+    // No hand takes the mark away or moves it.
+    for change in ["NULL", "now() - interval '1 day'"] {
+        let changed = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE axa_outbox_owed SET sending_since = {change} WHERE event_id = $1"
+        )))
+        .bind(event.event_id)
+        .execute(&pool)
+        .await;
+        assert!(changed.is_err(), "{change}");
+    }
+    assert_eq!(
+        try_erase(&pool, event.event_id).await,
+        Err(Some(Refused::InFlight))
+    );
+    go_quiet(&pool).await;
+    outbox.recover(record::nothing).await.unwrap();
+    assert_eq!(try_erase(&pool, event.event_id).await, Ok(true));
+    assert!(!outbox.publishing(&again[0]).await.unwrap(), "erased");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_publish_waits_for_an_erasure_and_then_does_not_start() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    let event = add(&pool, "1").await;
+    let mut batch = take(&outbox).await;
+    let mut transaction = pool.begin().await.unwrap();
+    assert!(
+        erase(
+            &mut transaction,
+            event.event_id,
+            "dpo@example.com",
+            "erasure_request"
+        )
+        .await
+        .unwrap()
+    );
+    let claimed = batch.remove(0);
+    let relay = outbox.clone();
+    let starting = tokio::spawn(async move { relay.publishing(&claimed).await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!starting.is_finished(), "started before the erasure ended");
+    transaction.commit().await.unwrap();
+    assert!(!starting.await.unwrap());
+}
+
 // OBX-31: a changed row is never published.
 
 /// Change a row as only someone who turned the triggers off could.
@@ -2822,6 +2966,37 @@ mod sealed {
         let batch = take(&outbox.opening(rotated)).await;
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].payload, json!({ "name": "Ada Lovelace" }));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs AXA_TEST_DB_URL"]
+    async fn pages_of_unopened_events_do_not_stall_later_ones() {
+        let _table = TABLE.lock().await;
+        let (outbox, pool) = fresh(OutboxOptions {
+            batch_size: 1,
+            ..quick()
+        })
+        .await;
+        let writer = Writer::default().sealing(keys(1));
+        // One more page of one than a claim reads, each on a key of its own.
+        let mut sealed = Vec::new();
+        for key in 1_u8..=8 {
+            sealed.push(sealed_add(&pool, &writer, &key.to_string()).await);
+        }
+        let readable = add(&pool, "9").await;
+        assert_eq!(take(&outbox).await.len(), 0);
+        let batch = take(&outbox).await;
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].event_id, readable.event_id);
+        for event in &sealed {
+            assert_eq!(outcomes(&pool, event).await, Vec::<String>::new());
+            assert_eq!(state(&pool, event).await, "written");
+        }
+        // Having reached the end, it starts from the oldest again: with the key, the
+        // first sealed event is next.
+        let batch = take(&outbox.opening(keys(1))).await;
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].event_id, sealed[0].event_id);
     }
 
     #[tokio::test]

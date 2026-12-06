@@ -126,16 +126,20 @@ fn epoch() -> Instant {
 }
 
 /// Whether `error` is Postgres refusing a statement this connection prepared before a
-/// migration changed what it returns: SQLSTATE `0A000` with "cached plan must not
-/// change result type". Each pooled connection that cached the statement fails so
-/// once, and a fresh connection does not.
+/// migration changed what it returns: SQLSTATE `0A000` from `RevalidateCachedQuery`
+/// (in English: "cached plan must not change result type"). Each pooled connection that
+/// cached the statement fails so once, and a fresh connection does not.
 #[must_use]
 pub fn is_stale_plan(error: &sqlx::Error) -> bool {
     error.as_database_error().is_some_and(|error| {
         error.code().as_deref() == Some("0A000")
-            && error
-                .message()
-                .contains("cached plan must not change result type")
+            && (error
+                .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+                .and_then(sqlx::postgres::PgDatabaseError::routine)
+                == Some("RevalidateCachedQuery")
+                || error
+                    .message()
+                    .contains("cached plan must not change result type"))
     })
 }
 
@@ -236,17 +240,24 @@ fn session_uri(
     if params.is_empty() {
         return Ok(uri.to_string());
     }
-    let separator = if uri.contains('?') { '&' } else { '?' };
+    let (base, fragment) = uri
+        .split_once('#')
+        .map_or((uri, None), |(b, f)| (b, Some(f)));
+    let separator = if base.contains('?') { '&' } else { '?' };
     let query: Vec<String> = params
         .iter()
         .map(|(name, value)| format!("{name}={}", percent_encode(value)))
         .collect();
-    Ok(format!("{uri}{separator}{}", query.join("&")))
+    match fragment {
+        Some(fragment) => Ok(format!("{base}{separator}{}#{fragment}", query.join("&"))),
+        None => Ok(format!("{base}{separator}{}", query.join("&"))),
+    }
 }
 
 /// Whether the query of `uri` names `name`.
 fn has_param(uri: &str, name: &str) -> bool {
-    uri.split_once('?').is_some_and(|(_, query)| {
+    let base = uri.split_once('#').map_or(uri, |(before, _)| before);
+    base.split_once('?').is_some_and(|(_, query)| {
         query
             .split('&')
             .any(|pair| pair.split('=').next() == Some(name))
@@ -727,23 +738,21 @@ pub async fn run_background(
     migrations: &[Background],
 ) -> Result<Option<Vec<String>>, sqlx::Error> {
     check_background(migrations)?;
-    let mut connection = pool.acquire().await?;
+    // Detach the connection before acquiring the session-level advisory lock so
+    // dropping the future mid-migration closes the connection and releases the lock.
+    let mut connection = pool.acquire().await?.detach();
     let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
         .bind(BACKGROUND_LOCK)
-        .fetch_one(&mut *connection)
+        .fetch_one(&mut connection)
         .await?;
     if !locked {
         return Ok(None);
     }
     let ran = run_background_locked(&mut connection, migrations).await;
-    let unlocked = sqlx::query("SELECT pg_advisory_unlock($1)")
+    let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
         .bind(BACKGROUND_LOCK)
-        .execute(&mut *connection)
+        .execute(&mut connection)
         .await;
-    if unlocked.is_err() {
-        // The lock goes with the connection, so do not hand it back to the pool.
-        connection.detach();
-    }
     ran.map(Some)
 }
 
@@ -780,6 +789,7 @@ pub async fn pending_background(
     pool: &PgPool,
     migrations: &[Background],
 ) -> Result<Vec<String>, sqlx::Error> {
+    check_background(migrations)?;
     let mut connection = pool.acquire().await?;
     let done = background_done(&mut connection).await?;
     Ok(migrations
