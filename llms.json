@@ -1,6 +1,6 @@
 {
   "name": "axa",
-  "version": "0.24.2",
+  "version": "0.25.0",
   "description": "Accessories library for Axum websites, databases, microservices, and more.",
   "repository": "https://github.com/publicprojects-io/axa/",
   "license": "MIT OR Apache-2.0 OR BSD-3-Clause OR GPL-2.0-only OR GPL-3.0-only OR OGL-UK-3.0 OR CC-BY-NC-SA-4.0",
@@ -66,6 +66,7 @@
       "help/upgrading-to-0.17/index.md",
       "help/upgrading-to-0.18/index.md",
       "help/upgrading-to-0.19/index.md",
+      "help/upgrading-to-0.25/index.md",
       "help/upgrading-to-0.24/index.md",
       "help/upgrading-to-0.23/index.md",
       "help/upgrading-to-0.22/index.md",
@@ -373,14 +374,14 @@
   "crates": [
     {
       "name": "axa-postgres-diesel",
-      "version": "0.4.1",
+      "version": "0.4.2",
       "description": "Diesel on PostgreSQL: pooling, migrations, and test resets for Axum services, with no C client library.",
       "feature": "postgres-diesel",
       "readme": "crates/axa-postgres-diesel/README.md"
     },
     {
       "name": "axa-postgres-toasty",
-      "version": "0.3.0",
+      "version": "0.3.1",
       "description": "Toasty on PostgreSQL: connections, migrations, and test resets for Axum services.",
       "feature": "postgres-toasty",
       "readme": "crates/axa-postgres-toasty/README.md"
@@ -394,21 +395,21 @@
     },
     {
       "name": "axa-keycloak-auth",
-      "version": "0.5.3",
+      "version": "0.5.4",
       "description": "Keycloak bearer authentication and ABAC enforcement for Axum services.",
       "feature": "keycloak",
       "readme": "crates/axa-keycloak-auth/README.md"
     },
     {
       "name": "axa-openapi-docs",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "description": "Serve OpenAPI documents and a pinned Swagger UI from Axum services.",
       "feature": "openapi",
       "readme": "crates/axa-openapi-docs/README.md"
     },
     {
       "name": "axa-opentelemetry",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "description": "OTLP export of traces and request metrics for Axum services.",
       "feature": "opentelemetry",
       "readme": "crates/axa-opentelemetry/README.md"
@@ -422,70 +423,70 @@
     },
     {
       "name": "axa-postgres-job-queue",
-      "version": "0.7.0",
+      "version": "0.7.1",
       "description": "A Postgres job queue, worker pool, and recurring schedules for Axum services.",
       "feature": "queue",
       "readme": "crates/axa-postgres-job-queue/README.md"
     },
     {
       "name": "axa-mysql-job-queue",
-      "version": "0.5.0",
+      "version": "0.5.1",
       "description": "A MySQL job queue, worker pool, and recurring schedules for Axum services.",
       "feature": null,
       "readme": "crates/axa-mysql-job-queue/README.md"
     },
     {
       "name": "axa-sqlite-job-queue",
-      "version": "0.3.0",
+      "version": "0.3.1",
       "description": "A SQLite job queue, worker pool, and recurring schedules for Axum services.",
       "feature": null,
       "readme": "crates/axa-sqlite-job-queue/README.md"
     },
     {
       "name": "axa-cursor-pagination",
-      "version": "0.1.4",
+      "version": "0.1.5",
       "description": "Signed cursor pagination with Link rel=next and no total, and LIKE escaping, for Axum services.",
       "feature": "cursor-pagination",
       "readme": "crates/axa-cursor-pagination/README.md"
     },
     {
       "name": "axa-http-client",
-      "version": "0.2.2",
+      "version": "0.2.3",
       "description": "An outbound HTTP client that refuses private, loopback, link-local, and metadata addresses, after DNS and on every redirect.",
       "feature": "http-client",
       "readme": "crates/axa-http-client/README.md"
     },
     {
       "name": "axa-api-tokens",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "description": "Opaque API tokens with a prefix, kept only as a SHA-256 hash, with scopes, expiry, and last use.",
       "feature": "api-tokens",
       "readme": "crates/axa-api-tokens/README.md"
     },
     {
       "name": "axa-mail",
-      "version": "0.1.3",
+      "version": "0.1.4",
       "description": "Mail for Axum services over lettre: SMTP, file, and memory transports, with production refusing SMTP without TLS.",
       "feature": "mail",
       "readme": "crates/axa-mail/README.md"
     },
     {
       "name": "axa-storage-with-apache-arrow-and-aws",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "description": "Object storage for Axum services over Apache Arrow's object_store: local disk, memory, and S3, refusing keys that climb out, with presigned URLs.",
       "feature": "storage",
       "readme": "crates/axa-storage-with-apache-arrow-and-aws/README.md"
     },
     {
       "name": "axa-webhooks",
-      "version": "0.1.2",
+      "version": "0.1.3",
       "description": "Standard Webhooks signing and verifying, with HMAC-SHA256 and Ed25519 keys, for Axum services.",
       "feature": "webhooks",
       "readme": "crates/axa-webhooks/README.md"
     },
     {
       "name": "axa-paseto-auth",
-      "version": "0.7.3",
+      "version": "0.7.4",
       "description": "PASETO bearer authentication and ABAC enforcement for Axum services.",
       "feature": "paseto",
       "readme": "crates/axa-paseto-auth/README.md"
@@ -506,35 +507,35 @@
     },
     {
       "name": "axa-redis-cache",
-      "version": "0.3.0",
+      "version": "0.3.1",
       "description": "A Redis cache with mandatory expiry for Axum services.",
       "feature": "redis",
       "readme": "crates/axa-redis-cache/README.md"
     },
     {
       "name": "axa-postgres-seaorm",
-      "version": "0.4.1",
+      "version": "0.4.2",
       "description": "SeaORM on PostgreSQL: connections, migrations, schema helpers, and test resets for Axum services, with an easy path from Loco.",
       "feature": "postgres-seaorm",
       "readme": "crates/axa-postgres-seaorm/README.md"
     },
     {
       "name": "axa-web-session",
-      "version": "0.3.2",
+      "version": "0.3.3",
       "description": "Web sessions for Axum services over axum_session, with safe defaults.",
       "feature": "session",
       "readme": "crates/axa-web-session/README.md"
     },
     {
       "name": "axa-postgres-sqlx",
-      "version": "0.2.1",
+      "version": "0.2.2",
       "description": "PostgreSQL pooling, migrations, and test resets over sqlx for Axum services.",
       "feature": "postgres-sqlx",
       "readme": "crates/axa-postgres-sqlx/README.md"
     },
     {
       "name": "axa-test",
-      "version": "0.15.1",
+      "version": "0.16.0",
       "description": "Request-level test helpers for Axa services, built on axum-test, with boots from given settings, one test in a process of its own, captured logs, the memory mailer's outbox behind its `mail` feature, and a Postgres database per test behind its `postgres-sqlx` feature.",
       "feature": null,
       "readme": "crates/axa-test/README.md"
@@ -548,70 +549,70 @@
     },
     {
       "name": "axa-minijinja-templates",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "description": "MiniJinja templates with safe escaping, strict undefined values, and generic errors for Axum services.",
       "feature": "minijinja",
       "readme": "crates/axa-minijinja-templates/README.md"
     },
     {
       "name": "axa-tracing",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "description": "Redaction, request tracking, and asynchronous diagnostics over tracing for Axum services.",
       "feature": "tracing",
       "readme": "crates/axa-tracing/README.md"
     },
     {
       "name": "axa-idempotency-key",
-      "version": "0.3.0",
+      "version": "0.3.1",
       "description": "Idempotency-Key handling over Postgres for Axum services.",
       "feature": "idempotency",
       "readme": "crates/axa-idempotency-key/README.md"
     },
     {
       "name": "axa-request-rate-limit",
-      "version": "0.3.4",
+      "version": "0.3.5",
       "description": "In-process request limits, per client or per key, and failed-login lockout for Axum services.",
       "feature": "ratelimit",
       "readme": "crates/axa-request-rate-limit/README.md"
     },
     {
       "name": "axa-accepts-version-negotiation",
-      "version": "0.3.0",
+      "version": "0.3.1",
       "description": "Header-based API version negotiation for Axum services.",
       "feature": "versioning",
       "readme": "crates/axa-accepts-version-negotiation/README.md"
     },
     {
       "name": "axa-mysql-sqlx",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "description": "MySQL pooling, migrations, and test resets over sqlx for Axum services.",
       "feature": "mysql-sqlx",
       "readme": "crates/axa-mysql-sqlx/README.md"
     },
     {
       "name": "axa-mysql-seaorm",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "description": "SeaORM connections, migrations, schema helpers, and test resets for Axum services on MySQL.",
       "feature": "mysql-seaorm",
       "readme": "crates/axa-mysql-seaorm/README.md"
     },
     {
       "name": "axa-mysql-diesel",
-      "version": "0.3.1",
+      "version": "0.3.2",
       "description": "Diesel pooling, migrations, and test resets for Axum services on MySQL, with no C client library.",
       "feature": "mysql-diesel",
       "readme": "crates/axa-mysql-diesel/README.md"
     },
     {
       "name": "axa-mysql-toasty",
-      "version": "0.3.0",
+      "version": "0.3.1",
       "description": "Toasty connections, migrations, and test resets for Axum services, on MySQL.",
       "feature": "mysql-toasty",
       "readme": "crates/axa-mysql-toasty/README.md"
     },
     {
       "name": "axa-mssql",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "description": "SQL Server pooling, migrations, and test resets for Axum services, over the pure-Rust mssql driver.",
       "feature": "mssql",
       "readme": "crates/axa-mssql/README.md"
