@@ -469,6 +469,22 @@ mod tests {
         assert!(ctx.shared_store.get::<u8>().is_none());
     }
 
+    #[test]
+    fn a_pool_that_does_not_say_otherwise_has_a_database() {
+        use super::PingDb;
+
+        #[derive(Clone)]
+        struct Pool;
+
+        impl PingDb for Pool {
+            fn ping(&self) -> impl std::future::Future<Output = crate::Result<()>> + Send {
+                std::future::ready(Ok(()))
+            }
+        }
+
+        assert!(Pool.has_database());
+    }
+
     #[tokio::test]
     async fn ping_db_covers_unit_and_enabled_pool_types() {
         use super::PingDb;

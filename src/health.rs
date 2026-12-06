@@ -856,6 +856,27 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn no_reuse_asks_again_even_within_the_same_instant() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let checks = Checks::new()
+            .reuse_for(Duration::ZERO)
+            .add("counted", move || {
+                seen.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<(), String>(()) }
+            });
+        // The paused clock does not move, so an answer is exactly as old as it was made.
+        assert!(checks.answer(Vec::new()).await.ok);
+        assert!(checks.answer(Vec::new()).await.ok);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
     #[tokio::test]
     async fn concurrent_readiness_callers_reuse_the_completed_round() {
         let checks = Checks::new()

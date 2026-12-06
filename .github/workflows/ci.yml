@@ -760,9 +760,12 @@ jobs:
         with:
           tool: cargo-mutants
       # The branch's own lines only, and none that need a database server.
+      # A branch of more than about 100 mutants does not finish in the hour, so it is
+      # skipped with a warning: run `bin/mutants-diff` by hand, in shards if need be.
       - run: bin/mutants-diff "origin/$BASE_REF"
         env:
           BASE_REF: ${{ github.base_ref }}
+          MUTANTS_MAX: "100"
 
   supply-chain:
     name: supply chain (advisories, licences, sources)
