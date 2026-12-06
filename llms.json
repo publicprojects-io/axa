@@ -374,7 +374,7 @@
     {
       "name": "axa-postgres-diesel",
       "version": "0.4.1",
-      "description": "Diesel on PostgreSQL: pooling, migrations, and test resets for Axum services, in pure Rust.",
+      "description": "Diesel on PostgreSQL: pooling, migrations, and test resets for Axum services, with no C client library.",
       "feature": "postgres-diesel",
       "readme": "crates/axa-postgres-diesel/README.md"
     },
@@ -415,7 +415,7 @@
     },
     {
       "name": "axa-transactional-outbox",
-      "version": "0.4.1",
+      "version": "0.5.0",
       "description": "A transactional outbox and relay on Postgres for Axum services, that keeps a record of what it delivered and refused.",
       "feature": "outbox",
       "readme": "crates/axa-transactional-outbox/README.md"
@@ -598,7 +598,7 @@
     {
       "name": "axa-mysql-diesel",
       "version": "0.3.1",
-      "description": "Diesel pooling, migrations, and test resets for Axum services on MySQL, in pure Rust.",
+      "description": "Diesel pooling, migrations, and test resets for Axum services on MySQL, with no C client library.",
       "feature": "mysql-diesel",
       "readme": "crates/axa-mysql-diesel/README.md"
     },
