@@ -631,3 +631,71 @@ async fn unsigned_store_cookie_cannot_force_session_persistence() {
         "unsigned store=true must not persist any session"
     );
 }
+
+#[tokio::test]
+async fn custom_persisted_session_and_dev_cookie_survive_renew_without_leaking() {
+    use axa_web_session::persist;
+
+    // 1) Opt-in production session persisted via `persist` + `renew()` keeps its data.
+    let options = production();
+    let store = memory_store(&options).await.unwrap();
+    let app = Router::new()
+        .route(
+            "/basket",
+            get(|session: Session<SessionNullPool>| async move {
+                persist(&session);
+                session.set("item", "tea");
+                session.renew();
+                "ok"
+            }),
+        )
+        .route(
+            "/basket/read",
+            get(|session: Session<SessionNullPool>| async move {
+                session.get::<String>("item").unwrap_or_else(String::new)
+            }),
+        )
+        .layer(layer(store.clone(), &options));
+    let mut browser = Browser::new();
+    assert_eq!(browser.get(&app, "/basket").await, "ok");
+    assert!(
+        !browser.cookies.is_empty(),
+        "persisted session must set cookie"
+    );
+    assert_eq!(browser.get(&app, "/basket/read").await, "tea");
+
+    // 2) Development cookie (`set_store(true)` + `renew()`) keeps its data across requests,
+    // while bare `store=true` with no session cookie still cannot persist.
+    let dev = SessionOptions::development();
+    let dev_store = memory_store(&dev).await.unwrap();
+    let dev_app = Router::new()
+        .route(
+            "/basket",
+            get(|session: Session<SessionNullPool>| async move {
+                session.set_store(true);
+                session.set("item", "coffee");
+                session.renew();
+                "ok"
+            }),
+        )
+        .route(
+            "/basket/read",
+            get(|session: Session<SessionNullPool>| async move {
+                session.get::<String>("item").unwrap_or_else(String::new)
+            }),
+        )
+        .layer(layer(dev_store, &dev));
+    let mut dev_browser = Browser::new();
+    assert_eq!(dev_browser.get(&dev_app, "/basket").await, "ok");
+    assert_eq!(dev_browser.get(&dev_app, "/basket/read").await, "coffee");
+    let anon_store_cookie = Request::builder()
+        .uri("/basket/read")
+        .header(header::COOKIE, "store=true")
+        .body(Body::empty())
+        .unwrap();
+    let res = dev_app.oneshot(anon_store_cookie).await.unwrap();
+    for cookie in res.headers().get_all(header::SET_COOKIE) {
+        let cookie = cookie.to_str().unwrap();
+        assert!(cookie.contains("Max-Age=0"), "got {cookie:?}");
+    }
+}

@@ -73,7 +73,8 @@ make test-fast
 ### Changing a published crate's public API
 
 CI's `semver` job compares each published crate that a push or pull request changed,
-and `axa` beside it, with its last release on crates.io. `make semver` checks every
+and `axa` beside it, with its last release on crates.io across 3 parallel shards
+(`bin/semver --shard K/N`). `make semver` checks every
 crate, and `bin/semver BASE` the ones changed since a commit; both need
 `cargo install cargo-semver-checks`. Where a crate's
 version is still the published one and its API changed in a way that needs a new
@@ -94,11 +95,11 @@ and the S3 tests an S3-compatible endpoint with a bucket.
 Use the provided Podman Compose configuration:
 
 ```sh
-# Start the containers, then make the `axa_test` database in each server
+# Start the containers, then make the `axa_test` database and bucket in each server
 make up
 make test-databases
 
-# Run database tests (the URLs are in the Makefile)
+# Run all workspace database, Redis, and S3 tests via bin/test-ignored
 make test-ignored
 ```
 
@@ -127,13 +128,15 @@ AXA_TEST_S3_URL=http://axatest:axatestsecret@localhost:9000/axa-test \
   file names, `If-Match`, and webhook headers. A crash leaves its input in
   `fuzz/artifacts/`; turn it into a test before fixing it.
 - **Coverage**: `make coverage` runs `cargo llvm-cov` through [`bin/llvm-cov`](bin/llvm-cov), with
-  `cargo install cargo-llvm-cov` first; the script names the reports and the directory
-  they go to. Its two sections, every feature and then `axa`
+  `cargo install cargo-llvm-cov` first; it measures both `-p axa` and all 40 workspace
+  packages in [`docs/coverage/llvm-cov.json`](docs/coverage/llvm-cov.json) (HTML and
+  `lcov.info` stay untracked locally). Its two sections, every feature and then `axa`
   with no database, are merged into one report. It covers the tests that need no
   server; add `--include-ignored --test-threads=1` with the database and S3 URLs set
   to include the rest, as CI runs them. `bin/test-coverage` does the same and commits the
-  report in [`docs/coverage/`](docs/coverage/). CI's coverage job runs the tests that
-  need no server and fails when the merged report measures under 52% of lines.
+  summary in [`docs/coverage/llvm-cov.json`](docs/coverage/llvm-cov.json). CI's coverage
+  job runs with `SUMMARY_ONLY=1` and checks both the `-p axa` floor (`FAIL_UNDER=95`)
+  and the workspace-wide floor (`WORKSPACE_FAIL_UNDER=84`).
   No one run shows the real figure, as the server tests, the no-database section, and
   the rest each cover what the others cannot. Run each into its own output directory, and
   give every `lcov.info` to `bin/coverage-union`, which counts a line covered when any

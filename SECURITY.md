@@ -33,6 +33,6 @@ under [`crates/`](crates/). A flaw in a dependency, such as Axum, sqlx, or rustl
 to that project, but tell us too if Axa uses the dependency in a way that makes it
 reachable, or if a setting Axa chooses makes it worse.
 
-Some risks are known and stated where they apply, such as the
-[`libsqlite3-sys` advisory](crates/axa-sqlite-job-queue/README.md#security-advisory)
+Some risks are known and stated where they apply, such as the historical
+[`libsqlite3-sys` advisory note](crates/axa-sqlite-job-queue/README.md#security-advisory)
 for the SQLite crates, and the advisories `deny.toml` ignores, each with its reason.

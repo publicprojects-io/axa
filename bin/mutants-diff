@@ -25,7 +25,15 @@ if [ ! -s "$diff" ]; then
   echo "no Rust changed since $base"
   exit 0
 fi
-cargo mutants --in-diff "$diff" --list > "$out/mutants.txt"
+feature_flag="--all-features"
+profile_flag="--profile=mutants"
+for arg in ${1+"$@"}; do
+  case "$arg" in
+    --features|--features=*|-F|-F*|--no-default-features|--all-features) feature_flag="" ;;
+    --profile|--profile=*) profile_flag="" ;;
+  esac
+done
+cargo mutants --in-diff "$diff" ${feature_flag:+"$feature_flag"} --list > "$out/mutants.txt"
 count=$(wc -l < "$out/mutants.txt" | tr -d ' ')
 if [ "$count" -eq 0 ]; then
   if grep -q '^+[^+]' "$diff"; then
@@ -42,4 +50,4 @@ if [ -n "${MUTANTS_MAX:-}" ] && [ "$count" -gt "$MUTANTS_MAX" ]; then
   echo "::warning title=mutation test skipped::$count mutants is over MUTANTS_MAX=$MUTANTS_MAX, so none were tested. Run bin/mutants-diff $base by hand, with --shard k/n to split it."
   exit 0
 fi
-cargo mutants --in-diff "$diff" --output "$out" "$@"
+cargo mutants --in-diff "$diff" --output "$out" ${feature_flag:+"$feature_flag"} ${profile_flag:+"$profile_flag"} ${1+"$@"}

@@ -603,8 +603,9 @@ where
         let body = Bytes::from_request(request, state)
             .await
             .map_err(|rejection| {
+                let too_large = has_length_limit_source(&rejection);
                 let response = rejection.into_response();
-                if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                if too_large || response.status() == StatusCode::PAYLOAD_TOO_LARGE {
                     Problem::new(StatusCode::PAYLOAD_TOO_LARGE)
                         .with_detail("the webhook body is too large")
                         .with_extension("code", "webhook_body_too_large".into())
@@ -618,6 +619,19 @@ where
             .map_err(IntoResponse::into_response)?;
         Ok(Self { delivery, body })
     }
+}
+
+/// Whether `error` or any error in its source chain reports `http_body_util::LengthLimitError`,
+/// which decompression layers may re-wrap into a `400` body buffering failure.
+fn has_length_limit_source(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if err.to_string() == "length limit exceeded" {
+            return true;
+        }
+        current = err.source();
+    }
+    false
 }
 
 #[cfg(test)]

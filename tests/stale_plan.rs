@@ -50,11 +50,14 @@ async fn a_stale_plan_is_a_503_to_try_again() {
         .execute(&pool)
         .await
         .unwrap();
+    // sqlx 0.9.1+ retries outside a transaction automatically; inside one, Postgres aborts and reports 0A000.
+    let mut tx = pool.begin().await.unwrap();
     let error: Error = sqlx::query(select)
-        .fetch_all(&pool)
+        .fetch_all(&mut *tx)
         .await
         .unwrap_err()
         .into();
+    tx.rollback().await.unwrap();
 
     assert_try_again(error);
     // And the next attempt, on a fresh connection, works.
@@ -71,7 +74,7 @@ async fn a_stale_plan_is_a_503_to_try_again() {
 async fn a_stale_plan_through_seaorm_is_a_503_to_try_again() {
     use axa::postgres_seaorm::{
         PoolConfig, connect,
-        sea_orm::{ConnectionTrait, DbBackend, Statement},
+        sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionTrait},
     };
     let mut config = PoolConfig::new(url());
     config.min_connections = 0;
@@ -94,7 +97,9 @@ async fn a_stale_plan_through_seaorm_is_a_503_to_try_again() {
     db.execute_unprepared("ALTER TABLE axa_stale_plan_seaorm ALTER COLUMN x TYPE TEXT")
         .await
         .unwrap();
-    let error: Error = db.query_all_raw(select()).await.unwrap_err().into();
+    let tx = db.begin().await.unwrap();
+    let error: Error = tx.query_all_raw(select()).await.unwrap_err().into();
+    tx.rollback().await.unwrap();
 
     assert_try_again(error);
     db.query_all_raw(select()).await.unwrap();

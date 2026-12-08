@@ -47,7 +47,6 @@ use toasty_core::{
     schema::{
         Schema,
         db::{AppliedMigration, Migration},
-        diff,
     },
     stmt::{Type, Value},
 };
@@ -329,10 +328,6 @@ impl Driver for Retiring {
 
     fn max_connections(&self) -> Option<usize> {
         self.0.max_connections()
-    }
-
-    fn generate_migration(&self, schema_diff: &diff::Schema<'_>) -> Migration {
-        self.0.generate_migration(schema_diff)
     }
 
     fn reset_db<'a, 'c>(&'a self) -> Boxed<'c, ()>

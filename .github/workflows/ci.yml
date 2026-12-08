@@ -193,7 +193,7 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Runs the tests that need no server, across every test binary at once.
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest
 
@@ -235,7 +235,7 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Runs the tests that need no server, across every test binary at once.
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest
 
@@ -329,8 +329,7 @@ jobs:
       - name: Postgres tests, job queue
         env:
           AXA_TEST_DB_URL: postgres://axa:axa@localhost:5432/axa_test
-        run: |
-          cargo test -p axa-postgres-job-queue -- --ignored --test-threads=1
+        run: bin/test-ignored postgres-job-queue
 
   postgres-outbox:
     name: Postgres tests, outbox
@@ -368,9 +367,7 @@ jobs:
       - name: Postgres tests, outbox
         env:
           AXA_TEST_DB_URL: postgres://axa:axa@localhost:5432/axa_test
-        run: |
-          cargo test --features outbox --test outbox_shutdown -- --ignored
-          cargo test -p axa-transactional-outbox --all-features -- --ignored --test-threads=1
+        run: bin/test-ignored postgres-outbox
 
   postgres:
     name: Postgres tests, the rest (and shared rate limits with Redis)
@@ -417,25 +414,13 @@ jobs:
       - name: Postgres tests
         env:
           AXA_TEST_DB_URL: postgres://axa:axa@localhost:5432/axa_test
-        run: |
-          cargo test --features queue -- --ignored
-          cargo test --all-features --test main -- --ignored --test-threads=1 constraint_errors::
-          cargo test --features postgres-sqlx --test main -- --ignored row_security::
-          cargo test --all-features --test main -- --ignored --test-threads=1 stale_plan::
-          cargo test -p axa-test --features postgres-sqlx -- --ignored
-          cargo test -p axa-postgres-sqlx -- --ignored --test-threads=1
-          cargo test -p axa-postgres-seaorm -- --ignored --test-threads=1
-          cargo test -p axa-postgres-diesel -- --ignored --test-threads=1
-          cargo test -p axa-postgres-toasty -- --ignored --test-threads=1
-          cargo test -p axa-web-session --all-features -- --ignored --test-threads=1
-          cargo test -p axa-idempotency-key -- --ignored --test-threads=1
-          cargo test --features idempotency --test main -- --ignored --test-threads=1 idempotency::
+        run: bin/test-ignored postgres
 
       - name: Shared rate limits across replicas
         env:
           AXA_TEST_DB_URL: postgres://axa:axa@localhost:5432/axa_test
           AXA_TEST_REDIS_URL: redis://localhost:6379
-        run: cargo test -p axa-request-rate-limit --all-features --test shared -- --ignored --test-threads=1
+        run: bin/test-ignored shared-rate-limit
 
   mysql:
     name: MySQL tests
@@ -479,12 +464,7 @@ jobs:
         # this is set. A service's migration runs as such a role instead.
         run: |
           mysql -h127.0.0.1 -P3307 -uroot -paxa -e "SET GLOBAL log_bin_trust_function_creators = 1"
-          cargo test -p axa-mysql-job-queue -- --ignored --test-threads=1
-          cargo test -p axa-mysql-sqlx -- --ignored --test-threads=1
-          cargo test -p axa-mysql-seaorm -- --ignored --test-threads=1
-          cargo test -p axa-mysql-diesel -- --ignored --test-threads=1
-          cargo test -p axa-mysql-toasty -- --ignored --test-threads=1
-          cargo test --features mysql-sqlx,mysql-toasty --test main -- --ignored --test-threads=1 other_databases::
+          bin/test-ignored mysql
 
   sqlserver:
     name: SQL Server tests
@@ -526,8 +506,7 @@ jobs:
         # their own rather than `master`.
         run: |
           docker exec "$MSSQL_CONTAINER" /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Axa_test_2026x -b -Q "CREATE DATABASE axa_test"
-          cargo test -p axa-mssql -- --ignored --test-threads=1
-          cargo test --features mssql --test main -- --ignored broken_sql_server
+          bin/test-ignored sqlserver
 
   redis-s3:
     name: Redis and S3 tests
@@ -569,7 +548,7 @@ jobs:
       - name: Redis tests
         env:
           AXA_TEST_REDIS_URL: redis://localhost:6379
-        run: cargo test -p axa-redis-cache -- --ignored
+        run: bin/test-ignored redis
 
       # STO-3 and STO-5 against a real endpoint, in a bucket of its own, each run under a
       # unique prefix. The service has no health command, so wait for it to answer.
@@ -579,7 +558,7 @@ jobs:
         run: |
           for _ in $(seq 30); do curl -s -o /dev/null http://localhost:9000/ && break; sleep 2; done
           curl -sf --aws-sigv4 "aws:amz:us-east-1:s3" --user axatest:axatestsecret -X PUT http://localhost:9000/axa-test
-          cargo test -p axa-storage-with-apache-arrow-and-aws --test storage -- --ignored
+          bin/test-ignored s3
 
   # A change to a published crate's public API needs a new version first. This compares
   # each crate changed by the push or the pull request with its last release on crates.io,
@@ -592,13 +571,18 @@ jobs:
   # reviewer's to catch. A crate bumped past its release is not checked: the bump is the
   # signal. See bin/semver for the crates it leaves out.
   semver:
-    name: semver (public API of the changed crates against their last release)
+    name: semver (shard ${{ matrix.shard }})
     runs-on: ubuntu-latest
-    # A release, which bumps every crate, takes about 35 minutes.
-    timeout-minutes: 60
+    # A release, which bumps every crate, takes about 35 minutes unsharded; 3 shards finish faster.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/3", "2/3", "3/3"]
     env:
       CARGO_TERM_COLOR: always
       RUSTUP_TOOLCHAIN: "1.98"
+      SHARD: ${{ matrix.shard }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -609,7 +593,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-semver-checks
 
@@ -618,7 +602,7 @@ jobs:
           # The base of a pull request, or the commit a push moved the branch from. A new
           # branch has an all-zero one, which is not in the clone, so every crate is checked.
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: bin/semver "$BASE"
+        run: bin/semver --shard "$SHARD" "$BASE"
 
   # One result for the required-status rule, as the single `check` job was before.
   check:
@@ -736,13 +720,15 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-llvm-cov
-      # The floor holds the merged report of bin/llvm-cov's two sections. Raised after
-      # moving live-DB integration tests to `tests/` and adding offline unit tests (99.01%
-      # line coverage measured locally with no database servers).
-      - run: FAIL_UNDER=95 bin/llvm-cov
+      # The floor holds both `-p axa` and all 40 workspace packages in SUMMARY_ONLY mode.
+      - env:
+          FAIL_UNDER: "95"
+          WORKSPACE_FAIL_UNDER: "84"
+          SUMMARY_ONLY: "1"
+        run: bin/llvm-cov
 
   mutants:
     name: mutation test of the changed lines (cargo-mutants)
@@ -757,7 +743,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-mutants
       # The branch's own lines only, and none that need a database server.
@@ -782,7 +768,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-audit,cargo-deny
       - run: cargo audit
@@ -796,7 +782,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: zizmor
       - run: zizmor --offline .github

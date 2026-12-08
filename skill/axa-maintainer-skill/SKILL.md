@@ -155,13 +155,17 @@ reach a copy, so check both ways, including `axa-paseto-auth`, which shares its 
 
 The repository is a Cargo workspace (`members = ["crates/*"]`, 39 `axa-*` crates plus the
 root `axa` crate; current version 0.25.0). `make check` runs fmt, lint, test and doc;
-`make test-fast` uses nextest; `make test-ignored` and `make test-databases` run the
-`#[ignore]` suites against podman-composed services (`podman-compose.yml`, never
-Docker Desktop); `make semver`, `make audit`, `make supply-chain`, `make mutants`,
-`make coverage` (cargo-llvm-cov, via `bin/llvm-cov`) and `make ci-minimum-supported-rust-version`
-cover the rest, and `just` has equivalent recipes. Open work is in `plan.md`, `tasks.md`
-(T-numbered) and `ROADMAP.md`. The `axa-sqlite-*` crates are held out of the published
-`axa` for RUSTSEC-2026-0459.
+`make test-fast` uses nextest; `make test-ignored` (via [`bin/test-ignored`](../../bin/test-ignored),
+taking `SUITE=<name>`) and `make test-databases` run the `#[ignore]` suites against
+podman-composed services (`podman-compose.yml`, never Docker Desktop); `make semver` (via
+[`bin/semver`](../../bin/semver), supporting `--shard K/N`), `make audit`,
+`make supply-chain`, `make mutants`, `make coverage` (cargo-llvm-cov, via
+[`bin/llvm-cov`](../../bin/llvm-cov), supporting `--summary-only`, `--json-only`, and
+`--workspace-fail-under`), and `make ci-minimum-supported-rust-version` cover the rest, and
+`just` has equivalent recipes. Open work is in `plan.md`, `tasks.md`
+(T-numbered) and `ROADMAP.md`. The `axa-sqlite-*` adapter crates remain unpublished on
+crates.io until their initial release (`RUSTSEC-2026-0459` is retired via `sqlx` `0.9.1`
+and `libsqlite3-sys` `0.40`).
 
 ## Dependencies
 

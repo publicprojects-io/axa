@@ -203,8 +203,15 @@ async fn shape_refusals(request: Request, next: Next) -> Response {
              a Result"
         );
     }
+    replace_refusal(response, status)
+}
+
+/// Replace `response` with the canonical problem document for `status`, clearing stale
+/// body metadata headers while keeping non-body headers such as `allow` and `retry-after`.
+fn replace_refusal(response: Response, status: StatusCode) -> Response {
     let (mut parts, _) = response.into_parts();
     let (problem, body) = crate::error::refusal_response(status).into_parts();
+    parts.status = problem.status;
     parts.headers.remove(header::CONTENT_ENCODING);
     parts.headers.remove(header::CONTENT_LENGTH);
     parts.headers.extend(problem.headers);
@@ -279,10 +286,10 @@ async fn limit_wire_body(State(bytes): State<usize>, request: Request, next: Nex
     } else {
         body
     };
-    let mut response = next.run(Request::from_parts(parts, body)).await;
+    let response = next.run(Request::from_parts(parts, body)).await;
     if response.status() == StatusCode::BAD_REQUEST && limit.tripped.load(Ordering::SeqCst) {
         // `RequestDecompressionLayer` turns an exceeded wire-body `LengthLimitError` into `400`.
-        *response.status_mut() = StatusCode::PAYLOAD_TOO_LARGE;
+        return replace_refusal(response, StatusCode::PAYLOAD_TOO_LARGE);
     }
     response
 }
@@ -1620,7 +1627,90 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(problem["status"], 413_i32, "{problem}");
+            assert_eq!(problem["code"], "payload_too_large", "{problem}");
         }
+    }
+
+    #[tokio::test]
+    async fn compressed_oversized_extractors_return_413_problem_bodies() {
+        #[derive(serde::Deserialize)]
+        struct Item {
+            #[expect(dead_code, reason = "deserialized by extractor only")]
+            name: String,
+        }
+        let router = Router::new()
+            .route(
+                "/json",
+                body_limit(
+                    axum::routing::post(|_: axum::Json<Item>| async { StatusCode::OK }),
+                    16,
+                ),
+            )
+            .route(
+                "/form",
+                body_limit(
+                    axum::routing::post(|_: axum::Form<Item>| async { StatusCode::OK }),
+                    16,
+                ),
+            );
+        let app = apply(router, &config()).unwrap();
+
+        for (path, content_type) in [
+            ("/json", "application/json"),
+            ("/form", "application/x-www-form-urlencoded"),
+        ] {
+            let request = http::Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(header::CONTENT_ENCODING, "gzip")
+                .header(header::CONTENT_TYPE, content_type)
+                .body(Body::from(GZIP_BOMB.to_vec()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(problem["status"], 413_i32, "{problem}");
+            assert_eq!(problem["code"], "payload_too_large", "{problem}");
+        }
+    }
+
+    #[cfg(feature = "webhooks")]
+    #[tokio::test]
+    async fn compressed_oversized_webhook_keeps_webhook_body_too_large_code() {
+        let key: crate::webhooks::SigningKey =
+            "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw".parse().unwrap();
+        let verifier = crate::webhooks::Verifier::new(key.verifying_key());
+        let headers = crate::webhooks::Signer::new(key)
+            .headers_now("msg_wire_limit", &GZIP_BOMB)
+            .unwrap();
+        let router = Router::new()
+            .route(
+                "/hook",
+                body_limit(
+                    axum::routing::post(|_: crate::webhooks::Verified| async { StatusCode::OK }),
+                    16,
+                ),
+            )
+            .with_state(verifier);
+        let app = apply(router, &config()).unwrap();
+        let mut request = encoded("/hook", "gzip", &GZIP_BOMB);
+        request.headers_mut().extend(headers);
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(problem["status"], 413_i32, "{problem}");
+        assert_eq!(problem["code"], "webhook_body_too_large", "{problem}");
     }
 
     #[tokio::test]

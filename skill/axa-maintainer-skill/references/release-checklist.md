@@ -58,20 +58,16 @@ one of them, as the `queue` feature needs it. `axa-problem` goes before `axa-ide
 depend on it. No other subcrate depends on another, so the rest can go in any order.
 `axa-test` is the one crate that depends on `axa`, so it publishes after `axa`.
 
-The SQLite crates are held: `axa-sqlite-sqlx`, `axa-sqlite-seaorm`, and
-`axa-sqlite-diesel`. Do not publish them until sqlx releases the raised cap on
-`libsqlite3-sys` (sqlx PR #4502), `cargo update -p libsqlite3-sys` brings in 0.39 or
-later, and the RUSTSEC-2026-0459 ignore in `.cargo/audit.toml` is gone.
-`axa-sqlite-job-queue` 0.2.0 was published on 2026-11-17 with the advisory open, by the
-maintainer's choice, and its README says so. Its later releases may go out the same way,
-as long as that README section stays until the fix is in.
-
-crates.io refuses a crate whose dependencies, optional ones too, are not published, so
-`axa` cannot be published while its `sqlite-*` features name a held crate. Until the SQLite
-crates go out, publish `axa` from the tagged commit with those features and their
-dependencies taken out of its `Cargo.toml` in the working tree only, with
-`cargo publish -p axa --allow-dirty`, then restore the file. The commit keeps them, so CI
-and the repository still build them, and the CHANGELOG says the published crate lacks them.
+Until the SQLite adapter crates (`axa-sqlite-sqlx`, `axa-sqlite-seaorm`, and
+`axa-sqlite-diesel`) are published for the first time (`RUSTSEC-2026-0459` was retired
+in the workspace once `toasty` `0.12` unlocked `sqlx` `0.9.1` and `libsqlite3-sys`
+`0.40`), keep `axa-sqlite-job-queue`'s README advisory note current for `0.2.0`–`0.3.1`
+and `0.9.1+`. If the SQLite adapter crates are not yet being published in this release,
+keep them out of the published `axa` by publishing from the tagged commit with the
+`sqlite-*` features and their dependencies removed from the root `Cargo.toml` in the
+working tree only (`cargo publish -p axa --allow-dirty`), then restore `Cargo.toml`
+and document that in the CHANGELOG. If publishing them for the first time, remember to
+take them out of `unpublished` in `bin/semver` after they are live on crates.io.
 
 `axa-pagination` and `axa-offset-pagination` are retired, as Axa 0.9 removed offset
 paging. Never publish either again.

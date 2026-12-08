@@ -34,14 +34,15 @@ test-fast:
 MSSQL_URL = server=tcp:localhost,1434;user=sa;password=Axa_test_2026x;database=axa_test;TrustServerCertificate=true
 
 # Run ignored tests (requires `make up` and `make test-databases`), one at a time, as CI
-# runs them: tests that share a database would collide.
+# runs them: tests that share a database would collide. Pass `SUITE=<name>` to run one.
+SUITE ?= all
 test-ignored:
 	AXA_TEST_DB_URL=postgres://axa:axa@localhost:5432/axa_test \
 	AXA_TEST_MYSQL_URL=mysql://axa:axa@localhost:3307/axa_test \
 	AXA_TEST_REDIS_URL=redis://localhost:6379 \
+	AXA_TEST_S3_URL=http://axatest:axatestsecret@localhost:9000/axa-test \
 	AXA_TEST_MSSQL_URL='$(MSSQL_URL)' \
-	cargo test --all-features -- --ignored --test-threads=1
-	AXA_TEST_MSSQL_URL='$(MSSQL_URL)' cargo test -p axa-mssql -- --ignored --test-threads=1
+	bin/test-ignored $(SUITE)
 
 # Make the `axa_test` database in each server `make up` starts, if it is not there.
 test-databases:
@@ -49,6 +50,7 @@ test-databases:
 	  podman exec axa-postgres psql -U axa -d axa_development -c "CREATE DATABASE axa_test"
 	podman exec axa-mysql mysql -uroot -paxa -e "CREATE DATABASE IF NOT EXISTS axa_test; GRANT ALL ON axa_test.* TO 'axa'@'%'"
 	podman exec axa-mssql /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Axa_test_2026x -b -Q "IF DB_ID('axa_test') IS NULL CREATE DATABASE axa_test"
+	curl -sf --aws-sigv4 "aws:amz:us-east-1:s3" --user axatest:axatestsecret -X PUT http://localhost:9000/axa-test || true
 
 # The public API of every published crate against its last release on crates.io
 # (cargo install cargo-semver-checks). CI checks only the crates a change touches: run

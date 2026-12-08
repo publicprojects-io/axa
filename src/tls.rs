@@ -14,9 +14,11 @@
 //!
 //! # Post-quantum key exchange
 //!
-//! A TLS 1.3 connection offers the hybrid group `X25519MLKEM768`. With the
-//! `post-quantum-cryptography` feature it prefers it, offering it first, and still
-//! accepts the classical groups, so an old peer connects as before.
+//! A TLS 1.3 connection offers the hybrid group `X25519MLKEM768` alongside the
+//! classical groups, so an old peer connects as before. From `rustls` 0.23.48,
+//! aws-lc-rs offers `X25519MLKEM768` first by default; the
+//! `post-quantum-cryptography` feature also enables `rustls/prefer-post-quantum` so
+//! builds locked to an earlier `rustls` 0.23 release prefer it too.
 //!
 //! It does **not** reach SQL Server unless the connection string says `encrypt=strict`,
 //! as the driver otherwise offers TLS 1.2 alone. Nor does it change any signature,
@@ -104,7 +106,16 @@ mod tests {
             format!("{:?}", installed.kx_groups),
             format!("{:?}", ours.kx_groups)
         );
-        assert_eq!(negotiated_group(), "X25519");
+        let first = ours
+            .kx_groups
+            .first()
+            .expect("aws-lc-rs has default key-exchange groups");
+        let negotiated = negotiated_group();
+        assert_eq!(negotiated, format!("{:?}", first.name()));
+        assert!(
+            matches!(negotiated.as_str(), "X25519MLKEM768" | "X25519"),
+            "unexpected default group: {negotiated}"
+        );
     }
 
     #[cfg(feature = "post-quantum-cryptography")]

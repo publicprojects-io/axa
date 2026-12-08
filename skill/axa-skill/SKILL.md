@@ -71,7 +71,7 @@ read. It needs Rust 1.98 or newer, on edition 2024.
 | Toasty, before 1.0, with forward-only migrations. `AppContext::db` becomes a `toasty::Db` | `postgres-toasty` |
 | SQL Server: a pool, migrations, and test resets as `axa::mssql`, beside any database or none. It is not `AppContext::db` | `mssql` |
 | MySQL through sqlx, SeaORM, Diesel, or Toasty | `mysql-sqlx`, `mysql-seaorm`, `mysql-diesel`, `mysql-toasty` |
-| SQLite through sqlx, SeaORM, or Diesel (held from crates.io for RUSTSEC-2026-0459) | `sqlite-sqlx`, `sqlite-seaorm`, `sqlite-diesel` |
+| SQLite through sqlx, SeaORM, or Diesel (not yet published on crates.io; `RUSTSEC-2026-0459` retired on `sqlx` `0.9.1`) | `sqlite-sqlx`, `sqlite-seaorm`, `sqlite-diesel` |
 | Opaque API tokens kept as SHA-256 hashes, with scopes and expiry | `api-tokens` |
 | Zstd response compression and request decompression (builds C zstd) | `zstd` |
 | TLS that prefers the hybrid `X25519MLKEM768`. Not for SQL Server below `Encrypt=strict` | `post-quantum-cryptography` |
@@ -368,7 +368,8 @@ stops reading a response is dropped after `SEND_STALL_TIMEOUT_SECONDS`, 60 by de
   A worker without `perform_for` refuses a job with a tenant. On the engines directly,
   `NewJob::tenant(id)` and `Queue::handle_with_tenant`.
 - **Nothing runs jobs by itself.** A service needs `start --all` or a separate
-  `start --worker`. Call `queue::warn_if_unserved` at boot so a forgotten worker shows up.
+  `start --worker`. Call `queue::warn_if_unserved` (or `queue::warn_if_unserved_for` when
+  `AppContext<D>` names its own pool type) at boot so a forgotten worker shows up.
 - A job gets one attempt by default, because a retry repeats its work. Raise
   `max_attempts` only for jobs written to be repeated. Retries back off with jitter. A job
   told when to come back, such as by a `429`'s `Retry-After`, returns
@@ -410,7 +411,9 @@ stops reading a response is dropped after `SEND_STALL_TIMEOUT_SECONDS`, 60 by de
   `queue.cron::<_, W>("name", "0 2 * * *", &args)?` in UTC, in code, never config.
   Each due time is queued once across replicas, missed times come to one job, and a time
   is skipped while the last job runs. Schedule the `axa-idempotency-key` sweep this way. A
-  schedule removed from code is archived, and returns if put back.
+  schedule removed from code is archived, and returns if put back. A bounded cron pattern
+  whose final time has run commits that job and sets `ScheduleInfo::ended_at`, reactivating
+  if its pattern or interval changes.
 
 ## Idempotency keys
 

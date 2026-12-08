@@ -16,10 +16,7 @@ See the crate documentation for usage.
 
 ## Not yet published
 
-This crate is held back from crates.io. `libsqlite3-sys` 0.37, the version `sqlx`
-0.9 pins, has the advisory
-[RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html), and
-this crate will be published once `sqlx` releases with a fixed version.
+`RUSTSEC-2026-0459` is resolved on `sqlx` `0.9.1` and `libsqlite3-sys` `0.40`; this crate awaits its initial release on crates.io.
 
 ## License
 

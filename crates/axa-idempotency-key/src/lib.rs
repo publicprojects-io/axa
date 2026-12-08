@@ -134,7 +134,13 @@
 //! rather than its first write. [`setup`] does the same at boot, for a service whose
 //! database role may change the schema.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use axa_problem::Problem;
 use axum::{
@@ -595,7 +601,9 @@ impl Idempotency {
             .await;
         match renewed {
             Ok(result) if result.rows_affected() == 0 => {
-                tracing::error!("idempotency_claim_lost");
+                if !run.storing.load(Ordering::Acquire) {
+                    tracing::error!("idempotency_claim_lost");
+                }
                 false
             }
             Ok(_) => true,
@@ -610,11 +618,13 @@ impl Idempotency {
     async fn settle(&self, run: &Run, response: Response) -> Response {
         match outcome(&response, self.max_response_bytes) {
             Outcome::Release => {
+                run.storing.store(true, Ordering::Release);
                 self.release(run).await;
                 response
             }
             Outcome::Unkeepable(reason) => {
                 tracing::warn!(reason, "idempotency_answer_not_kept");
+                run.storing.store(true, Ordering::Release);
                 self.mark_not_kept(run).await;
                 response
             }
@@ -622,6 +632,7 @@ impl Idempotency {
                 let (parts, body) = response.into_parts();
                 let Ok(bytes) = to_bytes(body, self.max_response_bytes).await else {
                     // The handler may have done its work, so a retry must not repeat it.
+                    run.storing.store(true, Ordering::Release);
                     self.mark_not_kept(run).await;
                     return refuse(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -629,6 +640,7 @@ impl Idempotency {
                         None,
                     );
                 };
+                run.storing.store(true, Ordering::Release);
                 let kept = sqlx::query(FINISH)
                     .bind(&run.id.caller)
                     .bind(&run.id.key)
@@ -760,10 +772,18 @@ pub async fn idempotent(State(keys): State<Idempotency>, request: Request, next:
             return unavailable();
         }
     };
-    let run = Run { id, claim };
-    let work = next.run(Request::from_parts(parts, Body::from(bytes)));
-    let response = keys.hold(&run, work).await;
-    keys.settle(&run, response).await
+    let run = Run {
+        id,
+        claim,
+        storing: AtomicBool::new(false),
+    };
+    let work = async {
+        let response = next
+            .run(Request::from_parts(parts, Body::from(bytes)))
+            .await;
+        keys.settle(&run, response).await
+    };
+    keys.hold(&run, work).await
 }
 
 /// What identifies a request to the store.
@@ -777,6 +797,7 @@ struct Id {
 struct Run {
     id: Id,
     claim: Uuid,
+    storing: AtomicBool,
 }
 
 /// The result of trying for a key.
@@ -1433,5 +1454,30 @@ mod tests {
         assert_eq!(response.headers().get(header::LOCATION).unwrap(), "/ok");
         assert!(response.headers().get(header::SET_COOKIE).is_none());
         assert_eq!(response.headers().get(REPLAYED).unwrap(), "true");
+    }
+
+    #[tokio::test]
+    async fn hold_returns_settled_response_without_cancelling_before_settle() {
+        let pool = PgPool::connect_lazy("postgres://user:secret@localhost/none").unwrap();
+        let keys = Idempotency::new(pool, |_| None);
+        let run = Run {
+            id: Id {
+                caller: "ana".to_string(),
+                key: "k".to_string(),
+                fingerprint: "fp".to_string(),
+            },
+            claim: Uuid::new_v4(),
+            storing: AtomicBool::new(false),
+        };
+        let settled = AtomicBool::new(false);
+        let response = keys
+            .hold(&run, async {
+                tokio::task::yield_now().await;
+                settled.store(true, Ordering::Release);
+                StatusCode::OK.into_response()
+            })
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(settled.load(Ordering::Acquire));
     }
 }

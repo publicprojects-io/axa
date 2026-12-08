@@ -389,6 +389,10 @@ async fn a_stale_plan_retires_the_connection_and_the_next_attempt_works() {
     ] {
         sqlx::raw_sql(statement).execute(&pool).await.unwrap();
     }
+    let pid_before: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     let select = "SELECT * FROM stale_plan";
     sqlx::query(select).fetch_all(&pool).await.unwrap();
     sqlx::raw_sql("ALTER TABLE stale_plan ALTER COLUMN x TYPE TEXT")
@@ -396,11 +400,19 @@ async fn a_stale_plan_retires_the_connection_and_the_next_attempt_works() {
         .await
         .unwrap();
 
-    let error = sqlx::query(select).fetch_all(&pool).await.unwrap_err();
+    // sqlx 0.9.1+ retries outside a transaction automatically; inside one, Postgres aborts and reports 0A000.
+    let mut tx = pool.begin().await.unwrap();
+    let error = sqlx::query(select).fetch_all(&mut *tx).await.unwrap_err();
     assert!(is_stale_plan(&error), "{error:?}");
     assert!(note_stale_plan(&error));
+    tx.rollback().await.unwrap();
 
-    // The pool hands out a fresh connection, where the statement is prepared again.
+    // The pool retires the old connection on acquire and opens a fresh one, where the statement is prepared again.
+    let pid_after: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_ne!(pid_before, pid_after);
     let rows = sqlx::query(select).fetch_all(&pool).await.unwrap();
     let x: String = rows[0].get("x");
     assert_eq!(x, "1");

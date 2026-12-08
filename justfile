@@ -28,16 +28,15 @@ test:
 test-all:
     cargo test --workspace --all-features
 
-# Run database tests (requires podman-compose)
-test-db:
+# Run database tests (requires podman-compose); optionally pass one or more suite names
+test-db *SUITES:
     podman-compose -f podman-compose.yml up -d
     AXA_TEST_DB_URL=postgres://axa:axa@localhost:5432/axa_test \
       AXA_TEST_MYSQL_URL=mysql://axa:axa@localhost:3307/axa_test \
       AXA_TEST_REDIS_URL=redis://localhost:6379 \
+      AXA_TEST_S3_URL=http://axatest:axatestsecret@localhost:9000/axa-test \
       AXA_TEST_MSSQL_URL='server=tcp:localhost,1434;user=sa;password=Axa_test_2026x;database=axa_test;TrustServerCertificate=true' \
-      cargo test --all-features -- --ignored --test-threads=1
-    AXA_TEST_MSSQL_URL='server=tcp:localhost,1434;user=sa;password=Axa_test_2026x;database=axa_test;TrustServerCertificate=true' \
-      cargo test -p axa-mssql -- --ignored --test-threads=1
+      bin/test-ignored {{SUITES}}
 
 # Generate documentation
 doc:

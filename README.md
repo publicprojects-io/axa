@@ -69,10 +69,10 @@ store of its own turns on none of them: see
 [A service with its own store](help/a-service-with-its-own-store/index.md).
 
 MySQL takes TLS from the URL's `ssl-mode`, which production requires, in every MySQL
-crate alike. The SQLite crates build `libsqlite3-sys` 0.37, which has RUSTSEC-2026-0459,
-so `axa-sqlite-sqlx`, `axa-sqlite-seaorm`, and `axa-sqlite-diesel` are not published until
-sqlx raises its cap on it. `axa-sqlite-job-queue` is published, and its README says what
-the advisory exposes.
+crate alike. `sqlx` `0.9.1` raises the `libsqlite3-sys` cap to `0.40`, retiring
+`RUSTSEC-2026-0459`, while `axa-sqlite-sqlx`, `axa-sqlite-seaorm`, and
+`axa-sqlite-diesel` remain unpublished on crates.io until their initial release.
+`axa-sqlite-job-queue` is published, and its README carries the advisory note.
 
 Turn on one. With more than one, Postgres wins, then MySQL, then SQLite, and for each,
 sqlx, then SeaORM, Diesel, and Toasty.
@@ -98,7 +98,7 @@ sqlx, then SeaORM, Diesel, and Toasty.
 - [`axa-web-session`](crates/axa-web-session): web sessions over `axum_session`, signed and encrypted in production, with form tokens, and ended a week after sign-in however busy. Nothing is stored for a visitor until they sign in
 - [`axa-transactional-outbox`](crates/axa-transactional-outbox): a transactional outbox and relay on Postgres that keeps a record of what it delivered and refused, with the broker client left in the service. Brings in `axa-postgres-job-queue`
 - [`axa-cursor-pagination`](crates/axa-cursor-pagination): signed cursor pages with `Link: rel="next"` and no total, and `LIKE` escaping
-- `post-quantum-cryptography`: TLS key exchange that prefers the hybrid `X25519MLKEM768`. Off by default; without it the hybrid is still offered, second. It does not reach SQL Server below `Encrypt=strict`: see [the guide](help/post-quantum-cryptography/index.md)
+- `post-quantum-cryptography`: TLS key exchange that prefers the hybrid `X25519MLKEM768`. Off by default; `rustls` 0.23.48 and later prefer it on aws-lc-rs either way, while earlier `rustls` 0.23 locks offer it after `X25519` without the feature. It does not reach SQL Server below `Encrypt=strict`: see [the guide](help/post-quantum-cryptography/index.md)
 - `zstd`: Zstd response compression and request decompression, beside gzip, Brotli, and deflate. Off by default, as it builds the C zstd library
 - `upload`, as `axa::upload`: bounded multipart uploads, with limits on the total, each file, each field, and the number of parts, and files written to temporary files
 - [`axa-http-client`](crates/axa-http-client): an outbound HTTP client that refuses private, loopback, link-local, and metadata addresses, after DNS and on every redirect

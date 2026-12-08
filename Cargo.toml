@@ -113,7 +113,7 @@ path = "tests/outbox_shutdown.rs"
 [[test]]
 name = "post_quantum"
 path = "tests/post_quantum.rs"
-required-features = ["post-quantum-cryptography", "http-client", "keycloak", "mail", "mssql", "mysql-diesel", "opentelemetry", "postgres-diesel", "postgres-sqlx", "postgres-toasty", "redis", "storage"]
+required-features = ["post-quantum-cryptography", "http-client", "keycloak", "mail", "mssql", "mysql-diesel", "opentelemetry", "postgres-diesel", "postgres-sqlx", "postgres-toasty", "ratelimit-redis", "redis", "storage"]
 
 [[test]]
 name = "request_logging"
@@ -144,8 +144,8 @@ mysql-sqlx = ["dep:axa-mysql-sqlx", "dep:sqlx", "sqlx/mysql", "model"]
 mysql-seaorm = ["dep:sea-orm", "sea-orm/sqlx-mysql", "dep:axa-mysql-seaorm", "dep:sqlx", "sqlx/mysql", "model"]
 mysql-diesel = ["dep:axa-mysql-diesel", "model"]
 mysql-toasty = ["dep:axa-mysql-toasty", "model"]
-# The SQLite features build `libsqlite3-sys` 0.37, which has RUSTSEC-2026-0459, so
-# their crates are not published until sqlx raises its cap on it.
+# The SQLite crates are not yet published on crates.io (previously held for
+# RUSTSEC-2026-0459, now resolved on sqlx 0.9.1 and libsqlite3-sys 0.40).
 sqlite-sqlx = ["dep:axa-sqlite-sqlx", "dep:sqlx", "sqlx/sqlite", "model"]
 sqlite-seaorm = ["dep:sea-orm", "sea-orm/sqlx-sqlite", "dep:axa-sqlite-seaorm", "dep:sqlx", "sqlx/sqlite", "model"]
 sqlite-diesel = ["dep:axa-sqlite-diesel", "model"]
@@ -198,14 +198,15 @@ tracing = ["dep:axa-tracing"]
 versioning = ["dep:axa-accepts-version-negotiation"]
 # Bounded multipart uploads, files spooled to temporary files, as `axa::upload`.
 upload = ["dep:tempfile", "tokio/fs", "tokio/io-util"]
-# TLS key exchange prefers the hybrid `X25519MLKEM768`, offering it first. Off by
-# default; without it the hybrid is still offered, after `X25519`.
+# TLS key exchange prefers the hybrid `X25519MLKEM768`, offering it first (already
+# first on aws-lc-rs in `rustls` 0.23.48+; enables `prefer-post-quantum` on older locks).
 post-quantum-cryptography = [
   "rustls/prefer-post-quantum",
   "axa-http-client?/post-quantum-cryptography",
   "axa-mysql-diesel?/post-quantum-cryptography",
   "axa-postgres-diesel?/post-quantum-cryptography",
   "axa-redis-cache?/post-quantum-cryptography",
+  "axa-request-rate-limit?/post-quantum-cryptography",
   "axa-storage-with-apache-arrow-and-aws?/post-quantum-cryptography",
 ]
 # Zstd for response compression and request decompression, beside gzip, Brotli, and
@@ -236,12 +237,12 @@ axa-postgres-sqlx = { version = "0.2.2", path = "crates/axa-postgres-sqlx", opti
 axa-tera-templates = { version = "0.2.1", path = "crates/axa-tera-templates", optional = true }
 axa-maud-templates = { version = "0.1.0", path = "crates/axa-maud-templates", optional = true }
 axa-minijinja-templates = { version = "0.1.1", path = "crates/axa-minijinja-templates", optional = true }
-axa-postgres-toasty = { version = "0.3.1", path = "crates/axa-postgres-toasty", optional = true }
+axa-postgres-toasty = { version = "0.4.0", path = "crates/axa-postgres-toasty", optional = true }
 axa-mysql-sqlx = { version = "0.2.1", path = "crates/axa-mysql-sqlx", optional = true }
 axa-mysql-seaorm = { version = "0.2.1", path = "crates/axa-mysql-seaorm", optional = true }
 axa-mysql-diesel = { version = "0.3.2", path = "crates/axa-mysql-diesel", optional = true }
 axa-mssql = { version = "0.1.1", path = "crates/axa-mssql", optional = true }
-axa-mysql-toasty = { version = "0.3.1", path = "crates/axa-mysql-toasty", optional = true }
+axa-mysql-toasty = { version = "0.4.0", path = "crates/axa-mysql-toasty", optional = true }
 axa-sqlite-sqlx = { version = "0.1.0", path = "crates/axa-sqlite-sqlx", optional = true }
 axa-sqlite-seaorm = { version = "0.1.0", path = "crates/axa-sqlite-seaorm", optional = true }
 axa-sqlite-diesel = { version = "0.1.0", path = "crates/axa-sqlite-diesel", optional = true }
@@ -261,7 +262,7 @@ hyper-util = { version = "0.1", features = ["http1", "service", "tokio"] }
 # PROXY protocol headers, read from the load balancers in `PROXY_PROTOCOL_FROM`.
 ppp = "2"
 serde ={ version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 serde_path_to_error = "0.1"
 tempfile = { version = "3", optional = true }
 thiserror = "2"

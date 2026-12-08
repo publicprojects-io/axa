@@ -1017,6 +1017,51 @@ pub async fn erase(
 ) -> Result<bool, sqlx::Error> {
     check_code(by, "by")?;
     check_code(reason, "reason")?;
+    sqlx::query("SAVEPOINT axa_outbox_erase")
+        .execute(&mut **transaction)
+        .await?;
+    let outcome = erase_inner(transaction, event_id, by, reason).await;
+    match outcome {
+        Ok(erased) => {
+            sqlx::query("RELEASE SAVEPOINT axa_outbox_erase")
+                .execute(&mut **transaction)
+                .await?;
+            Ok(erased)
+        }
+        Err(error) => {
+            let serialization = matches!(
+                &error,
+                sqlx::Error::Database(db) if db.code().as_deref() == Some("40001")
+            );
+            let _ = sqlx::query("ROLLBACK TO SAVEPOINT axa_outbox_erase")
+                .execute(&mut **transaction)
+                .await;
+            let _ = sqlx::query("RELEASE SAVEPOINT axa_outbox_erase")
+                .execute(&mut **transaction)
+                .await;
+            if serialization {
+                let sending = sqlx::query(
+                    "SELECT 1 FROM axa_outbox_owed
+                     WHERE event_id = $1 AND state = 'claimed' AND sending_since IS NOT NULL",
+                )
+                .bind(event_id)
+                .fetch_optional(&mut **transaction)
+                .await?;
+                if sending.is_some() {
+                    return Err(Refused::InFlight.into());
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+async fn erase_inner(
+    transaction: &mut Transaction<'_, Postgres>,
+    event_id: Uuid,
+    by: &str,
+    reason: &str,
+) -> Result<bool, sqlx::Error> {
     // Held to the end of the caller's transaction, so no publish starts meanwhile.
     sqlx::query(relay::LOCK_EVENT)
         .bind(event_id)
@@ -1035,7 +1080,8 @@ pub async fn erase(
     }
     let sending = sqlx::query(
         "SELECT 1 FROM axa_outbox_owed
-         WHERE event_id = $1 AND state = 'claimed' AND sending_since IS NOT NULL",
+         WHERE event_id = $1 AND state = 'claimed' AND sending_since IS NOT NULL
+         FOR SHARE",
     )
     .bind(event_id)
     .fetch_optional(&mut **transaction)

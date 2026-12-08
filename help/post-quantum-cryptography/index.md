@@ -7,8 +7,9 @@ has reviewed it, and nothing here makes a service "quantum-safe".
 ## Prefer hybrid key exchange
 
 Axa's TLS runs on aws-lc-rs, so a TLS 1.3 connection offers the hybrid `X25519MLKEM768`
-with or without this feature. Without it `X25519` comes first, and which one is agreed is
-the server's choice. To prefer the hybrid:
+with or without this feature. From `rustls` 0.23.48, aws-lc-rs offers `X25519MLKEM768`
+first by default; on earlier `rustls` 0.23 locks without the feature `X25519` comes
+first. To ensure the hybrid is preferred on every `rustls` 0.23 release:
 
 ```toml
 axa = { version = "…", features = ["post-quantum-cryptography"] }
@@ -28,17 +29,17 @@ aws-lc-rs builds AWS-LC, so the build machine needs a C compiler, with the featu
 | Connection | Hybrid preferred with the feature | Note |
 |---|---|---|
 | `axa::http_client`, `axa::storage` to S3 | Yes | |
-| `axa::redis`, MySQL Diesel, Postgres Diesel | Yes | |
+| `axa::redis`, Redis rate limit (`Store::connect_redis`), MySQL Diesel, Postgres Diesel | Yes | |
 | Anything through sqlx: Postgres, MySQL, SeaORM, MySQL Toasty, job queues, outbox, idempotency keys, sessions, Postgres rate limit | Yes | sqlx names aws-lc-rs itself |
-| Redis rate limit, Keycloak key fetch, mail, OpenTelemetry export, Postgres Toasty | Yes, if the provider is installed first | They take the installed provider |
+| Custom Redis rate-limit connection (`Store::redis`), Keycloak key fetch, mail, OpenTelemetry export, Postgres Toasty | Yes, if the provider is installed first | They take the installed provider |
 | SQL Server with `Encrypt=strict` (TDS 8.0: SQL Server 2022 and Azure) | Yes, if the provider is installed first | |
 | **SQL Server otherwise**, `Encrypt=true` included | **No** | The driver offers TLS 1.2 alone, which has no hybrid |
 | Connections into the service | Not Axa's | Axa terminates no TLS: set up the proxy or load balancer |
 
 [`tests/post_quantum.rs`](../../tests/post_quantum.rs) measures what each client offers: it
 connects to a local listener that speaks each protocol up to TLS, and notes what the
-`ClientHello` settles. It measures sqlx through Postgres. The Redis rate limit alone is not
-measured; it takes a connection the service makes with the same `redis` library.
+`ClientHello` settles. It measures sqlx through Postgres, and the Redis rate limit through
+`Store::connect_redis`.
 
 That shows the client's side only. Whether your server accepts the hybrid is for you to
 check, and no real server, SQL Server among them, was tried.

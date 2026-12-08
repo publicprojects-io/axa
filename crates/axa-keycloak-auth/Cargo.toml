@@ -37,7 +37,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 # To install aws-lc-rs as the process's TLS provider before the first fetch of keys.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 thiserror = "2"
 # The timer `ReloadablePolicy::watch_file` polls with. Already in the build through
 # axum-keycloak-auth.

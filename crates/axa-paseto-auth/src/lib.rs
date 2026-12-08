@@ -377,10 +377,15 @@ impl Guard {
     /// Fails with `401` when the token is missing or does not verify.
     pub fn claims(&self, headers: &HeaderMap) -> Result<Claims, Rejection> {
         let token = bearer_token(headers)?;
-        self.verifier.current().verify(token).map_err(|error| {
+        let claims = self.verifier.current().verify(token).map_err(|error| {
             tracing::debug!(%error, "bearer token refused");
             invalid_token()
-        })
+        })?;
+        if claims.sub.trim().is_empty() {
+            tracing::debug!("bearer token refused: empty subject");
+            return Err(invalid_token());
+        }
+        Ok(claims)
     }
 
     /// The policy's decision for `claims` performing `action`.
@@ -1364,6 +1369,40 @@ mod tests {
         let text = format!("{:?}", guard(true));
         assert!(text.starts_with("Guard"), "{text}");
         assert!(text.contains("place"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn an_empty_or_whitespace_subject_is_refused() {
+        let guard = guard(true);
+        for sub in ["", "   "] {
+            let payload = json!({
+                "sub": sub,
+                "email": "alice@example.com",
+                "name": "Alice",
+                "iss": ISSUER,
+                "aud": AUDIENCE,
+                "exp": FAR_FUTURE,
+                "iat": IAT,
+                "sid": "test-sid",
+                "attrs": {},
+            })
+            .to_string();
+            let keypair = SigningKey::from_bytes(&SEED).to_keypair_bytes();
+            let key = Key::<64>::from(keypair);
+            let private = PasetoAsymmetricPrivateKey::<V4, Public>::from(&key);
+            let footer = format!(r#"{{"kid":"{}"}}"#, kid(&SEED));
+            let mut builder = Paseto::<V4, Public>::builder();
+            builder.set_payload(Payload::from(payload.as_str()));
+            builder.set_footer(Footer::from(footer.as_str()));
+            let token = builder.try_sign(&private).unwrap();
+
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+            assert!(guard.claims(&headers).is_err(), "subject {sub:?} must fail");
+        }
     }
 }
 

@@ -271,6 +271,36 @@ async fn the_local_store_keeps_object_stores_names_and_reads_only_files() {
     ));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn local_store_writes_and_replaces_max_length_path_components() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::local(dir.path()).unwrap();
+    for len in [253_usize, 254_usize, 255_usize] {
+        let segment = "a".repeat(len);
+        let key = Key::new(format!("long/{segment}")).unwrap();
+        storage
+            .put(&key, Bytes::from_static(b"first"))
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.get_limited(&key, 64).await.unwrap().as_deref(),
+            Some(&b"first"[..])
+        );
+        storage
+            .put(&key, Bytes::from_static(b"second"))
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.get_limited(&key, 64).await.unwrap().as_deref(),
+            Some(&b"second"[..])
+        );
+        assert_eq!(storage.head(&key).await.unwrap().map(|m| m.size), Some(6));
+        storage.delete(&key).await.unwrap();
+        assert_eq!(storage.head(&key).await.unwrap(), None);
+    }
+}
+
 #[tokio::test]
 async fn s3_signs_a_url_for_one_object_for_a_time() {
     install_provider();

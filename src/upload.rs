@@ -165,7 +165,12 @@ fn too_large(detail: impl Into<String>) -> Error {
 /// A failure reading the body, which keeps its status, such as `413` from the body
 /// limit, and says nothing of what was read.
 fn unreadable(error: &axum::extract::multipart::MultipartError) -> Error {
-    unreadable_status(error.status())
+    let status = if crate::error::is_body_length_limit(error) {
+        StatusCode::PAYLOAD_TOO_LARGE
+    } else {
+        error.status()
+    };
+    unreadable_status(status)
 }
 
 fn unreadable_status(status: StatusCode) -> Error {
@@ -633,6 +638,12 @@ mod tests {
 
     #[tokio::test]
     async fn the_body_limit_still_applies_and_a_broken_body_is_a_400() {
+        use http_body_util::BodyExt as _;
+
+        #[derive(Debug, thiserror::Error)]
+        #[error("wrapped length limit")]
+        struct WrappedLimit(#[source] http_body_util::LengthLimitError);
+
         let app = |limit| {
             Router::new()
                 .route(
@@ -656,7 +667,24 @@ mod tests {
                 .unwrap()
         };
         let big = body(&[("f", Some("f"), None, &[b'x'; 2_000])]);
-        let response = app(1_000).oneshot(request(big)).await.unwrap();
+        let response = app(1_000).oneshot(request(big.clone())).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let wrapped_big = Request::post("/")
+            .header(
+                CONTENT_TYPE,
+                format!("multipart/form-data; boundary={BOUNDARY}"),
+            )
+            .body(Body::new(
+                http_body_util::Limited::new(Body::from(big), 64_usize).map_err(|err| {
+                    WrappedLimit(
+                        *err.downcast::<http_body_util::LengthLimitError>()
+                            .expect("limited"),
+                    )
+                }),
+            ))
+            .unwrap();
+        let response = app(10_000).oneshot(wrapped_big).await.unwrap();
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
         let broken =

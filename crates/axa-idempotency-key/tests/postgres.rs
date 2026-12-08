@@ -655,6 +655,111 @@ async fn a_run_that_reports_in_outlives_its_lease() {
     assert_eq!(first.await.unwrap().status(), StatusCode::OK);
 }
 
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_slow_response_body_keeps_its_lease_until_settled() {
+    struct SlowBody {
+        first: bool,
+        started: Option<Arc<Notify>>,
+        wait: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+        done: bool,
+    }
+
+    impl http_body::Body for SlowBody {
+        type Data = axum::body::Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            if !self.first {
+                self.first = true;
+                return std::task::Poll::Ready(Some(Ok(http_body::Frame::data(
+                    axum::body::Bytes::from_static(b"o"),
+                ))));
+            }
+            if let Some(started) = self.started.take() {
+                started.notify_one();
+            }
+            if let Some(wait) = self.wait.as_mut() {
+                match std::future::Future::poll(wait.as_mut(), cx) {
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                    std::task::Poll::Ready(()) => self.wait = None,
+                }
+            }
+            if !self.done {
+                self.done = true;
+                return std::task::Poll::Ready(Some(Ok(http_body::Frame::data(
+                    axum::body::Bytes::from_static(b"k"),
+                ))));
+            }
+            std::task::Poll::Ready(None)
+        }
+
+        fn size_hint(&self) -> http_body::SizeHint {
+            http_body::SizeHint::with_exact(2)
+        }
+    }
+
+    let pool = pool().await;
+    let runs = Runs::default();
+    let (started, finish) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let routes = {
+        let (started, finish, runs) = (started.clone(), finish.clone(), runs.clone());
+        Router::new().route(
+            "/slow-body",
+            post(move || async move {
+                let run = runs.add();
+                let (started, wait) = if run == 1 {
+                    let finish = finish.clone();
+                    let wait: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+                        Box::pin(async move {
+                            finish.notified().await;
+                        });
+                    (Some(started.clone()), Some(wait))
+                } else {
+                    (None, None)
+                };
+                Body::new(SlowBody {
+                    first: false,
+                    started,
+                    wait,
+                    done: false,
+                })
+                .into_response()
+            }),
+        )
+    };
+    let lease = Duration::from_millis(300);
+    let app = routes.layer(from_fn_with_state(
+        keys(&pool).rerun_abandoned_after(lease).unwrap(),
+        idempotent,
+    ));
+
+    let first = tokio::spawn({
+        let app = app.clone();
+        async move { send(&app, write("/slow-body", "ana", Some("k"), "x")).await }
+    });
+    started.notified().await;
+    for _ in 0_i32..4_i32 {
+        tokio::time::sleep(lease).await;
+        let waiting = send(&app, write("/slow-body", "ana", Some("k"), "x")).await;
+        assert_eq!(waiting.status(), StatusCode::CONFLICT);
+    }
+    assert_eq!(runs.count(), 1, "a live response stream was taken over");
+    finish.notify_one();
+    let answered = first.await.unwrap();
+    assert_eq!(answered.status(), StatusCode::OK);
+    assert_eq!(bytes(answered).await, b"ok");
+
+    let replay = send(&app, write("/slow-body", "ana", Some("k"), "x")).await;
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(replay.headers()[REPLAYED], "true");
+    assert_eq!(bytes(replay).await, b"ok");
+    assert_eq!(runs.count(), 1);
+}
+
 /// Routes whose first run hangs, as one does on a replica that is lost. `started` is
 /// told once that run is under way.
 fn first_run_hangs(runs: &Runs, started: &Arc<Notify>) -> Router {

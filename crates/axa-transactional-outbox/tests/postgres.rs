@@ -1439,6 +1439,34 @@ async fn a_publisher_that_panics_fails_that_event_and_the_loop_carries_on() {
     assert_eq!(state(&pool, &good).await, "delivered");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_synchronous_publisher_panic_fails_that_event_and_the_loop_carries_on() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(OutboxOptions {
+        max_attempts: 1,
+        ..quick()
+    })
+    .await;
+    let bad = add(&pool, "1").await;
+    let good = add(&pool, "2").await;
+    let bad_id = bad.event_id;
+    let relay = Relay::start(
+        &outbox,
+        move |event| -> std::future::Ready<Result<(), Failure>> {
+            assert_ne!(event.event_id, bad_id, "sync publisher panic before future");
+            std::future::ready(Ok(()))
+        },
+    );
+    drained(&outbox).await;
+    relay.stop().await;
+    assert_eq!(
+        latest(&pool, &bad).await,
+        Some(("failed".to_string(), Some("publisher_panicked".to_string())))
+    );
+    assert_eq!(state(&pool, &good).await, "delivered");
+}
+
 // OBX-12: a hang.
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1474,6 +1502,53 @@ async fn a_publish_past_its_limit_is_charged_and_stops_the_round() {
         outcomes(&pool, &next).await,
         ["claimed", "returned", "claimed", "delivered"]
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_stalled_heartbeat_does_not_block_publish_timeout() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(OutboxOptions {
+        heartbeat_interval: Duration::from_millis(20),
+        publish_timeout: Duration::from_millis(120),
+        retry_backoff: Duration::from_secs(60),
+        ..quick()
+    })
+    .await;
+    let event = add(&pool, "stalled-beat").await;
+    let relay_id = outbox.relay();
+    // Hold an exclusive lock on the lease row from another transaction while publish runs,
+    // stalling the relay's HEARTBEAT query without blocking publish_timeout.
+    let mut blocker = pool.begin().await.unwrap();
+    let started = Arc::new(Notify::new());
+    let started_clone = started.clone();
+    let relay = Relay::start(&outbox, move |_| {
+        let started = started_clone.clone();
+        async move {
+            started.notify_one();
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+    });
+    started.notified().await;
+    let claim_id: Option<Uuid> =
+        sqlx::query_scalar("SELECT claim FROM axa_outbox_leases WHERE relay = $1 LIMIT 1")
+            .bind(relay_id)
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+    if let Some(claim_id) = claim_id {
+        let _ = sqlx::query("SELECT 1 FROM axa_outbox_leases WHERE claim = $1 FOR UPDATE")
+            .bind(claim_id)
+            .execute(&mut *blocker)
+            .await;
+    }
+    until("timed_out was not recorded in time", async || {
+        latest(&pool, &event).await == Some(("rejected".to_string(), Some("timed_out".to_string())))
+    })
+    .await;
+    blocker.rollback().await.unwrap();
+    relay.stop().await;
 }
 
 // OBX-15 and OBX-22: the tables.
@@ -2999,6 +3074,32 @@ mod sealed {
         assert_eq!(batch[0].event_id, sealed[0].event_id);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs AXA_TEST_DB_URL"]
+    async fn a_relay_without_the_key_reaches_page_nine_via_run() {
+        let _table = TABLE.lock().await;
+        let (outbox, pool) = fresh(OutboxOptions {
+            batch_size: 1,
+            poll_interval: Duration::from_secs(60),
+            ..quick()
+        })
+        .await;
+        let writer = Writer::default().sealing(keys(1));
+        for key in 1_u8..=8 {
+            sealed_add(&pool, &writer, &key.to_string()).await;
+        }
+        let readable = add(&pool, "9").await;
+        let broker = Broker::default();
+        let relay = Relay::start(&outbox, taking(&broker));
+        until(
+            "page 9 event was not delivered quickly without stall backoff",
+            async || state(&pool, &readable).await == "delivered",
+        )
+        .await;
+        relay.stop().await;
+        assert_eq!(broker.event_ids(), [readable.event_id]);
+    }
+
     #[tokio::test]
     #[ignore = "needs AXA_TEST_DB_URL"]
     async fn a_sealed_payload_moved_to_another_event_is_tampered() {
@@ -3522,4 +3623,105 @@ async fn a_changed_tenant_is_tampered_and_an_event_with_none_keeps_its_fingerpri
         Some(("failed".to_string(), Some("tampered".to_string())))
     );
     assert_eq!(stats.tampered, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn outbox_works_in_a_named_schema() {
+    let _table = TABLE.lock().await;
+    let admin_pool = admin().await;
+    let schema = "axa_outbox_custom_schema";
+    sqlx::query("DROP SCHEMA IF EXISTS axa_outbox_custom_schema CASCADE")
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE SCHEMA axa_outbox_custom_schema")
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+
+    let sep = if uri().contains('?') { '&' } else { '?' };
+    let schema_uri = format!("{}{}options=-c%20search_path%3D{}", uri(), sep, schema);
+    let outbox = Outbox::connect(&schema_uri, quick()).await.unwrap();
+    let schema_pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&schema_uri)
+        .await
+        .unwrap();
+    let event = add(&schema_pool, "custom-1").await;
+    let broker = Broker::default();
+    let relay = Relay::start(&outbox, taking(&broker));
+    drained(&outbox).await;
+    relay.stop().await;
+    assert_eq!(broker.event_ids(), [event.event_id]);
+
+    let mut tx = schema_pool.begin().await.unwrap();
+    assert!(
+        erase(&mut tx, event.event_id, "ops:alice", "cleanup")
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    schema_pool.close().await;
+    sqlx::query("DROP SCHEMA IF EXISTS axa_outbox_custom_schema CASCADE")
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn erase_under_repeatable_read_leaves_the_transaction_usable() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    let event = add(&pool, "rr-erase").await;
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let started_clone = started.clone();
+    let release_clone = release.clone();
+    let relay = Relay::start(&outbox, move |_| {
+        let started = started_clone.clone();
+        let release = release_clone.clone();
+        async move {
+            started.notify_one();
+            release.notified().await;
+            Ok(())
+        }
+    });
+    started.notified().await;
+
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    // Establish snapshot before attempting erase while the relay marks/publishes.
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM axa_outbox_events")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(before, 1);
+
+    let err = erase(&mut tx, event.event_id, "ops:alice", "concurrent_erase")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            sqlx::Error::Encode(inner)
+                if matches!(inner.downcast_ref::<Refused>(), Some(Refused::InFlight))
+        ),
+        "got {err}"
+    );
+    // Caller transaction must still be usable after Refused::InFlight / 40001 savepoint rollback.
+    let after: i32 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(after, 1_i32);
+    tx.commit().await.unwrap();
+
+    release.notify_one();
+    drained(&outbox).await;
+    relay.stop().await;
 }
