@@ -13,33 +13,33 @@
 
 ### databases
 
-|        | `sqlite: ping`           | `sqlite: insert`                  | `sqlite: read by key`           | `sqlite: page of 50`             |
-|:-------|:-------------------------|:----------------------------------|:--------------------------------|:-------------------------------- |
-|        | `38.81 us` (✅ **1.00x**) | `437.01 us` (❌ *11.26x slower*)   | `56.47 us` (❌ *1.45x slower*)   | `95.92 us` (❌ *2.47x slower*)    |
+|        | `sqlite: ping`           | `sqlite: insert`                  | `sqlite: read by key`           | `sqlite: page of 50`            | `postgres: ping`                  | `postgres: insert`                | `postgres: read by key`           | `postgres: page of 50`            | `mysql: ping`                     | `mysql: insert`                   | `mysql: read by key`              | `mysql: page of 50`              |
+|:-------|:-------------------------|:----------------------------------|:--------------------------------|:--------------------------------|:----------------------------------|:----------------------------------|:----------------------------------|:----------------------------------|:----------------------------------|:----------------------------------|:----------------------------------|:-------------------------------- |
+|        | `18.93 us` (✅ **1.00x**) | `276.70 us` (❌ *14.62x slower*)   | `20.46 us` (✅ **1.08x slower**) | `40.07 us` (❌ *2.12x slower*)   | `366.27 us` (❌ *19.35x slower*)   | `552.22 us` (❌ *29.18x slower*)   | `396.32 us` (❌ *20.94x slower*)   | `502.18 us` (❌ *26.53x slower*)   | `415.69 us` (❌ *21.96x slower*)   | `832.23 us` (❌ *43.97x slower*)   | `438.80 us` (❌ *23.19x slower*)   | `1.11 ms` (❌ *58.67x slower*)    |
 
 ### a GET
 
 |        | `bare axum`               | `axa, test settings`             | `axa, development settings`          | `axa, an unknown path as a problem`           |
 |:-------|:--------------------------|:---------------------------------|:-------------------------------------|:--------------------------------------------- |
-|        | `602.42 ns` (✅ **1.00x**) | `11.79 us` (❌ *19.58x slower*)   | `12.99 us` (❌ *21.56x slower*)       | `17.63 us` (❌ *29.27x slower*)                |
+|        | `940.01 ns` (✅ **1.00x**) | `21.17 us` (❌ *22.52x slower*)   | `15.85 us` (❌ *16.86x slower*)       | `19.55 us` (❌ *20.80x slower*)                |
 
 ### cursor page
 
 |        | `first page`              | `next page, cursor verified`           |
 |:-------|:--------------------------|:-------------------------------------- |
-|        | `305.55 ns` (✅ **1.00x**) | `452.01 ns` (❌ *1.48x slower*)         |
+|        | `437.42 ns` (✅ **1.00x**) | `679.02 ns` (❌ *1.55x slower*)         |
 
 ### webhook, 4 KiB body
 
 |        | `hmac: sign`            | `hmac: verify`                 | `ed25519: sign`                 | `ed25519: verify`                 |
 |:-------|:------------------------|:-------------------------------|:--------------------------------|:--------------------------------- |
-|        | `2.28 us` (✅ **1.00x**) | `2.39 us` (✅ **1.04x slower**) | `15.52 us` (❌ *6.79x slower*)   | `29.18 us` (❌ *12.77x slower*)    |
+|        | `3.68 us` (✅ **1.00x**) | `3.82 us` (✅ **1.04x slower**) | `28.27 us` (❌ *7.68x slower*)   | `44.10 us` (❌ *11.98x slower*)    |
 
 ### escape_like
 
 |        | `216 bytes`                |
 |:-------|:-------------------------- |
-|        | `460.55 ns` (✅ **1.00x**)  |
+|        | `846.89 ns` (✅ **1.00x**)  |
 
 ---
 Made with [criterion-table](https://github.com/nu11ptr/criterion-table)
@@ -47,8 +47,8 @@ Made with [criterion-table](https://github.com/nu11ptr/criterion-table)
 
 ## Environment
 
-- Revision: 75993e78274c2f06f623dd8055425bcb41f1c1b4
+- Revision: 5ee8b2f9e4d4c37122f40b800c901ed358fc71d9
 - Rust: rustc 1.100.1 (20ddd0171 2026-11-25)
 - Host: Darwin 27.2.0 arm64, aarch64-apple-darwin
-- Databases: sqlite
-- Date: 2026-11-29T12:07:44Z
+- Databases: sqlite, postgres, mysql
+- Date: 2026-12-08T16:22:06Z
