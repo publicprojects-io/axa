@@ -769,6 +769,35 @@ async fn a_slow_publish_that_reports_in_is_not_taken_for_lost() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_sub_millisecond_heartbeat_interval_connects_and_reports_in() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(OutboxOptions {
+        heartbeat_interval: Duration::from_micros(200),
+        ..quick()
+    })
+    .await;
+    let event = add(&pool, "1").await;
+    let gate = Arc::new(Notify::new());
+    let held = gate.clone();
+    let relay = Relay::start(&outbox, move |_| {
+        let held = held.clone();
+        async move {
+            held.notified().await;
+            Ok(())
+        }
+    });
+    until_claimed(&pool).await;
+    go_quiet(&pool).await;
+    until_reported_in(&pool).await;
+    assert_eq!(outbox.recover(record::nothing).await.unwrap(), 0);
+    gate.notify_one();
+    drained(&outbox).await;
+    relay.stop().await;
+    assert_eq!(outcomes(&pool, &event).await, ["claimed", "delivered"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs AXA_TEST_DB_URL"]
 async fn a_batch_of_quick_publishes_reports_in_too() {
     let _table = TABLE.lock().await;
     let (outbox, pool) = fresh(OutboxOptions {

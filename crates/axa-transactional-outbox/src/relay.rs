@@ -321,10 +321,7 @@ impl Outbox {
             .max_connections(CONNECTIONS)
             .connect(uri)
             .await?;
-        let heartbeat_pool = PgPoolOptions::new()
-            .max_connections(1)
-            .acquire_timeout(options.heartbeat_interval)
-            .connect_lazy(uri)?;
+        let heartbeat_pool = PgPoolOptions::new().max_connections(1).connect_lazy(uri)?;
         Ok(Self {
             pool,
             heartbeat_pool,
