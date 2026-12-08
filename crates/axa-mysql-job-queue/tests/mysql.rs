@@ -2023,6 +2023,72 @@ async fn replicas_ticking_a_cron_schedule_queue_each_due_time_once() {
 
 #[tokio::test]
 #[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn an_exhausted_cron_schedule_commits_its_final_job_ends_and_can_reactivate() {
+    let mut queue = fresh(quick()).await;
+    let target_ts = Timestamp::now()
+        .checked_add(SignedDuration::from_secs(2))
+        .unwrap();
+    let target = TimeZone::UTC.to_datetime(target_ts);
+    let final_pattern = format!(
+        "{} {} {} {} {} * {}",
+        target.second(),
+        target.minute(),
+        target.hour(),
+        target.day(),
+        target.month(),
+        target.year()
+    );
+    cron(&mut queue, "final", &final_pattern);
+    queue
+        .schedule(
+            Schedule::every(
+                "ongoing",
+                Duration::from_secs(5),
+                NewJob::new("Tick", serde_json::json!({ "from": "ongoing" })),
+            )
+            .unwrap()
+            .first_at(target_ts),
+        )
+        .unwrap();
+    assert_eq!(queue.tick_schedules().await.unwrap(), 0);
+    tokio::time::sleep(Duration::from_millis(2_200)).await;
+    let queued = queue.tick_schedules().await.unwrap();
+    assert_eq!(
+        queued, 2,
+        "final cron occurrence and ongoing schedule must both commit"
+    );
+    assert_eq!(jobs_named(queue.pool(), "Tick").await, 2);
+
+    let infos = queue.schedules().await.unwrap();
+    let final_info = infos.iter().find(|s| s.name == "final").unwrap();
+    assert!(final_info.ended_at.is_some(), "ended_at must be set");
+
+    assert_eq!(queue.tick_schedules().await.unwrap(), 0);
+    set_due(queue.pool(), "ongoing", 10).await;
+    sqlx::query("UPDATE axa_queue SET status = 'completed'")
+        .execute(queue.pool())
+        .await
+        .unwrap();
+    assert_eq!(queue.tick_schedules().await.unwrap(), 1);
+
+    // Out-of-band schedule deletion recovers promptly within the sync cooldown.
+    sqlx::query("DELETE FROM axa_schedule WHERE name = 'ongoing'")
+        .execute(queue.pool())
+        .await
+        .unwrap();
+    assert_eq!(queue.tick_schedules().await.unwrap(), 1);
+
+    let mut updated = replica(quick()).await;
+    every(&mut updated, "final", Duration::from_secs(5));
+    cron(&mut updated, "ongoing", "0 2 * * *");
+    updated.tick_schedules().await.unwrap();
+    let infos = updated.schedules().await.unwrap();
+    let reactivated = infos.iter().find(|s| s.name == "final").unwrap();
+    assert!(reactivated.ended_at.is_none());
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
 async fn a_job_that_asks_for_a_delay_is_tried_again_after_it() {
     let mut queue = fresh(quick()).await;
     queue.handle("Busy", |_| async {
@@ -2080,6 +2146,99 @@ async fn a_job_that_panics_fails_and_its_loop_carries_on() {
     assert!(!error.contains("own text"), "{error}");
     stop.send(true).unwrap();
     run.await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn a_synchronous_panic_in_handle_or_handle_with_tenant_fails_and_loop_carries_on() {
+    let mut queue = fresh(QueueOptions {
+        workers: 1,
+        ..quick()
+    })
+    .await;
+    queue.handle(
+        "SyncPanic",
+        |_args| -> std::future::Ready<std::result::Result<(), String>> {
+            panic!("synchronous panic before future")
+        },
+    );
+    queue.handle_with_tenant(
+        "SyncPanicTenant",
+        |_tenant, _args| -> std::future::Ready<std::result::Result<(), String>> {
+            panic!("synchronous tenant panic before future")
+        },
+    );
+    let gauge = Gauge::default();
+    queue.handle("After", gauge.handler(0));
+    let plain = queue
+        .enqueue_limited("SyncPanic", serde_json::Value::Null, Some(1_i32))
+        .await
+        .unwrap();
+    let tenanted = queue
+        .enqueue_limited("SyncPanicTenant", serde_json::Value::Null, Some(1_i32))
+        .await
+        .unwrap();
+    queue
+        .enqueue("After", serde_json::Value::Null)
+        .await
+        .unwrap();
+    let (queue, stop, run) = start(queue);
+    until(async || {
+        gauge.done() == 1
+            && state(&queue, plain).await == JobState::Failed
+            && state(&queue, tenanted).await == JobState::Failed
+    })
+    .await;
+    stop.send(true).unwrap();
+    run.await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn a_late_mark_lost_does_not_overwrite_an_operator_released_job() {
+    let mut queue = fresh(QueueOptions {
+        heartbeat_interval: Duration::from_millis(50),
+        ..quick()
+    })
+    .await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    {
+        let entered = entered.clone();
+        queue.handle("Slow", move |_| {
+            let entered = entered.clone();
+            async move {
+                entered.notify_one();
+                std::future::pending::<()>().await;
+                Ok::<(), String>(())
+            }
+        });
+    }
+    let id = queue
+        .enqueue("Slow", serde_json::Value::Null)
+        .await
+        .unwrap();
+    let queue = Arc::new(queue);
+    let run = tokio::spawn({
+        let queue = queue.clone();
+        async move { queue.run_one().await }
+    });
+    entered.notified().await;
+    sqlx::query(
+        "UPDATE axa_queue SET status = 'needs_review', error = 'stopped: lease timed out' WHERE id = ?",
+    )
+    .bind(id)
+    .execute(queue.pool())
+    .await
+    .unwrap();
+    assert!(retry(&queue, id).await);
+    assert_eq!(state(&queue, id).await, JobState::Queued);
+
+    let _ = run.await.unwrap();
+    assert_eq!(
+        state(&queue, id).await,
+        JobState::Queued,
+        "late mark_lost must not clobber operator release back to needs_review"
+    );
 }
 
 #[tokio::test]

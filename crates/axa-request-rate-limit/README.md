@@ -14,8 +14,9 @@ patient record service. No second service uses them yet.
 With the `postgres` or `redis` feature, `shared::SharedLimiter` counts in a store every
 replica shares, in one statement per request, so three replicas give a client one
 limit, not three. The store holds only a hash of each client keyed by the service's
-secret. `WhenDown` makes the service say what an outage of the store does: let requests
-through, or refuse them with a `503`.
+secret. `shared::Store::connect_redis` installs `aws-lc-rs` for `rediss://` URLs (and
+prefers the hybrid group with `post-quantum-cryptography`). `WhenDown` makes the service
+say what an outage of the store does: let requests through, or refuse them with a `503`.
 
 ## License
 

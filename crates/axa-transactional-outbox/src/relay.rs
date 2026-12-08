@@ -3,6 +3,7 @@
 use std::{
     fmt,
     future::Future,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicI64, Ordering},
@@ -266,6 +267,8 @@ struct Taken {
     decided: usize,
     /// Sealed events no key here opens, left as they were.
     unopened: usize,
+    /// Whether this claim stopped after hitting the page scan limit on unopened events.
+    exhausted_pages: bool,
 }
 
 /// What the claim did with one event.
@@ -288,6 +291,9 @@ enum Unread {
 #[derive(Clone)]
 pub struct Outbox {
     pool: PgPool,
+    /// Dedicated single-connection pool for background heartbeats so a stalled or timed-out
+    /// heartbeat query never starves claim/settlement queries on `pool`.
+    heartbeat_pool: PgPool,
     options: OutboxOptions,
     relay: Uuid,
     unordered: Vec<String>,
@@ -315,8 +321,10 @@ impl Outbox {
             .max_connections(CONNECTIONS)
             .connect(uri)
             .await?;
+        let heartbeat_pool = PgPoolOptions::new().max_connections(1).connect_lazy(uri)?;
         Ok(Self {
             pool,
+            heartbeat_pool,
             unordered: options.unordered(),
             options,
             relay: Uuid::new_v4(),
@@ -411,6 +419,7 @@ impl Outbox {
     #[must_use]
     pub fn opening(mut self, keys: Keys) -> Self {
         self.keys = Some(keys);
+        self.scan_from = Arc::new(AtomicI64::new(0));
         self
     }
 
@@ -500,6 +509,7 @@ impl Outbox {
             }
             if page == MAX_UNOPENED_PAGES {
                 resume = after_id;
+                taken.exhausted_pages = true;
             }
         }
         if !taken.batch.is_empty() {
@@ -1055,6 +1065,7 @@ impl Outbox {
         F: Future<Output = Result<(), Failure>> + Send + 'static,
         R: AsyncFn(&Attempt, &mut PgConnection) -> Result<(), sqlx::Error> + Send + Sync,
     {
+        let publish = Arc::new(publish);
         let mut pauses: i32 = 0;
         while !*shutdown.borrow() {
             let wait = match self.round(&decide, &publish, &record, &shutdown).await {
@@ -1093,13 +1104,13 @@ impl Outbox {
     async fn round<D, P, F, R>(
         &self,
         decide: &D,
-        publish: &P,
+        publish: &Arc<P>,
         record: &R,
         shutdown: &watch::Receiver<bool>,
     ) -> Result<Round, sqlx::Error>
     where
         D: AsyncFn(&Claimed, &mut PgConnection) -> Result<Decision, sqlx::Error>,
-        P: Fn(Claimed) -> F,
+        P: Fn(Claimed) -> F + Send + Sync + 'static,
         F: Future<Output = Result<(), Failure>> + Send + 'static,
         R: AsyncFn(&Attempt, &mut PgConnection) -> Result<(), sqlx::Error>,
     {
@@ -1113,6 +1124,10 @@ impl Outbox {
         let batch = taken.batch;
         let Some(claim) = batch.first().map(|event| event.claim) else {
             return Ok(if taken.decided > 0 {
+                Round::Worked
+            } else if taken.exhausted_pages {
+                // More pages follow after unopened sealed rows: yield and continue scanning.
+                tokio::task::yield_now().await;
                 Round::Worked
             } else if taken.unopened > 0 {
                 Round::Stalled
@@ -1148,7 +1163,10 @@ impl Outbox {
                 );
                 continue;
             }
-            let outcome = match self.attend(publish(event.clone()), claim, &mut beat).await {
+            let publish = Arc::clone(publish);
+            let event_for_work = event.clone();
+            let work = async move { publish(event_for_work).await };
+            let outcome = match self.attend(work, claim, &mut beat).await {
                 Published::Sent => self.settle(record, event, None).await,
                 Published::Failed(Failure::Rejected(reason)) => {
                     self.settle(record, event, Some(&reason)).await
@@ -1263,31 +1281,76 @@ impl Outbox {
     where
         F: Future<Output = Result<(), Failure>> + Send + 'static,
     {
-        let mut job = tokio::spawn(work);
-        let limit = tokio::time::sleep(self.options.publish_timeout);
-        tokio::pin!(limit);
-        loop {
-            tokio::select! {
-                finished = &mut job => {
-                    return match finished {
-                        Ok(Ok(())) => Published::Sent,
-                        Ok(Err(failure)) => Published::Failed(failure),
-                        Err(_) => Published::Failed(Failure::rejected("publisher_panicked")),
-                    };
+        let heartbeat_pool = &self.heartbeat_pool;
+        attend_with(
+            work,
+            self.options.publish_timeout,
+            beat,
+            move || async move {
+                if let Err(error) = sqlx::query(HEARTBEAT)
+                    .bind(vec![claim])
+                    .execute(heartbeat_pool)
+                    .await
+                {
+                    tracing::warn!(%error, "outbox heartbeat failed");
                 }
-                () = &mut limit => {
-                    job.abort();
-                    return Published::TimedOut;
-                }
-                _ = beat.tick() => {
-                    let heard = sqlx::query(HEARTBEAT)
-                        .bind(vec![claim])
-                        .execute(&self.pool)
-                        .await;
-                    if let Err(error) = heard {
-                        tracing::warn!(%error, "outbox heartbeat failed");
-                    }
-                }
+            },
+        )
+        .await
+    }
+}
+
+/// Aborts the spawned publisher task if [`attend_with`] returns early or is dropped.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn poll_in_flight<F: Future<Output = ()>>(fut: &mut Option<Pin<Box<F>>>) {
+    match fut {
+        Some(in_flight) => in_flight.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Run `work` under `publish_timeout`, polling at most one `send_beat` future alongside
+/// the deadline and work so a stalled database heartbeat never blocks timeout or shutdown.
+async fn attend_with<F, B, BeatFut>(
+    work: F,
+    publish_timeout: Duration,
+    beat: &mut Interval,
+    mut send_beat: B,
+) -> Published
+where
+    F: Future<Output = Result<(), Failure>> + Send + 'static,
+    B: FnMut() -> BeatFut,
+    BeatFut: Future<Output = ()> + Send,
+{
+    let mut job = AbortOnDrop(tokio::spawn(work));
+    let limit = tokio::time::sleep(publish_timeout);
+    tokio::pin!(limit);
+    let mut beating: Option<Pin<Box<BeatFut>>> = None;
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut limit => {
+                return Published::TimedOut;
+            }
+            finished = &mut job.0 => {
+                return match finished {
+                    Ok(Ok(())) => Published::Sent,
+                    Ok(Err(failure)) => Published::Failed(failure),
+                    Err(_) => Published::Failed(Failure::rejected("publisher_panicked")),
+                };
+            }
+            () = poll_in_flight(&mut beating), if beating.is_some() => {
+                beating = None;
+            }
+            _ = beat.tick(), if beating.is_none() => {
+                beating = Some(Box::pin(send_beat()));
             }
         }
     }
@@ -1363,5 +1426,54 @@ mod tests {
             Some(now + Duration::from_secs(30))
         );
         assert_eq!(first_beat(now, Duration::MAX), None);
+    }
+
+    #[tokio::test]
+    async fn sync_publisher_panic_inside_work_is_caught_by_attend() {
+        let mut beat = tokio::time::interval(Duration::from_secs(60));
+        let outcome = attend_with(
+            async {
+                fn panics() -> std::future::Ready<Result<(), Failure>> {
+                    panic!("sync publisher panic")
+                }
+                panics().await
+            },
+            Duration::from_secs(5),
+            &mut beat,
+            || async {},
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            Published::Failed(Failure::Rejected(ref reason)) if reason == "publisher_panicked"
+        ));
+    }
+
+    #[tokio::test]
+    async fn stalled_heartbeat_does_not_block_publish_timeout() {
+        struct Guard(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let mut beat = tokio::time::interval(Duration::from_millis(5));
+        let started = Instant::now();
+        let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let aborted_guard = aborted.clone();
+        let outcome = attend_with(
+            async move {
+                let _guard = Guard(aborted_guard);
+                std::future::pending::<Result<(), Failure>>().await
+            },
+            Duration::from_millis(40),
+            &mut beat,
+            std::future::pending::<()>,
+        )
+        .await;
+        assert!(matches!(outcome, Published::TimedOut));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        tokio::task::yield_now().await;
+        assert!(aborted.load(Ordering::SeqCst));
     }
 }

@@ -309,12 +309,21 @@ impl From<QueryRejection> for Error {
 /// A rejected form. The rejection's own text quotes the value, so it is not used.
 impl From<FormRejection> for Error {
     fn from(rejection: FormRejection) -> Self {
-        let status = rejection.status();
-        let detail = match &rejection {
-            FormRejection::InvalidFormContentType(_) => {
-                "Send the form as application/x-www-form-urlencoded"
+        let too_large = is_body_length_limit(&rejection);
+        let status = if too_large {
+            StatusCode::PAYLOAD_TOO_LARGE
+        } else {
+            rejection.status()
+        };
+        let detail = if too_large {
+            "The request body is too large"
+        } else {
+            match &rejection {
+                FormRejection::InvalidFormContentType(_) => {
+                    "Send the form as application/x-www-form-urlencoded"
+                }
+                _ => "A field of the form is missing or not valid",
             }
-            _ => "A field of the form is missing or not valid",
         };
         Self::CustomError(
             status,
@@ -325,6 +334,18 @@ impl From<FormRejection> for Error {
             },
         )
     }
+}
+
+/// Whether `error` or any source in its chain is a body-limit refusal.
+pub(crate) fn is_body_length_limit(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if err.is::<http_body_util::LengthLimitError>() {
+            return true;
+        }
+        current = err.source();
+    }
+    false
 }
 
 /// A bad limit or cursor, which is the caller's to fix: a `422` whose `detail`
@@ -949,11 +970,18 @@ impl IntoResponse for Error {
             ),
             Self::CustomError(status, detail) => (status, detail),
             Self::JsonRejection(rejection) => {
-                let status = rejection.status();
+                let too_large = is_body_length_limit(&rejection);
+                let status = if too_large {
+                    StatusCode::PAYLOAD_TOO_LARGE
+                } else {
+                    rejection.status()
+                };
                 let detail = ErrorDetail {
                     code: reason_code(status),
                     detail: Some(json_rejection_text(status).to_string()),
-                    errors: json_pointer(&rejection)
+                    errors: (!too_large)
+                        .then(|| json_pointer(&rejection))
+                        .flatten()
                         .map(|pointer| serde_json::json!([{ "pointer": pointer }])),
                 };
                 (status, detail)
@@ -1429,6 +1457,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_json_body_of_the_wrong_type_or_too_large_says_so_in_fixed_text() {
+        use http_body_util::BodyExt as _;
+
+        #[derive(Debug, thiserror::Error)]
+        #[error("wrapped length limit")]
+        struct WrappedLimit(#[source] http_body_util::LengthLimitError);
+
         let wrong_type = Request::builder()
             .header(CONTENT_TYPE, "text/plain")
             .body(axum::body::Body::from("{\"secret\": 1}"))
@@ -1441,6 +1475,21 @@ mod tests {
                 "x".repeat(3 * 1024 * 1024)
             )))
             .unwrap();
+        let wrapped_too_large = Request::builder()
+            .header(CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::new(
+                http_body_util::Limited::new(
+                    axum::body::Body::from("{\"secret\": \"oversized\"}"),
+                    4_usize,
+                )
+                .map_err(|err| {
+                    WrappedLimit(
+                        *err.downcast::<http_body_util::LengthLimitError>()
+                            .expect("limited"),
+                    )
+                }),
+            ))
+            .unwrap();
         for (request, status, detail) in [
             (
                 wrong_type,
@@ -1449,6 +1498,11 @@ mod tests {
             ),
             (
                 too_large,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "The request body is too large",
+            ),
+            (
+                wrapped_too_large,
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "The request body is too large",
             ),
@@ -1462,6 +1516,32 @@ mod tests {
             assert_eq!(body["detail"], detail);
             assert!(!body.to_string().contains("secret"), "{body}");
         }
+
+        let form_request = Request::builder()
+            .method("POST")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::new(
+                http_body_util::Limited::new(axum::body::Body::from("secret=oversized"), 4_usize)
+                    .map_err(|err| {
+                        WrappedLimit(
+                            *err.downcast::<http_body_util::LengthLimitError>()
+                                .expect("limited"),
+                        )
+                    }),
+            ))
+            .unwrap();
+        let form_rejection = axum::Form::<std::collections::HashMap<String, String>>::from_request(
+            form_request,
+            &(),
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+        assert_eq!(form_rejection.status(), StatusCode::BAD_REQUEST);
+        let (got, body) = problem_of(form_rejection.into()).await;
+        assert_eq!(got, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(body["detail"], "The request body is too large");
+        assert!(!body.to_string().contains("secret"), "{body}");
     }
 
     /// The problem for a JSON `body` rejected on its way into `T`.

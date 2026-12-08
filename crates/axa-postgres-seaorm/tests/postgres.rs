@@ -429,7 +429,7 @@ async fn every_connection_starts_with_the_session_settings() {
 #[tokio::test]
 #[ignore = "needs AXA_TEST_DB_URL"]
 async fn a_stale_plan_retires_the_connection_and_the_next_attempt_works() {
-    use axa_postgres_seaorm::{is_stale_plan, note_stale_plan};
+    use axa_postgres_seaorm::{is_stale_plan, note_stale_plan, sea_orm::TransactionTrait};
     let uri = std::env::var("AXA_TEST_DB_URL").expect("AXA_TEST_DB_URL");
     // One connection, so the statement cached on it is the one that goes stale.
     let mut config = PoolConfig::new(uri);
@@ -443,6 +443,16 @@ async fn a_stale_plan_retires_the_connection_and_the_next_attempt_works() {
     ] {
         db.execute_unprepared(statement).await.unwrap();
     }
+    let pid_before: i32 = db
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT pg_backend_pid() AS pid",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "pid")
+        .unwrap();
     // A bound value, so the statement is prepared and cached on the connection.
     let select = || {
         Statement::from_sql_and_values(
@@ -456,11 +466,25 @@ async fn a_stale_plan_retires_the_connection_and_the_next_attempt_works() {
         .await
         .unwrap();
 
-    let error = db.query_all_raw(select()).await.unwrap_err();
+    // sqlx 0.9.1+ retries outside a transaction automatically; inside one, Postgres aborts and reports 0A000.
+    let tx = db.begin().await.unwrap();
+    let error = tx.query_all_raw(select()).await.unwrap_err();
     assert!(is_stale_plan(&error), "{error:?}");
     assert!(note_stale_plan(&error));
+    tx.rollback().await.unwrap();
 
-    // The pool hands out a fresh connection, where the statement is prepared again.
+    // The pool retires the old connection on acquire and opens a fresh one, where the statement is prepared again.
+    let pid_after: i32 = db
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT pg_backend_pid() AS pid",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "pid")
+        .unwrap();
+    assert_ne!(pid_before, pid_after);
     let rows = db.query_all_raw(select()).await.unwrap();
     let x: String = rows[0].try_get("", "x").unwrap();
     assert_eq!(x, "1");

@@ -27,7 +27,7 @@ resets tests.
 | | Postgres | MySQL | SQLite |
 |---|---|---|---|
 | Libraries | sqlx, SeaORM, Diesel, Toasty | sqlx, SeaORM, Diesel, Toasty | sqlx, SeaORM, Diesel |
-| On crates.io | Yes | Yes | No: held for RUSTSEC-2026-0459 |
+| On crates.io | Yes | Yes | Not yet (`RUSTSEC-2026-0459` retired on `sqlx` `0.9.1` / `libsqlite3-sys` `0.40`) |
 | Job queue, worker pool, schedules | `queue` feature, `axa-postgres-job-queue` | `axa-mysql-job-queue`, a crate on its own | `axa-sqlite-job-queue`, a crate on its own |
 | Transactional outbox (`outbox`) | Yes | No | No |
 | Idempotency keys (`idempotency`) | Yes | No | No |
@@ -41,11 +41,10 @@ row-level security, and `axa-test`'s databases are all Postgres only. Choose MyS
 the database is not yours to choose, and SQLite for a service on one machine that needs
 none of those.
 
-The SQLite crates build `libsqlite3-sys` 0.37, which has RUSTSEC-2026-0459: a crafted
-database and `-wal` file pair can return uninitialized memory. sqlx caps it below the
-fix, so `axa-sqlite-sqlx`, `axa-sqlite-seaorm`, and `axa-sqlite-diesel` are not on
-crates.io until sqlx raises the cap. `axa-sqlite-job-queue` is published, with the
-advisory stated in its README.
+With `sqlx` `0.9.1` (`libsqlite3-sys` `0.40`), `RUSTSEC-2026-0459` is resolved in the
+workspace; `axa-sqlite-sqlx`, `axa-sqlite-seaorm`, and `axa-sqlite-diesel` are not yet
+on crates.io pending their initial release. `axa-sqlite-job-queue` is published, and its
+README documents the historical advisory for `0.2.0`–`0.3.1`.
 
 ## Pick the library
 

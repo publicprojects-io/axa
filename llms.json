@@ -381,7 +381,7 @@
     },
     {
       "name": "axa-postgres-toasty",
-      "version": "0.3.1",
+      "version": "0.4.0",
       "description": "Toasty on PostgreSQL: connections, migrations, and test resets for Axum services.",
       "feature": "postgres-toasty",
       "readme": "crates/axa-postgres-toasty/README.md"
@@ -605,7 +605,7 @@
     },
     {
       "name": "axa-mysql-toasty",
-      "version": "0.3.1",
+      "version": "0.4.0",
       "description": "Toasty connections, migrations, and test resets for Axum services, on MySQL.",
       "feature": "mysql-toasty",
       "readme": "crates/axa-mysql-toasty/README.md"

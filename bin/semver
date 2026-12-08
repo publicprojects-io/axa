@@ -15,19 +15,53 @@
 # A crate published for the first time needs no change here; one held back needs its name
 # in `unpublished`.
 #
-# Usage: bin/semver [--list] [BASE]
-#   --list   print what would be checked, and check nothing
+# Usage: bin/semver [--list] [--shard K/N] [BASE]
+#   --list         print what would be checked, and check nothing
+#   --shard K/N    run only shard K of N (1-indexed; also reads SHARD=K/N)
 set -euf
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P) && cd "$ROOT"
 
 unpublished="axa-sqlite-sqlx axa-sqlite-seaorm axa-sqlite-diesel"
 
 list=0
-if [ "${1:-}" = "--list" ]; then
-  list=1
-  shift
-fi
+shard=${SHARD:-}
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --list)
+      list=1
+      shift
+      ;;
+    --shard)
+      shard=${2:?--shard requires K/N}
+      shift 2
+      ;;
+    --shard=*)
+      shard=${1#--shard=}
+      shift
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
 base=${1:-}
+
+shard_index=1
+shard_total=1
+if [ -n "$shard" ]; then
+  shard_index=${shard%/*}
+  shard_total=${shard#*/}
+  case "$shard_index:$shard_total" in
+    *[!0-9:]* | "" | *: | :*)
+      echo "bin/semver: invalid shard '$shard' (expected K/N)" >&2
+      exit 2
+      ;;
+  esac
+  if [ "$shard_total" -lt 1 ] || [ "$shard_index" -lt 1 ] || [ "$shard_index" -gt "$shard_total" ]; then
+    echo "bin/semver: shard '$shard' out of range" >&2
+    exit 2
+  fi
+fi
 
 everything() {
   names=$(ls crates)
@@ -52,14 +86,85 @@ else
   fi
 fi
 
-set --
+# Measured durations (seconds) from the 0.25.0 release merge, used to assign longest
+# comparisons first onto the least-loaded shard. Small selections (<= 4 units) stay on
+# shard 1 so extra shards exit immediately without duplicating builds.
+unit_cost() {
+  case "$1" in
+    axa) echo 180 ;;
+    axa-test) echo 81 ;;
+    axa-postgres-seaorm) echo 77 ;;
+    axa-mysql-seaorm) echo 75 ;;
+    axa-transactional-outbox) echo 65 ;;
+    axa-storage-with-apache-arrow-and-aws | axa-keycloak-auth | axa-opentelemetry) echo 60 ;;
+    axa-postgres-diesel | axa-mysql-diesel | axa-postgres-toasty | axa-mysql-toasty | axa-mssql) echo 55 ;;
+    axa-postgres-job-queue | axa-mysql-job-queue | axa-sqlite-job-queue) echo 50 ;;
+    axa-postgres-sqlx | axa-mysql-sqlx | axa-request-rate-limit | axa-web-session | axa-idempotency-key | axa-http-client | axa-mail | axa-redis-cache) echo 45 ;;
+    *) echo 25 ;;
+  esac
+}
+
+units=""
+unit_count=0
 for name in $names; do
   case " $unpublished " in
     *" $name "*) continue ;;
   esac
   [ -d "crates/$name" ] || continue
-  set -- "$@" -p "$name"
+  units="$units $name"
+  unit_count=$(( unit_count + 1 ))
 done
+if [ "$root" = 1 ]; then
+  units="$units axa"
+  unit_count=$(( unit_count + 1 ))
+fi
+
+selected_units=""
+if [ "$shard_total" -le 1 ] || [ "$unit_count" -le 4 ]; then
+  if [ "$shard_index" -eq 1 ]; then
+    selected_units=$units
+  fi
+else
+  sorted_units=$(
+    for u in $units; do
+      printf '%s %s\n' "$(unit_cost "$u")" "$u"
+    done | sort -rn -k1,1 -k2,2 | awk '{print $2}'
+  )
+  k=1
+  while [ "$k" -le "$shard_total" ]; do
+    eval "load_$k=0"
+    k=$(( k + 1 ))
+  done
+  for u in $sorted_units; do
+    c=$(unit_cost "$u")
+    best=1
+    eval "best_load=\$load_1"
+    k=2
+    while [ "$k" -le "$shard_total" ]; do
+      eval "k_load=\$load_$k"
+      if [ "$k_load" -lt "$best_load" ]; then
+        best=$k
+        best_load=$k_load
+      fi
+      k=$(( k + 1 ))
+    done
+    eval "load_$best=\$(( best_load + c ))"
+    if [ "$best" -eq "$shard_index" ]; then
+      selected_units="$selected_units $u"
+    fi
+  done
+fi
+
+set --
+selected_root=0
+for unit in $selected_units; do
+  if [ "$unit" = "axa" ]; then
+    selected_root=1
+  else
+    set -- "$@" -p "$unit"
+  fi
+done
+root=$selected_root
 
 # Every feature `axa` has but the SQLite ones, which the published `axa` lacks.
 features=$(sed -n '/^\[features\]/,/^\[dependencies\]/p' Cargo.toml |
@@ -78,5 +183,9 @@ if [ "$root" = 1 ]; then
   cargo semver-checks check-release -p axa --features "$features"
 fi
 if [ "$#" -eq 0 ] && [ "$root" = 0 ]; then
-  echo "bin/semver: no published crate changed since $base"
+  if [ "$shard_total" -gt 1 ]; then
+    echo "bin/semver: shard $shard_index/$shard_total has no crates to check"
+  else
+    echo "bin/semver: no published crate changed since $base"
+  fi
 fi

@@ -5,6 +5,71 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `axa-request-rate-limit`: added `Store::connect_redis` installing the `aws-lc-rs` crypto
+  provider for `rediss://` URLs and a `post-quantum-cryptography` feature wired from
+  `axa`'s `post-quantum-cryptography` feature.
+- `axa-web-session`: added `persist(&session)` for opt-in custom state that remains stored
+  across `Session::renew()`.
+- `axa-sqlite-job-queue`, `axa-postgres-job-queue`, `axa-mysql-job-queue`: added
+  `ScheduleInfo::ended_at` for exhausted bounded cron schedules (plus
+  `axa_sqlite_job_queue::ADD_SCHEDULE_ENDED`).
+- Tooling: added `bin/test-ignored` covering all ignored DB/Redis/MSSQL/S3 suites,
+  `--shard K/N` support in `bin/semver` (used across 3 shards in CI), workspace-wide
+  40-package reporting in `bin/llvm-cov` (`SUMMARY_ONLY=1` and `WORKSPACE_FAIL_UNDER`),
+  and `--all-features --profile=mutants` defaults in `bin/mutants-diff`.
+- `axa::queue`: added `warn_if_unserved_for<D>(&AppContext<D>, ...)` alongside
+  `warn_if_unserved` for services naming an explicit database pool type `D`.
+
+### Changed
+
+- `axa::tls` & docs: updated `SRV-23` and the post-quantum guide for `rustls` 0.23.48, whose
+  `aws-lc-rs` provider now places `X25519MLKEM768` first in `DEFAULT_KX_GROUPS` even
+  without `prefer-post-quantum`.
+- `axa-postgres-toasty` & `axa-mysql-toasty` (`0.4.0`): upgraded `toasty` and `toasty-core`
+  from `0.11` to `0.12` (unlocking `sqlx` `0.9.1` and retiring `RUSTSEC-2026-0459`, `T-60`).
+- `axa-postgres-sqlx` & `axa-postgres-seaorm`: `sqlx` `0.9.1` automatically retries stale
+  prepared statements (`0A000`) outside transactions, while transactional stale plans
+  continue to retire older pooled connections and answer `503` (`SQX-11`, `SOR-7`,
+  `DB-10`).
+- `axa-web-session`: replaced linear fresh-ID scans with an O(1) bounded `FreshIds` set,
+  and stopped calling `session.renew()` on expired requests in opt-in mode.
+
+### Fixed
+
+- `axa-idempotency-key`: kept heartbeat lease renewal active while collecting response
+  bodies and settling the key in `settle` (`IDM-11`).
+- `axa-sqlite-job-queue`, `axa-postgres-job-queue`, `axa-mysql-job-queue`: committed the
+  final occurrence of bounded cron schedules (`TimeSearchLimitExceeded` -> `ended_at`) so
+  sibling schedules keep running, supervised synchronous panics before returning a future
+  in `handle` and `handle_with_tenant`, recovered out-of-band deleted schedule rows on the
+  next tick, defaulted `due_at` via `COALESCE(..., UTC_TIMESTAMP(6))` in MySQL
+  `SCHEDULE_SEEN` when switching a `cron` schedule back to `Schedule::every` without
+  `first_at`, and guarded `MARK_LOST` against clobbering operator-released jobs.
+- `axa-transactional-outbox`: moved publisher closure invocation inside the spawned task in
+  `Outbox::run` (`OBX-11`), polled `HEARTBEAT` on a dedicated single-connection
+  `heartbeat_pool` without blocking `publish_timeout` or starving `settle` (`OBX-12`),
+  continued sealed-payload scanning past page 8 in `Outbox::run` and reset `scan_from` in
+  `Outbox::opening` (`OBX-34`), rebuilt legacy 3-column `axa_outbox_owed_line` indexes in
+  `OWED_LINE`, locked triggers safely to `TG_TABLE_SCHEMA` (`SET search_path = pg_catalog`)
+  for non-`public` schemas (`OBX-39`), and wrapped `erase` in `SAVEPOINT axa_outbox_erase`
+  for `REPEATABLE READ`/`SERIALIZABLE` callers (`OBX-42`).
+- `axa` & `axa-webhooks`: returned complete `413` problem responses (`payload_too_large` /
+  `webhook_body_too_large`) when compressed wire or decoded bodies exceed limits (`MID-29`,
+  `WHK-5`).
+- `axa-storage-with-apache-arrow-and-aws`: staged local writes as `#stage#{number}` and
+  dropped the handle before renaming so 254- and 255-byte component names succeed (`STO-4`).
+- `axa-paseto-auth`: rejected empty or whitespace-only `sub` claims in `Guard::claims`
+  (`PST-3`).
+- `axa-web-session`: preserved existing unsigned development session cookies across
+  `Session::renew()` while still blocking bare `store=true` cookie persistence (`SES-11`).
+- Dependencies: raised `serde_json = "1.0.157"` in all manifests and updated `Cargo.lock`
+  for `RUSTSEC-2026-0649` and `RUSTSEC-2026-0650`; upgraded `sqlx` to `0.9.1` and
+  `libsqlite3-sys` to `0.40.0` (retiring `RUSTSEC-2026-0459` from `.cargo/audit.toml` and
+  `deny.toml`, `T-60`); updated `croner` to `5.0.1`, `jsonschema` to `0.63.2`, and
+  `taiki-e/install-action` to `v2.90.11`.
+
 ## [0.25.0] - 2026-12-06
 
 This covers `axa` 0.25.0, `axa-test` 0.16.0, and `axa-accepts-version-negotiation` 0.3.1, `axa-api-tokens` 0.1.1, `axa-cursor-pagination` 0.1.5, `axa-http-client` 0.2.3, `axa-idempotency-key` 0.3.1, `axa-keycloak-auth` 0.5.4, `axa-mail` 0.1.4, `axa-minijinja-templates` 0.1.1, `axa-mssql` 0.1.1, `axa-mysql-diesel` 0.3.2, `axa-mysql-job-queue` 0.5.1, `axa-mysql-seaorm` 0.2.1, `axa-mysql-sqlx` 0.2.1, `axa-mysql-toasty` 0.3.1, `axa-openapi-docs` 0.1.2, `axa-opentelemetry` 0.1.2, `axa-paseto-auth` 0.7.4, `axa-postgres-diesel` 0.4.2, `axa-postgres-job-queue` 0.7.1, `axa-postgres-seaorm` 0.4.2, `axa-postgres-sqlx` 0.2.2, `axa-postgres-toasty` 0.3.1, `axa-redis-cache` 0.3.1, `axa-request-rate-limit` 0.3.5, `axa-sqlite-job-queue` 0.3.1, `axa-storage-with-apache-arrow-and-aws` 0.1.1, `axa-tracing` 0.1.2, `axa-transactional-outbox` 0.5.0, `axa-web-session` 0.3.3, `axa-webhooks` 0.1.3. No other crate is published. To upgrade, read [Upgrading to Axa 0.25](help/upgrading-to-0.25/index.md). The published `axa` lacks the `sqlite-*` features, as the SQLite crates stay unpublished, except `axa-sqlite-job-queue`.

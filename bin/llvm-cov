@@ -1,18 +1,76 @@
 #!/bin/sh
 # Test coverage with cargo-llvm-cov (`cargo install cargo-llvm-cov`): `make coverage`.
 #
-# Runs two sections and merges what they cover into one report in docs/coverage
-# (html/, llvm-cov.json, lcov.info), and prints the summary. Extra arguments go to the
-# tests, so with AXA_TEST_DB_URL and the others set, `bin/llvm-cov --ignored` adds the
-# database tests, as CI runs them. Set FAIL_UNDER (percent of lines) to fail below a floor.
+# Runs two sections and merges what they cover into one report across all 40 workspace
+# packages in docs/coverage (html/, llvm-cov.json, lcov.info), and prints the summary.
+# Extra arguments (or arguments after `--`) go to the tests, so with AXA_TEST_DB_URL and
+# the others set, `bin/llvm-cov --ignored` adds the database tests, as CI runs them.
+# Options / environment variables:
+#   --summary-only / SUMMARY_ONLY=1              skip writing HTML/lcov/json files (CI)
+#   --json-only / JSON_ONLY=1                    write only docs/coverage/llvm-cov.json
+#   --fail-under N / FAIL_UNDER=N                minimum line percentage for `-p axa`
+#   --workspace-fail-under N / WORKSPACE_FAIL_UNDER=N
+#                                                minimum line percentage across workspace
 set -euf
 BASE=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P) && cd "$BASE"
+SUMMARY_ONLY=${SUMMARY_ONLY:-0}
+JSON_ONLY=${JSON_ONLY:-0}
+FAIL_UNDER=${FAIL_UNDER:-}
+WORKSPACE_FAIL_UNDER=${WORKSPACE_FAIL_UNDER:-}
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --summary-only)
+      SUMMARY_ONLY=1
+      shift
+      ;;
+    --json-only)
+      JSON_ONLY=1
+      shift
+      ;;
+    --fail-under)
+      FAIL_UNDER=${2:?--fail-under requires a percentage}
+      shift 2
+      ;;
+    --fail-under=*)
+      FAIL_UNDER=${1#--fail-under=}
+      shift
+      ;;
+    --workspace-fail-under)
+      WORKSPACE_FAIL_UNDER=${2:?--workspace-fail-under requires a percentage}
+      shift 2
+      ;;
+    --workspace-fail-under=*)
+      WORKSPACE_FAIL_UNDER=${1#--workspace-fail-under=}
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
 out="docs/coverage"
 # Test helpers and generated code, not the library under test.
 ignore='(\.cargo/registry/|/rustc/|crates/[^/]+/tests/|(^|/)tests/|(^|/)examples/|(^|/)templates/)'
 # The two shutdown tests start their own binary again as a server and wait for it to say
 # it is ready, which the instrumented binary does not in time. `cargo test` runs them.
 skip="lets_a_request_in_flight_finish_and_exits_cleanly"
+
+# Build the full list of workspace `-p <pkg>` flags because `cargo llvm-cov report`
+# defaults to `-p axa` alone when no package flags are passed.
+ws_pkgs="-p axa"
+set +f
+for manifest in crates/*/Cargo.toml; do
+  [ -f "$manifest" ] || continue
+  pkg=$(sed -n '/^\[package\]/,/^\[/{/^name = "/s/^name = "\(.*\)"/\1/p;}' "$manifest")
+  if [ -n "$pkg" ]; then
+    ws_pkgs="$ws_pkgs -p $pkg"
+  fi
+done
+set -f
 
 cargo llvm-cov clean --workspace
 # 1. Every package and feature.
@@ -21,9 +79,25 @@ cargo llvm-cov --no-report --workspace --all-features --no-fail-fast -- --skip "
 # such as the health routes', which every all-features build leaves out.
 cargo llvm-cov --no-report -p axa --no-fail-fast -- --skip "$skip" "$@"
 
-rm -rf "$out"; mkdir -p "$out"
-cargo llvm-cov report --ignore-filename-regex "$ignore" --html --output-dir "$out"
-# `--html` writes to "$out/html"; keep that layout.
-cargo llvm-cov report --ignore-filename-regex "$ignore" --json --summary-only --output-path "$out/llvm-cov.json"
-cargo llvm-cov report --ignore-filename-regex "$ignore" --lcov --output-path "$out/lcov.info"
-cargo llvm-cov report --ignore-filename-regex "$ignore" ${FAIL_UNDER:+--fail-under-lines "$FAIL_UNDER"}
+if [ "${SUMMARY_ONLY:-0}" != 1 ]; then
+  if [ "${JSON_ONLY:-0}" = 1 ]; then
+    mkdir -p "$out"
+    # shellcheck disable=SC2086
+    cargo llvm-cov report $ws_pkgs --ignore-filename-regex "$ignore" --json --summary-only --output-path "$out/llvm-cov.json"
+  else
+    rm -rf "$out"; mkdir -p "$out"
+    # shellcheck disable=SC2086
+    cargo llvm-cov report $ws_pkgs --ignore-filename-regex "$ignore" --html --output-dir "$out"
+    # `--html` writes to "$out/html"; keep that layout.
+    # shellcheck disable=SC2086
+    cargo llvm-cov report $ws_pkgs --ignore-filename-regex "$ignore" --json --summary-only --output-path "$out/llvm-cov.json"
+    # shellcheck disable=SC2086
+    cargo llvm-cov report $ws_pkgs --ignore-filename-regex "$ignore" --lcov --output-path "$out/lcov.info"
+  fi
+fi
+
+echo "=== axa crate coverage ==="
+cargo llvm-cov report -p axa --ignore-filename-regex "$ignore" ${FAIL_UNDER:+--fail-under-lines "$FAIL_UNDER"}
+echo "=== workspace coverage (all packages) ==="
+# shellcheck disable=SC2086
+cargo llvm-cov report $ws_pkgs --ignore-filename-regex "$ignore" ${WORKSPACE_FAIL_UNDER:+--fail-under-lines "$WORKSPACE_FAIL_UNDER"}

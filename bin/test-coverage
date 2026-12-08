@@ -6,6 +6,6 @@
 set -euf
 BASE=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P) && cd "$BASE"
 dst="docs/coverage/llvm-cov.json"
-bin/llvm-cov "$@"
+JSON_ONLY=1 bin/llvm-cov "$@"
 git add -- "$dst"
 git commit -m "Update $dst" -- "$dst"

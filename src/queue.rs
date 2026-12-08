@@ -45,7 +45,16 @@ impl From<axa_postgres_job_queue::Error> for Error {
 ///
 /// Queued jobs then wait forever, and nothing else says so: the request that
 /// queued the job has already succeeded.
+#[expect(
+    clippy::must_use_candidate,
+    reason = "callers may invoke solely for the boot warning log"
+)]
 pub fn warn_if_unserved(ctx: &AppContext, worker_running: bool) -> bool {
+    warn_if_unserved_for(ctx, worker_running)
+}
+
+/// As [`warn_if_unserved`], for an explicit [`AppContext<D>`] database type `D`.
+pub fn warn_if_unserved_for<D>(ctx: &AppContext<D>, worker_running: bool) -> bool {
     let unserved = ctx.queue_provider.is_some() && !worker_running;
     if unserved {
         tracing::warn!(
@@ -600,6 +609,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_service_with_a_queue_warns_only_when_no_worker_is_running() {
+        struct CustomDb;
         let defaults = Defaults {
             database: "",
             ..Defaults::default()
@@ -614,6 +624,23 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             assert!(warn_if_unserved(&ctx, false));
             assert!(!warn_if_unserved(&ctx, true));
+        });
+
+        let custom_defaults = Defaults {
+            database: "",
+            ..Defaults::default()
+        };
+        let config = Config::from_lookup(&Environment::Test, &custom_defaults, |_| None).unwrap();
+        let mut custom_ctx = AppContext::new(Environment::Test, CustomDb, config);
+        assert!(!warn_if_unserved_for(&custom_ctx, false));
+        custom_ctx.queue_provider = Some(Arc::new(Queue::unreachable()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(warn_if_unserved_for(&custom_ctx, false));
+            assert!(!warn_if_unserved_for(&custom_ctx, true));
         });
     }
 

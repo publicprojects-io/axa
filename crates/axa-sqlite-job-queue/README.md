@@ -10,14 +10,9 @@ Depend on this crate and register closures; it is not yet a feature of `axa`. Se
 
 ## Security advisory
 
-This crate builds the `libsqlite3-sys` that sqlx 0.9.0 allows, which is below 0.38 and has
+Releases `0.2.0` through `0.3.1` built the `libsqlite3-sys` (`0.37`) that `sqlx` `0.9.0` allowed, which has
 [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html): a crafted
-database and `-wal` file pair can make queries return uninitialized memory. It is local,
-and needs files a less trusted party wrote. Point the queue only at a database file your
-service creates and owns. Any build on sqlx's SQLite driver has the same library, and one
-crate may link `sqlite3`, so this crate cannot take the fix in 0.39 until sqlx raises its
-cap ([sqlx PR #4502](https://github.com/transact-rs/sqlx/pull/4502), merged and not yet
-released). The next release after that will build the fixed library.
+database and `-wal` file pair can make queries return uninitialized memory. `sqlx` `0.9.1` raises the cap to allow `libsqlite3-sys` `0.40`, resolving `RUSTSEC-2026-0459` in the workspace and in releases built with `sqlx` `0.9.1+`. As good practice, still point the queue only at a database file your service creates and owns.
 
 ## License
 

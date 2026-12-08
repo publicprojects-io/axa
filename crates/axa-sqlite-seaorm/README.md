@@ -39,8 +39,7 @@ service's `AppContext::db`, or depend on this crate alone.
 
 ## Not yet published
 
-The `libsqlite3-sys` 0.37 that sqlx 0.9 pins has the advisory RUSTSEC-2026-0459, so
-this crate is held from crates.io until sqlx releases the fix.
+`RUSTSEC-2026-0459` is resolved on `sqlx` `0.9.1` and `libsqlite3-sys` `0.40`; this crate awaits its initial release on crates.io.
 
 ## License
 

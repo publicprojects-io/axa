@@ -14,12 +14,14 @@ default = []
 # A limit shared across replicas, counted in Postgres.
 postgres = ["dep:sqlx", "dep:thiserror", "dep:hmac", "dep:sha2"]
 # A limit shared across replicas, counted in Redis.
-redis = ["dep:redis", "dep:thiserror", "dep:hmac", "dep:sha2"]
+redis = ["dep:redis", "dep:rustls", "dep:thiserror", "dep:hmac", "dep:sha2"]
+# TLS key exchange prefers the hybrid `X25519MLKEM768`, offering it first.
+post-quantum-cryptography = ["rustls?/prefer-post-quantum"]
 
 [dependencies]
 axa-problem = { version = "0.2.0", path = "../axa-problem" }
 axum = "0.8"
-serde_json = "1"
+serde_json = "1.0.157"
 tracing = "0.1"
 # For `shared`, which only the `postgres` and `redis` features build.
 thiserror = { version = "2", optional = true }
@@ -28,6 +30,7 @@ hmac = { version = "0.13", optional = true }
 sha2 = { version = "0.11", optional = true }
 sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-aws-lc-rs"], optional = true }
 redis = { version = "1.8", default-features = false, features = ["tokio-comp", "tokio-rustls-comp", "connection-manager", "tls-rustls-webpki-roots"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"], optional = true }
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-aws-lc-rs"] }

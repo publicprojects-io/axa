@@ -1,6 +1,6 @@
 [package]
 name = "axa-postgres-toasty"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 rust-version.workspace = true
 authors = ["Joel Parker Henderson <joel@joelparkerhenderson.com>"]
@@ -10,8 +10,8 @@ repository = "https://github.com/publicprojects-io/axa/"
 license = "MIT OR Apache-2.0 OR BSD-3-Clause OR GPL-2.0-only OR GPL-3.0-only OR OGL-UK-3.0 OR CC-BY-NC-SA-4.0"
 
 [dependencies]
-toasty = { version = "0.11", default-features = false, features = ["postgresql", "migration"] }
-toasty-core = "0.11"
+toasty = { version = "0.12", default-features = false, features = ["postgresql", "migration"] }
+toasty-core = "0.12"
 # To install aws-lc-rs as the process's TLS provider before connecting, as the driver
 # builds `ring` too, and rustls then picks neither by itself.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }

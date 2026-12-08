@@ -470,3 +470,161 @@ fn relative_markdown_links_resolve() {
         broken.join("\n")
     );
 }
+
+#[test]
+fn bin_test_ignored_covers_every_spec_database_command() {
+    let root = repo_root();
+    let spec = std::fs::read_to_string(root.join("spec/index.md")).unwrap();
+    let out = std::process::Command::new("sh")
+        .arg(root.join("bin/test-ignored"))
+        .arg("--list")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "bin/test-ignored --list failed");
+    let listed: BTreeSet<String> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    let mut checked = 0_usize;
+    let mut missing = Vec::new();
+    for line in spec.lines() {
+        let Some((_, rest)) = line.split_once("cargo test ") else {
+            continue;
+        };
+        let cmd = format!("cargo test {}", rest.trim());
+        if !cmd.contains("--ignored") || cmd.contains("# in examples/") {
+            continue;
+        }
+        checked = checked.checked_add(1).unwrap();
+        if !listed.contains(&cmd) {
+            missing.push(cmd);
+        }
+    }
+    assert!(
+        checked > 20,
+        "unexpectedly few spec ignored commands: {checked}"
+    );
+    assert!(
+        missing.is_empty(),
+        "bin/test-ignored is missing spec section 5 commands:\n{}",
+        missing.join("\n")
+    );
+}
+
+fn parse_semver_list(stdout: &[u8]) -> (BTreeSet<String>, bool) {
+    let text = String::from_utf8(stdout.to_vec()).expect("bin/semver --list output must be UTF-8");
+    let mut crates = BTreeSet::new();
+    let mut axa = false;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("crates:") {
+            let mut tokens = rest.split_whitespace();
+            while let Some(flag) = tokens.next() {
+                if flag == "-p" {
+                    let pkg = tokens.next().expect("-p must be followed by crate name");
+                    assert!(crates.insert(pkg.to_string()), "duplicate crate {pkg}");
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("axa:") {
+            axa = rest.trim() == "1";
+        }
+    }
+    (crates, axa)
+}
+
+fn run_semver_list(
+    root: &Path,
+    shard: Option<&str>,
+    base: Option<&str>,
+) -> (BTreeSet<String>, bool) {
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg(root.join("bin/semver"))
+        .arg("--list")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    if let Some(s) = shard {
+        cmd.arg("--shard").arg(s);
+    }
+    if let Some(b) = base {
+        cmd.arg(b);
+    }
+    let out = cmd.output().expect("bin/semver --list process must spawn");
+    assert!(out.status.success(), "bin/semver --list failed");
+    parse_semver_list(&out.stdout)
+}
+
+fn assert_semver_shards_cover_unsharded(
+    root: &Path,
+    base: Option<&str>,
+    expect_all_nonempty: bool,
+) {
+    let (all_crates, all_axa) = run_semver_list(root, None, base);
+    let mut union_crates = BTreeSet::new();
+    let mut union_axa = 0_usize;
+    let mut shard_sizes = Vec::new();
+    for shard in ["1/3", "2/3", "3/3"] {
+        let (crates, axa) = run_semver_list(root, Some(shard), base);
+        let size = crates
+            .len()
+            .checked_add(usize::from(axa))
+            .expect("shard size fits in usize");
+        shard_sizes.push(size);
+        if expect_all_nonempty {
+            assert!(size > 0, "shard {shard} unexpectedly empty");
+        }
+        for pkg in crates {
+            assert!(
+                union_crates.insert(pkg.clone()),
+                "crate {pkg} duplicated across shards"
+            );
+        }
+        if axa {
+            union_axa = union_axa.checked_add(1).expect("shard count fits in usize");
+        }
+    }
+    assert_eq!(union_crates, all_crates);
+    assert_eq!(union_axa, usize::from(all_axa));
+
+    let total_units = all_crates
+        .len()
+        .checked_add(usize::from(all_axa))
+        .expect("total unit count fits in usize");
+    if total_units <= 4 {
+        assert_eq!(
+            shard_sizes.get(1).copied(),
+            Some(0),
+            "small selection should stay on shard 1"
+        );
+        assert_eq!(
+            shard_sizes.get(2).copied(),
+            Some(0),
+            "small selection should stay on shard 1"
+        );
+    }
+}
+
+#[test]
+fn bin_semver_shards_partition_every_selection_without_overlap_or_loss() {
+    let root = repo_root();
+    assert_semver_shards_cover_unsharded(root, None, true);
+    assert_semver_shards_cover_unsharded(
+        root,
+        Some("0000000000000000000000000000000000000000"),
+        true,
+    );
+    assert_semver_shards_cover_unsharded(root, Some("HEAD"), false);
+
+    let has_parent = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", "HEAD~1"])
+        .current_dir(root)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if has_parent {
+        assert_semver_shards_cover_unsharded(root, Some("HEAD~1"), false);
+    }
+}

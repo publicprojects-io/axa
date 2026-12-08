@@ -332,8 +332,8 @@ const SETUP_SCHEDULE: &str = "CREATE TABLE IF NOT EXISTS axa_schedule (
 /// into, and its triggers refuse every change. A job row is state, and retention
 /// deletes it, so an act names its job by id with no foreign key, and keeps the job's
 /// name and attempts as they were when the act was done.
-/// A schedule's cron pattern, when it has one instead of an interval.
-const SETUP_SCHEDULE_CRON: &str = "ALTER TABLE axa_schedule ADD COLUMN IF NOT EXISTS cron TEXT";
+/// A schedule's cron pattern and optional termination time.
+const SETUP_SCHEDULE_CRON: &str = "ALTER TABLE axa_schedule ADD COLUMN IF NOT EXISTS cron TEXT, ADD COLUMN IF NOT EXISTS ended_at TIMESTAMPTZ";
 const SETUP_ACTS: &str = "CREATE TABLE IF NOT EXISTS axa_job_acts (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     job_id UUID NOT NULL,
@@ -450,10 +450,15 @@ const STATUS: &str = "SELECT id, name, status, attempts, max_attempts, priority,
     timeout_ms, tenant, unique_key, run_at, started_at, created_at, updated_at FROM axa_queue WHERE id = $1";
 /// A run that lost its claim stops, and its job waits for a person. Another run
 /// may hold the row by now, and this stops that one too, at its next report.
-/// A row already completed is left alone.
+/// A row already completed or already released/retried at or after this run's attempt
+/// is left alone.
 const MARK_LOST: &str =
     "UPDATE axa_queue SET status = 'needs_review', error = $2, updated_at = now()
-    WHERE id = $1 AND status IN ('queued', 'running', 'failed')";
+    WHERE id = $1 AND status IN ('queued', 'running', 'failed')
+      AND NOT EXISTS (
+          SELECT 1 FROM axa_job_acts
+          WHERE job_id = $1 AND act IN ('released', 'retried') AND attempts >= $3
+      )";
 /// Cancel a queued job and keep the act, in one statement. A job in any other state
 /// changes nothing and writes no act.
 const CANCEL: &str = "WITH changed AS (
@@ -504,17 +509,23 @@ const COUNTS: &str = "SELECT
 /// Make the row, or say this schedule is still in code: restore it if it was
 /// archived, and note the interval or pattern. A changed pattern takes its next time,
 /// `$2`, from the new pattern. A cron schedule's first time is `$2`, its next after now.
-const SCHEDULE_CREATE: &str = "INSERT INTO axa_schedule (name, due_at, interval_ms, cron)
-    VALUES ($1, COALESCE($2, now()), $3, $4)
+const SCHEDULE_CREATE: &str = "INSERT INTO axa_schedule (name, due_at, interval_ms, cron, ended_at)
+    VALUES ($1, COALESCE($2, now()), $3, $4, CASE WHEN $5 THEN now() ELSE NULL END)
     ON CONFLICT (name) DO UPDATE
     SET seen_at = now(), archived_at = NULL, interval_ms = EXCLUDED.interval_ms,
         cron = EXCLUDED.cron,
         due_at = CASE WHEN EXCLUDED.cron IS NOT NULL
                        AND axa_schedule.cron IS DISTINCT FROM EXCLUDED.cron
-                  THEN EXCLUDED.due_at ELSE axa_schedule.due_at END";
+                  THEN EXCLUDED.due_at
+                  WHEN EXCLUDED.cron IS NULL AND axa_schedule.cron IS NOT NULL
+                  THEN EXCLUDED.due_at ELSE axa_schedule.due_at END,
+        ended_at = CASE WHEN EXCLUDED.cron IS DISTINCT FROM axa_schedule.cron
+                         OR EXCLUDED.interval_ms IS DISTINCT FROM axa_schedule.interval_ms
+                    THEN EXCLUDED.ended_at ELSE axa_schedule.ended_at END";
 const SCHEDULE_LOCK: &str =
     "SELECT last_job, due_at <= now() AS due, now() AS now FROM axa_schedule
-    WHERE name = $1 AND archived_at IS NULL FOR UPDATE SKIP LOCKED";
+    WHERE name = $1 AND archived_at IS NULL AND ended_at IS NULL FOR UPDATE SKIP LOCKED";
+const SCHEDULE_EXISTS: &str = "SELECT EXISTS (SELECT 1 FROM axa_schedule WHERE name = $1)";
 /// Archive schedules no live process has in code. A row any process still ticks
 /// is seen within a minute, so one unseen for `stale_minutes` is in none, and an
 /// old replica in a rolling deploy keeps its schedules until it stops.
@@ -522,7 +533,7 @@ const SCHEDULE_ARCHIVE: &str = "UPDATE axa_schedule SET archived_at = now(), upd
     WHERE archived_at IS NULL AND name <> ALL($1)
       AND seen_at < now() - make_interval(mins => $2)";
 const SCHEDULES: &str = "SELECT s.name, s.interval_ms, s.cron, s.due_at, s.last_job, s.seen_at,
-    s.archived_at, s.created_at, q.status AS last_status, q.error AS last_error
+    s.archived_at, s.ended_at, s.created_at, q.status AS last_status, q.error AS last_error
     FROM axa_schedule s LEFT JOIN axa_queue q ON q.id = s.last_job ORDER BY s.name";
 const SCHEDULE_BUSY: &str = "SELECT EXISTS (SELECT 1 FROM axa_queue
     WHERE id = $1 AND status IN ('queued', 'running'))";
@@ -536,6 +547,10 @@ const SCHEDULE_ADVANCE: &str = "UPDATE axa_schedule
 /// A cron schedule's next due time, `$2`, the pattern's next after now.
 const SCHEDULE_ADVANCE_TO: &str = "UPDATE axa_schedule
     SET due_at = $2, last_job = COALESCE($3, last_job), seen_at = now(), updated_at = now()
+    WHERE name = $1";
+/// Marks a cron schedule ended after its final occurrence.
+const SCHEDULE_END: &str = "UPDATE axa_schedule
+    SET ended_at = now(), last_job = COALESCE($2, last_job), seen_at = now(), updated_at = now()
     WHERE name = $1";
 
 /// The statements that make the queue's tables, in order, each safe to repeat. A
@@ -1230,11 +1245,16 @@ impl Times {
     }
 }
 
-/// The time after `now` a cron pattern names, in UTC.
-fn next_after(cron: &croner::Cron, now: Timestamp) -> Result<Timestamp> {
-    cron.find_next_occurrence(&InUtc(now), false)
-        .map(|next| next.0)
-        .map_err(|error| Error::Job(format!("the cron pattern has no next time: {error}")))
+/// The time after `now` a cron pattern names, in UTC, or `None` when the pattern has no
+/// more occurrences.
+fn next_after(cron: &croner::Cron, now: Timestamp) -> Result<Option<Timestamp>> {
+    match cron.find_next_occurrence(&InUtc(now), false) {
+        Ok(next) => Ok(Some(next.0)),
+        Err(croner::errors::CronError::TimeSearchLimitExceeded) => Ok(None),
+        Err(error) => Err(Error::Job(format!(
+            "the cron pattern has no next time: {error}"
+        ))),
+    }
 }
 
 /// An instant as `croner` reads it, on a wall clock in UTC, which has no daylight
@@ -1375,7 +1395,7 @@ impl Schedule {
                 "the schedule {name} has a bad cron pattern: {error}"
             ))
         })?;
-        if next_after(&cron, Timestamp::now()).is_err() {
+        if !matches!(next_after(&cron, Timestamp::now()), Ok(Some(_))) {
             return Err(Error::Schedule(format!(
                 "the cron pattern of the schedule {name} names no time to come"
             )));
@@ -1453,6 +1473,8 @@ pub struct ScheduleInfo {
     /// When it was archived, as no live process had it in code. An archived
     /// schedule queues nothing, and a schedule of that name in code restores it.
     pub archived_at: Option<Timestamp>,
+    /// When a cron schedule ran its final occurrence and has no more times to come.
+    pub ended_at: Option<Timestamp>,
     /// When its row was made.
     pub created_at: Timestamp,
 }
@@ -1666,7 +1688,7 @@ impl Queue {
         .execute(&self.pool)
         .await?;
         sqlx::query(
-            "SELECT name, due_at, last_job, interval_ms, cron, seen_at, archived_at FROM axa_schedule LIMIT 0",
+            "SELECT name, due_at, last_job, interval_ms, cron, seen_at, archived_at, ended_at FROM axa_schedule LIMIT 0",
         )
             .execute(&self.pool)
             .await?;
@@ -1731,8 +1753,8 @@ impl Queue {
                     .to_string()
                     .into())));
             }
-            let job = handler(args);
-            Box::pin(async move { job.await.map_err(Failure::from_error) })
+            let handler = Arc::clone(&handler);
+            Box::pin(async move { handler(args).await.map_err(Failure::from_error) })
         });
         self.handlers.insert(name.into(), run);
     }
@@ -1749,8 +1771,8 @@ impl Queue {
     {
         let handler = Arc::new(handler);
         let run: Handler = Arc::new(move |tenant, args| {
-            let job = handler(tenant, args);
-            Box::pin(async move { job.await.map_err(Failure::from_error) })
+            let handler = Arc::clone(&handler);
+            Box::pin(async move { handler(tenant, args).await.map_err(Failure::from_error) })
         });
         self.handlers.insert(name.into(), run);
     }
@@ -1995,38 +2017,68 @@ impl Queue {
             .insert(name.to_string(), tokio::time::Instant::now());
     }
 
+    async fn sync_schedule(&self, schedule: &Schedule) -> Result<()> {
+        let (first, ended) = match &schedule.times {
+            Times::Every(_) => (schedule.first, false),
+            Times::Cron(cron, _) => {
+                let now: jiff_sqlx::Timestamp = sqlx::query_scalar("SELECT now()")
+                    .fetch_one(&self.pool)
+                    .await?;
+                let next = next_after(cron, now.to_jiff())?;
+                (next, next.is_none())
+            }
+        };
+        sqlx::query(SCHEDULE_CREATE)
+            .bind(&schedule.name)
+            .bind(first.map(jiff_sqlx::Timestamp::from))
+            .bind(schedule.times.interval().map(millis))
+            .bind(schedule.times.pattern())
+            .bind(ended)
+            .execute(&self.pool)
+            .await?;
+        self.mark_schedule_synced(&schedule.name);
+        Ok(())
+    }
+
     /// One schedule's tick, returning whether it queued a job.
     async fn tick(&self, schedule: &Schedule) -> Result<bool> {
         // Outside the transaction: an upsert locks the row it meets, and replicas
         // would then wait on each other instead of skipping. Sync only on the first
         // tick and periodically thereafter to avoid per-second upsert churn.
+        let mut synced = false;
         if self.needs_schedule_sync(&schedule.name) {
-            let first = match &schedule.times {
-                Times::Every(_) => schedule.first,
-                Times::Cron(cron, _) => {
-                    let now: jiff_sqlx::Timestamp = sqlx::query_scalar("SELECT now()")
-                        .fetch_one(&self.pool)
-                        .await?;
-                    Some(next_after(cron, now.to_jiff())?)
-                }
-            };
-            sqlx::query(SCHEDULE_CREATE)
-                .bind(&schedule.name)
-                .bind(first.map(jiff_sqlx::Timestamp::from))
-                .bind(schedule.times.interval().map(millis))
-                .bind(schedule.times.pattern())
-                .execute(&self.pool)
-                .await?;
-            self.mark_schedule_synced(&schedule.name);
+            self.sync_schedule(schedule).await?;
+            synced = true;
         }
         let mut transaction = self.pool.begin().await?;
         // Another process holding the row is queuing this time already.
-        let Some(row) = sqlx::query(SCHEDULE_LOCK)
+        let row = match sqlx::query(SCHEDULE_LOCK)
             .bind(&schedule.name)
             .fetch_optional(&mut *transaction)
             .await?
-        else {
-            return Ok(false);
+        {
+            Some(row) => row,
+            None if !synced => {
+                drop(transaction);
+                let exists: bool = sqlx::query_scalar(SCHEDULE_EXISTS)
+                    .bind(&schedule.name)
+                    .fetch_one(&self.pool)
+                    .await?;
+                if exists {
+                    return Ok(false);
+                }
+                self.sync_schedule(schedule).await?;
+                transaction = self.pool.begin().await?;
+                let Some(row) = sqlx::query(SCHEDULE_LOCK)
+                    .bind(&schedule.name)
+                    .fetch_optional(&mut *transaction)
+                    .await?
+                else {
+                    return Ok(false);
+                };
+                row
+            }
+            None => return Ok(false),
         };
         if !row.try_get::<bool, _>("due")? {
             transaction.commit().await?;
@@ -2057,15 +2109,24 @@ impl Queue {
                     .await?;
             }
             Times::Cron(cron, _) => {
-                sqlx::query(SCHEDULE_ADVANCE_TO)
-                    .bind(&schedule.name)
-                    .bind(jiff_sqlx::Timestamp::from(next_after(
-                        cron,
-                        time(&row, "now")?,
-                    )?))
-                    .bind(job)
-                    .execute(&mut *transaction)
-                    .await?;
+                if let Some(next) = next_after(cron, time(&row, "now")?)? {
+                    sqlx::query(SCHEDULE_ADVANCE_TO)
+                        .bind(&schedule.name)
+                        .bind(jiff_sqlx::Timestamp::from(next))
+                        .bind(job)
+                        .execute(&mut *transaction)
+                        .await?;
+                } else {
+                    sqlx::query(SCHEDULE_END)
+                        .bind(&schedule.name)
+                        .bind(job)
+                        .execute(&mut *transaction)
+                        .await?;
+                    tracing::info!(
+                        schedule = %schedule.name,
+                        "cron schedule reached its final occurrence"
+                    );
+                }
             }
         }
         transaction.commit().await?;
@@ -2115,6 +2176,7 @@ impl Queue {
                     last_error: row.try_get("last_error")?,
                     seen_at: time(row, "seen_at")?,
                     archived_at: time_or_none(row, "archived_at")?,
+                    ended_at: time_or_none(row, "ended_at")?,
                     created_at: time(row, "created_at")?,
                 })
             })
@@ -2248,6 +2310,7 @@ impl Queue {
             match sqlx::query(MARK_LOST)
                 .bind(claim.id)
                 .bind(&text)
+                .bind(claim.attempts)
                 .execute(&self.pool)
                 .await
             {
@@ -2792,7 +2855,7 @@ mod tests {
         // Friday 2026-11-13 09:00 UTC is due, so the next after it is Monday's.
         let friday: Timestamp = "2026-11-13T09:00:00Z".parse().unwrap();
         let monday: Timestamp = "2026-11-16T09:00:00Z".parse().unwrap();
-        assert_eq!(next_after(cron, friday).unwrap(), monday);
+        assert_eq!(next_after(cron, friday).unwrap(), Some(monday));
         assert_eq!(
             Schedule::every(
                 "e",
@@ -2810,6 +2873,7 @@ mod tests {
         let next = |pattern: &str, after: &str| {
             let cron: croner::Cron = pattern.parse().unwrap();
             next_after(&cron, after.parse().unwrap())
+                .unwrap()
                 .unwrap()
                 .to_string()
         };

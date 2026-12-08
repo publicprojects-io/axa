@@ -22,8 +22,8 @@ use std::{
 };
 
 use axa_sqlite_job_queue::{
-    ADD_SAFE_TO_REPEAT, ActKind, Error, JobState, NewJob, Queue, QueueOptions, SETUP_STATEMENTS,
-    Schedule, Timestamp, enqueue_all_on,
+    ADD_SAFE_TO_REPEAT, ADD_SCHEDULE_ENDED, ActKind, Error, JobState, NewJob, Queue, QueueOptions,
+    SETUP_STATEMENTS, Schedule, Timestamp, enqueue_all_on,
 };
 use jiff::{SignedDuration, tz::TimeZone};
 use sqlx::{Row, SqlitePool};
@@ -681,24 +681,30 @@ async fn replicas_ticking_together_queue_each_due_time_once() {
         replicas.push(replica(quick()).await);
     }
     for queue in &mut replicas {
-        every(queue, "race", Duration::from_secs(1));
+        every(queue, "race", Duration::from_hours(1));
     }
     let pool = replicas[0].pool().clone();
     let replicas: Vec<_> = replicas.into_iter().map(Arc::new).collect();
-    // Five due times, every replica ticking as fast as it can.
+    let start_round = Arc::new(tokio::sync::Barrier::new(replicas.len()));
+    let end_round = Arc::new(tokio::sync::Barrier::new(replicas.len()));
+    // Five barrier-synchronized due times, every replica ticking simultaneously.
     let ticks: Vec<_> = replicas
         .iter()
-        .map(|queue| {
+        .enumerate()
+        .map(|(index, queue)| {
             let queue = queue.clone();
+            let start_round = start_round.clone();
+            let end_round = end_round.clone();
             tokio::spawn(async move {
-                let end = tokio::time::Instant::now() + Duration::from_millis(4_500);
                 let mut mine = 0;
-                while tokio::time::Instant::now() < end {
+                for round in 0_i32..5_i32 {
+                    if round > 0_i32 && index == 0 {
+                        finish_unheld(queue.pool()).await;
+                        set_due(queue.pool(), "race", 2).await;
+                    }
+                    start_round.wait().await;
                     mine += queue.tick_schedules().await.unwrap();
-                    // A due time is skipped while its last job is queued, so
-                    // finish each job as soon as it is there. Only rows no other
-                    // replica holds, so that six of these never deadlock.
-                    finish_unheld(queue.pool()).await;
+                    end_round.wait().await;
                 }
                 mine
             })
@@ -710,10 +716,7 @@ async fn replicas_ticking_together_queue_each_due_time_once() {
     }
     let jobs = jobs_named(&pool, "Tick").await;
     assert_eq!(i64::try_from(total).unwrap(), jobs);
-    assert!(
-        (4..=6).contains(&jobs),
-        "one job a second for 4.5 seconds: {jobs}"
-    );
+    assert_eq!(jobs, 5, "five due rounds queued once each: {jobs}");
 }
 
 #[tokio::test]
@@ -1880,20 +1883,35 @@ async fn replicas_ticking_a_cron_schedule_queue_each_due_time_once() {
         replicas.push(replica(quick()).await);
     }
     for queue in &mut replicas {
-        cron(queue, "race", "* * * * * *");
+        cron(queue, "race", "0 * * * * *");
     }
+    // Create the row once before the barrier rounds so round 0 can mark it due.
+    replicas[0].tick_schedules().await.unwrap();
+    sqlx::query("DELETE FROM axa_queue")
+        .execute(replicas[0].pool())
+        .await
+        .unwrap();
     let pool = replicas[0].pool().clone();
     let replicas: Vec<_> = replicas.into_iter().map(Arc::new).collect();
+    let start_round = Arc::new(tokio::sync::Barrier::new(replicas.len()));
+    let end_round = Arc::new(tokio::sync::Barrier::new(replicas.len()));
     let ticks: Vec<_> = replicas
         .iter()
-        .map(|queue| {
+        .enumerate()
+        .map(|(index, queue)| {
             let queue = queue.clone();
+            let start_round = start_round.clone();
+            let end_round = end_round.clone();
             tokio::spawn(async move {
-                let end = tokio::time::Instant::now() + Duration::from_millis(4_500);
                 let mut mine = 0;
-                while tokio::time::Instant::now() < end {
+                for _ in 0_i32..5_i32 {
+                    if index == 0 {
+                        finish_unheld(queue.pool()).await;
+                        set_due(queue.pool(), "race", 2).await;
+                    }
+                    start_round.wait().await;
                     mine += queue.tick_schedules().await.unwrap();
-                    finish_unheld(queue.pool()).await;
+                    end_round.wait().await;
                 }
                 mine
             })
@@ -1905,10 +1923,103 @@ async fn replicas_ticking_a_cron_schedule_queue_each_due_time_once() {
     }
     let jobs = jobs_named(&pool, "Tick").await;
     assert_eq!(i64::try_from(total).unwrap(), jobs);
-    assert!(
-        (3..=5).contains(&jobs),
-        "one job a second for 4.5 seconds: {jobs}"
+    assert_eq!(jobs, 5, "five due rounds queued once each: {jobs}");
+}
+
+#[tokio::test]
+async fn an_exhausted_cron_schedule_commits_its_final_job_ends_and_can_reactivate() {
+    let mut queue = fresh(quick()).await;
+    let target_ts = Timestamp::now()
+        .checked_add(SignedDuration::from_secs(2))
+        .unwrap();
+    let target = TimeZone::UTC.to_datetime(target_ts);
+    let final_pattern = format!(
+        "{} {} {} {} {} * {}",
+        target.second(),
+        target.minute(),
+        target.hour(),
+        target.day(),
+        target.month(),
+        target.year()
     );
+    cron(&mut queue, "final", &final_pattern);
+    queue
+        .schedule(
+            Schedule::every(
+                "ongoing",
+                Duration::from_secs(5),
+                NewJob::new("Tick", serde_json::json!({ "from": "ongoing" })),
+            )
+            .unwrap()
+            .first_at(target_ts),
+        )
+        .unwrap();
+    // Initial sync sets due_at = target_ts for both schedules (neither due yet).
+    assert_eq!(queue.tick_schedules().await.unwrap(), 0);
+    // Wait until target_ts has arrived on the database clock.
+    tokio::time::sleep(Duration::from_millis(2_200)).await;
+    let queued = queue.tick_schedules().await.unwrap();
+    assert_eq!(
+        queued, 2,
+        "final cron occurrence and ongoing schedule must both commit"
+    );
+    assert_eq!(jobs_named(queue.pool(), "Tick").await, 2);
+
+    let infos = queue.schedules().await.unwrap();
+    let final_info = infos.iter().find(|s| s.name == "final").unwrap();
+    assert!(final_info.ended_at.is_some(), "ended_at must be set");
+
+    // Subsequent ticks succeed without error and leave the ended cron schedule stopped.
+    assert_eq!(queue.tick_schedules().await.unwrap(), 0);
+    set_due(queue.pool(), "ongoing", 10).await;
+    sqlx::query("UPDATE axa_queue SET status = 'completed'")
+        .execute(queue.pool())
+        .await
+        .unwrap();
+    assert_eq!(queue.tick_schedules().await.unwrap(), 1);
+
+    // Out-of-band schedule deletion recovers promptly within the sync cooldown.
+    sqlx::query("DELETE FROM axa_schedule WHERE name = 'ongoing'")
+        .execute(queue.pool())
+        .await
+        .unwrap();
+    assert_eq!(queue.tick_schedules().await.unwrap(), 1);
+
+    // Updating the exhausted schedule to a live interval clears ended_at.
+    let mut updated = replica(quick()).await;
+    every(&mut updated, "final", Duration::from_secs(5));
+    cron(&mut updated, "ongoing", "0 2 * * *");
+    updated.tick_schedules().await.unwrap();
+    let infos = updated.schedules().await.unwrap();
+    let reactivated = infos.iter().find(|s| s.name == "final").unwrap();
+    assert!(reactivated.ended_at.is_none());
+
+    // Queue::connect and ADD_SCHEDULE_ENDED upgrade an existing axa_schedule missing ended_at.
+    drop(updated);
+    queue.pool().close().await;
+    let pool = SqlitePool::connect(&uri()).await.unwrap();
+    sqlx::query("ALTER TABLE axa_schedule DROP COLUMN ended_at")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(Queue::connect_existing(&uri(), quick()).await.is_err());
+    Queue::connect(&uri(), quick()).await.unwrap();
+    assert!(Queue::connect_existing(&uri(), quick()).await.is_ok());
+
+    // And as a migration runs ADD_SCHEDULE_ENDED directly after dropping the column.
+    sqlx::query("ALTER TABLE axa_schedule DROP COLUMN ended_at")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("SELECT 1 FROM pragma_table_info('axa_schedule') LIMIT 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(ADD_SCHEDULE_ENDED)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(Queue::connect_existing(&uri(), quick()).await.is_ok());
 }
 
 #[tokio::test]
@@ -1968,6 +2079,99 @@ async fn a_job_that_panics_fails_and_its_loop_carries_on() {
     assert!(!error.contains("own text"), "{error}");
     stop.send(true).unwrap();
     run.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_synchronous_panic_in_handle_or_handle_with_tenant_fails_and_loop_carries_on() {
+    let mut queue = fresh(QueueOptions {
+        workers: 1,
+        ..quick()
+    })
+    .await;
+    queue.handle(
+        "SyncPanic",
+        |_args| -> std::future::Ready<std::result::Result<(), String>> {
+            panic!("synchronous panic before future")
+        },
+    );
+    queue.handle_with_tenant(
+        "SyncPanicTenant",
+        |_tenant, _args| -> std::future::Ready<std::result::Result<(), String>> {
+            panic!("synchronous tenant panic before future")
+        },
+    );
+    let gauge = Gauge::default();
+    queue.handle("After", gauge.handler(0));
+    let plain = queue
+        .enqueue_limited("SyncPanic", serde_json::Value::Null, Some(1_i32))
+        .await
+        .unwrap();
+    let tenanted = queue
+        .enqueue_limited("SyncPanicTenant", serde_json::Value::Null, Some(1_i32))
+        .await
+        .unwrap();
+    queue
+        .enqueue("After", serde_json::Value::Null)
+        .await
+        .unwrap();
+    let (queue, stop, run) = start(queue);
+    until(async || {
+        gauge.done() == 1
+            && state(&queue, plain).await == JobState::Failed
+            && state(&queue, tenanted).await == JobState::Failed
+    })
+    .await;
+    stop.send(true).unwrap();
+    run.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_late_mark_lost_does_not_overwrite_an_operator_released_job() {
+    let mut queue = fresh(QueueOptions {
+        heartbeat_interval: Duration::from_millis(50),
+        ..quick()
+    })
+    .await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    {
+        let entered = entered.clone();
+        queue.handle("Slow", move |_| {
+            let entered = entered.clone();
+            async move {
+                entered.notify_one();
+                std::future::pending::<()>().await;
+                Ok::<(), String>(())
+            }
+        });
+    }
+    let id = queue
+        .enqueue("Slow", serde_json::Value::Null)
+        .await
+        .unwrap();
+    let queue = Arc::new(queue);
+    let run = tokio::spawn({
+        let queue = queue.clone();
+        async move { queue.run_one().await }
+    });
+    entered.notified().await;
+    // Simulate lease expiry to needs_review followed by operator release before the stalled worker's
+    // next heartbeat observes its claim was lost and executes mark_lost.
+    sqlx::query(
+        "UPDATE axa_queue SET status = 'needs_review', error = 'stopped: lease timed out' WHERE id = ?1",
+    )
+    .bind(id)
+    .execute(queue.pool())
+    .await
+    .unwrap();
+    assert!(retry(&queue, id).await);
+    assert_eq!(state(&queue, id).await, JobState::Queued);
+
+    let _ = run.await.unwrap();
+    assert_eq!(
+        state(&queue, id).await,
+        JobState::Queued,
+        "late mark_lost must not clobber operator release back to needs_review"
+    );
 }
 
 #[tokio::test]

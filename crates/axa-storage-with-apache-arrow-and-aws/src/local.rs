@@ -129,13 +129,15 @@ impl Root {
             if is_symlink(&dir, name) {
                 return Err(Error::BadKey);
             }
-            // Written beside the object, then renamed over it, so it is whole or not
-            // there. A key's names have no `#`, so no object is named as this is.
+            // Written beside the object in a short `#`-containing stage name, then renamed
+            // over it, so it is whole or not there. Keeping the stage name short avoids
+            // exceeding 255-byte path component limits on 254-/255-byte object names, while
+            // `#` causes `object_store`'s local listing to skip any leftover stage file.
             let flags =
                 OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
             let mut number = 1_u64;
             let (staged, fd) = loop {
-                let staged = format!("{name}#{number}");
+                let staged = format!("#stage#{number}");
                 match rustix::fs::openat(&dir, &staged, flags, Mode::from_raw_mode(0o666)) {
                     Ok(fd) => break (staged, fd),
                     Err(Errno::EXIST) => {
@@ -144,10 +146,11 @@ impl Root {
                     Err(error) => return Err(failed(error)),
                 }
             };
-            let written = File::from(fd)
-                .write_all(&bytes)
-                .map_err(failed)
-                .and_then(|()| rustix::fs::renameat(&dir, &staged, &dir, name).map_err(failed));
+            let written = {
+                let mut file = File::from(fd);
+                file.write_all(&bytes).map_err(failed)
+            }
+            .and_then(|()| rustix::fs::renameat(&dir, &staged, &dir, name).map_err(failed));
             if written.is_err() {
                 // The write's own error is the one to report.
                 let _ = rustix::fs::unlinkat(&dir, &staged, AtFlags::empty());

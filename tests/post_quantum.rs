@@ -205,6 +205,33 @@ async fn the_redis_cache_agrees_the_hybrid() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_redis_rate_limit_agrees_the_hybrid() {
+    use std::num::NonZeroU32;
+
+    use axa::ratelimit::shared::{MIN_SECRET_BYTES, SharedLimiter, Store, WhenDown};
+
+    let listener = Listener::start(Before::Nothing);
+    let url = format!("rediss://127.0.0.1:{}", listener.port);
+    let agreed = listener
+        .agreed(async move {
+            let one = NonZeroU32::new(1).unwrap();
+            let store = Store::connect_redis(&url).unwrap();
+            let limiter = SharedLimiter::new(
+                store,
+                "test",
+                one,
+                one,
+                &[0x42; MIN_SECRET_BYTES],
+                WhenDown::Refuse,
+            )
+            .unwrap();
+            let _ = limiter.check("client").await;
+        })
+        .await;
+    assert_eq!(agreed, HYBRID_OVER_TLS_13);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn mail_agrees_the_hybrid() {
     use axa::mail::{Mailer, Message};
 

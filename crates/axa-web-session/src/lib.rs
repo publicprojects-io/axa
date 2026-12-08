@@ -56,8 +56,8 @@
 //!   request extends it. [`layer`] ends one at [`SessionOptions::sign_in_lifetime`]
 //!   after [`sign_in`], however busy, so a stolen cookie stops working in time. The
 //!   next request after that is an anonymous visitor's.
-//! - [`Session::set_store`] stores a session for any other reason, such as a
-//!   basket. [`SessionOptions::store_every_visitor`] stores them all.
+//! - Call [`persist`] (or [`Session::set_store`]) to store a session for any other
+//!   reason, such as a basket. [`SessionOptions::store_every_visitor`] stores them all.
 //!
 //! # Forms
 //!
@@ -70,7 +70,7 @@
 //! does: `into_make_service_with_connect_info`.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     fmt,
     marker::PhantomData,
     sync::{Arc, Mutex, PoisonError},
@@ -126,8 +126,34 @@ pub enum Error {
 
 const MAX_FRESH_IDS: usize = 16_384;
 
+/// Bounded O(1) tracker of unredeemed newly minted session IDs.
+#[derive(Default)]
+struct FreshIds {
+    order: VecDeque<String>,
+    present: HashSet<String>,
+}
+
+impl FreshIds {
+    fn insert(&mut self, id: String) {
+        if self.present.contains(&id) {
+            return;
+        }
+        while self.order.len() >= MAX_FRESH_IDS {
+            if let Some(evicted) = self.order.pop_front() {
+                self.present.remove(&evicted);
+            }
+        }
+        self.present.insert(id.clone());
+        self.order.push_back(id);
+    }
+
+    fn take(&mut self, id: &str) -> bool {
+        self.present.remove(id)
+    }
+}
+
 #[derive(Clone, Default)]
-struct FreshIdGenerator(Arc<Mutex<VecDeque<String>>>);
+struct FreshIdGenerator(Arc<Mutex<FreshIds>>);
 
 impl fmt::Debug for FreshIdGenerator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -139,10 +165,7 @@ impl IdGenerator for FreshIdGenerator {
     fn generate(&self) -> String {
         let id = Uuid::new_v4().to_string();
         let mut fresh = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        while fresh.len() >= MAX_FRESH_IDS {
-            fresh.pop_front();
-        }
-        fresh.push_back(id.clone());
+        fresh.insert(id.clone());
         id
     }
 }
@@ -160,7 +183,7 @@ pub struct SessionOptions {
     create_table: bool,
     signing_key: Option<Key>,
     database_key: Option<Key>,
-    fresh_ids: Arc<Mutex<VecDeque<String>>>,
+    fresh_ids: Arc<Mutex<FreshIds>>,
 }
 
 #[expect(
@@ -329,6 +352,10 @@ impl SessionOptions {
     }
 }
 
+/// Marks sessions explicitly persisted by the application so a subsequent [`Session::renew`]
+/// does not cause opt-in mode to discard storage on the next request.
+const STORED_KEY: &str = "axa.stored";
+
 /// Where a form's token lives in the session.
 const CSRF_KEY: &str = "axa.csrf";
 
@@ -343,13 +370,23 @@ fn now_ms() -> u64 {
         })
 }
 
+/// Start storing `session` for custom state (such as a basket or preference) across
+/// requests in opt-in mode, even if the session identifier is later renewed.
+pub fn persist<T>(session: &Session<T>)
+where
+    T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
+{
+    session.set_store(true);
+    session.set(STORED_KEY, true);
+}
+
 /// Start storing `session`, and give it a new identifier, so one planted before
 /// sign-in is worthless. Any form token from before is dropped too.
 pub fn sign_in<T>(session: &Session<T>)
 where
     T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
 {
-    session.set_store(true);
+    persist(session);
     session.remove(CSRF_KEY);
     session.set(SIGNED_IN_KEY, now_ms());
     session.renew();
@@ -373,7 +410,7 @@ where
         return token;
     }
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    session.set_store(true);
+    persist(session);
     session.set(CSRF_KEY, &token);
     token
 }
@@ -467,6 +504,8 @@ where
     let deadline = SignInDeadline {
         lifetime_ms: u64::try_from(options.sign_in_lifetime.as_millis()).unwrap_or(u64::MAX),
         store_every_visitor: options.store_every_visitor,
+        signed_cookies: options.signing_key.is_some(),
+        cookie_name: options.cookie_name.clone(),
         fresh_ids: Arc::clone(&options.fresh_ids),
         pool: PhantomData,
     };
@@ -478,7 +517,9 @@ where
 pub struct SignInDeadline<T> {
     lifetime_ms: u64,
     store_every_visitor: bool,
-    fresh_ids: Arc<Mutex<VecDeque<String>>>,
+    signed_cookies: bool,
+    cookie_name: String,
+    fresh_ids: Arc<Mutex<FreshIds>>,
     pool: PhantomData<fn() -> T>,
 }
 
@@ -487,6 +528,8 @@ impl<T> Clone for SignInDeadline<T> {
         Self {
             lifetime_ms: self.lifetime_ms,
             store_every_visitor: self.store_every_visitor,
+            signed_cookies: self.signed_cookies,
+            cookie_name: self.cookie_name.clone(),
             fresh_ids: Arc::clone(&self.fresh_ids),
             pool: PhantomData,
         }
@@ -539,6 +582,19 @@ impl<S, T> fmt::Debug for SignInDeadlineService<S, T> {
     }
 }
 
+fn has_named_cookie(headers: &http::HeaderMap, name: &str) -> bool {
+    headers
+        .get_all(http::header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|header| header.split(';'))
+        .any(|pair| {
+            pair.trim_start()
+                .split_once('=')
+                .is_some_and(|(cookie, _)| cookie.trim_end() == name)
+        })
+}
+
 impl<S, T, B> Service<http::Request<B>> for SignInDeadlineService<S, T>
 where
     S: Service<http::Request<B>>,
@@ -556,24 +612,22 @@ where
         // Allow small multi-replica clock skew (30s) without invalidating freshly
         // signed-in sessions, while still rejecting timestamps far in the future.
         const CLOCK_SKEW_TOLERANCE_MS: u64 = 30_000;
+        let has_session_cookie = !self.deadline.signed_cookies
+            && has_named_cookie(request.headers(), &self.deadline.cookie_name);
         if let Some(session) = request.extensions().get::<Session<T>>() {
             if !self.deadline.store_every_visitor {
                 let id = session.get_session_id();
-                let was_fresh = {
-                    let mut fresh = self
-                        .deadline
-                        .fresh_ids
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    fresh
-                        .iter()
-                        .position(|entry| entry == &id)
-                        .and_then(|idx| fresh.remove(idx))
-                        .is_some()
-                };
+                let was_fresh = self
+                    .deadline
+                    .fresh_ids
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take(&id);
                 if was_fresh
+                    && !has_session_cookie
                     && session.get::<u64>(SIGNED_IN_KEY).is_none()
                     && session.get::<String>(CSRF_KEY).is_none()
+                    && !session.get::<bool>(STORED_KEY).unwrap_or(false)
                 {
                     session.set_store(false);
                 }
@@ -587,12 +641,16 @@ where
                         .is_none_or(|ahead| ahead > CLOCK_SKEW_TOLERANCE_MS),
                 };
                 if expired {
-                    // Wipe data, stop persisting the expired session, and rotate its id
-                    // without setting `destroy`, so a `POST /login` handler arriving with an
-                    // expired cookie can call `sign_in(&session)` and establish a fresh one.
+                    // Wipe data and stop persisting the expired session without setting
+                    // `destroy`, so a `POST /login` handler arriving with an expired cookie
+                    // can call `sign_in(&session)` and establish a fresh one. Skip
+                    // `renew()` in opt-in mode so expired requests do not leak unused
+                    // IDs into `fresh_ids`.
                     session.clear();
                     session.set_store(false);
-                    session.renew();
+                    if self.deadline.store_every_visitor {
+                        session.renew();
+                    }
                 }
             }
         }
@@ -618,6 +676,8 @@ mod tests {
         let deadline = super::SignInDeadline::<super::SessionNullPool> {
             lifetime_ms: 90_000,
             store_every_visitor: false,
+            signed_cookies: false,
+            cookie_name: "session".to_string(),
             fresh_ids: std::sync::Arc::default(),
             pool: std::marker::PhantomData,
         };
