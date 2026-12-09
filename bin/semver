@@ -10,10 +10,9 @@
 # their types, and a change to `axa` itself checks only it. With no BASE, or one that is
 # not in this clone, every published crate is checked, which takes about 6 minutes.
 #
-# The SQLite sqlx, SeaORM and Diesel crates have no release to compare with, so they are
-# left out, and so are the `sqlite-*` features of `axa`, which the published `axa` lacks.
-# A crate published for the first time needs no change here; one held back needs its name
-# in `unpublished`.
+# All 40 workspace crates and `axa`'s `sqlite-*` features are published on crates.io
+# as of `0.26.0`. A crate published for the first time needs no change here; one held
+# back needs its name in `unpublished`.
 #
 # Usage: bin/semver [--list] [--shard K/N] [BASE]
 #   --list         print what would be checked, and check nothing
@@ -21,7 +20,7 @@
 set -euf
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P) && cd "$ROOT"
 
-unpublished="axa-sqlite-sqlx axa-sqlite-seaorm axa-sqlite-diesel"
+unpublished=""
 
 list=0
 shard=${SHARD:-}
@@ -99,7 +98,7 @@ unit_cost() {
     axa-storage-with-apache-arrow-and-aws | axa-keycloak-auth | axa-opentelemetry) echo 60 ;;
     axa-postgres-diesel | axa-mysql-diesel | axa-postgres-toasty | axa-mysql-toasty | axa-mssql) echo 55 ;;
     axa-postgres-job-queue | axa-mysql-job-queue | axa-sqlite-job-queue) echo 50 ;;
-    axa-postgres-sqlx | axa-mysql-sqlx | axa-request-rate-limit | axa-web-session | axa-idempotency-key | axa-http-client | axa-mail | axa-redis-cache) echo 45 ;;
+    axa-postgres-sqlx | axa-mysql-sqlx | axa-sqlite-sqlx | axa-sqlite-seaorm | axa-sqlite-diesel | axa-request-rate-limit | axa-web-session | axa-idempotency-key | axa-http-client | axa-mail | axa-redis-cache) echo 45 ;;
     *) echo 25 ;;
   esac
 }
@@ -166,9 +165,9 @@ for unit in $selected_units; do
 done
 root=$selected_root
 
-# Every feature `axa` has but the SQLite ones, which the published `axa` lacks.
+# Every feature `axa` has.
 features=$(sed -n '/^\[features\]/,/^\[dependencies\]/p' Cargo.toml |
-  grep -oE '^[a-z][a-z0-9-]* =' | tr -d ' =' | grep -v '^sqlite-' | grep -vx default | paste -sd, -)
+  grep -oE '^[a-z][a-z0-9-]* =' | tr -d ' =' | grep -vx default | paste -sd, -)
 
 if [ "$list" = 1 ]; then
   echo "crates: $*"

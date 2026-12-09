@@ -23,7 +23,7 @@ From [the guidance](spec/post-quantum-cryptography/index.md). T-95 shipped in 0.
 
 Follow-up fixes from [`docs/audits/codex/2026-12-07.md`](docs/audits/codex/2026-12-07.md), [`docs/audits/codex/testing.md`](docs/audits/codex/testing.md), and the 0.25.0 verification pass.
 
-**Shipped in 0.26.0 (8 December 2026).** Code, [`spec/index.md`](spec/index.md), unit, integration, doctest, and coverage baseline updates for T-60, T-81, T-91, T-92, and T-102 to T-111 (plus Dependabot updates for `croner` 5, `jsonschema` 0.63, and `taiki-e/install-action` v2.90.11, raising `serde_json = "1.0.157"` and `sqlx = "0.9.1"`, and publishing `axa-sqlite-sqlx`, `axa-sqlite-seaorm`, and `axa-sqlite-diesel` `0.1.0` alongside `axa`'s `sqlite-*` features) ship in `0.26.0`. Remaining open work in this file: T-98 (real external server hybrid TLS checks), T-99 (yearly post-quantum review), retiring `RUSTSEC-2026-0620` once upstream `ed25519-dalek` / `curve25519-dalek` releases land, and items waiting for a second consumer under P-2.
+**Shipped in `v0.26.0` (`9c8831d`, 9 December 2026).** Code, [`spec/index.md`](spec/index.md), unit, integration, doctest, and coverage baseline updates for T-60, T-81, T-91, T-92, and T-102 to T-111 (plus Dependabot updates for `croner` 5, `jsonschema` 0.63, and `taiki-e/install-action` v2.90.11, raising `serde_json = "1.0.157"` and `sqlx = "0.9.1"`) are merged, tagged `v0.26.0`, and published to crates.io across all 25 updated crates (including the initial `0.1.0` releases of `axa-sqlite-sqlx`, `axa-sqlite-seaorm`, and `axa-sqlite-diesel`, plus `axa`'s `sqlite-*` features, now checked by [`bin/semver`](bin/semver)). Remaining open work: T-98 (real external server hybrid TLS checks), T-99 (yearly post-quantum review), retiring `RUSTSEC-2026-0620` once upstream `ed25519-dalek` / `curve25519-dalek` releases land, and P-2 consumer-gated items (`deployment id`, `security.txt`, sweep `run_once`, fan-out outbox sink, `jiff` timestamps for `sqlx`, `ring` backend for `jsonwebtoken` 10, and tamper-evident audit log).
 
 | Id | Status | Priority | Effort | Work and acceptance criteria |
 |---|---|---|---|---|
@@ -105,7 +105,7 @@ Audit and hardening across `axa` and its subcrates with no new external dependen
 
 ## Worldwide production readiness
 
-Review of 0.20.1 on 18 November 2026. T-60 is open.
+Review of 0.20.1 on 18 November 2026. T-60 is done (`0.26.0`).
 Each uses an existing Axa interface or maintainer tool.
 
 | Id | Status | Effort | Work and acceptance criteria |
