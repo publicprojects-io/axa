@@ -6,8 +6,6 @@ Every connection has foreign keys on, a busy timeout, and WAL for a file. URLs a
 
 Enable it through the `sqlite-sqlx` feature of `axa`, which makes its `Pool` the service's `AppContext::db`, or depend on this crate alone. See the crate documentation for usage.
 
-This crate is not yet published on crates.io (`RUSTSEC-2026-0459` is resolved on `sqlx` `0.9.1` and `libsqlite3-sys` `0.40`, and this crate awaits its initial release).
-
 ## License
 
 See [LICENSE.md](https://github.com/publicprojects-io/axa/blob/main/LICENSE.md).

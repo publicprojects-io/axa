@@ -5,11 +5,22 @@ This document outlines the planned development path for axa. See
 
 ---
 
-## Current Version: 0.25.0
+## Current Version: 0.26.0
 
 ---
 
 ## Recently Completed
+
+### Version 0.26.0
+- First crates.io releases of `axa-sqlite-sqlx`, `axa-sqlite-seaorm`, and
+  `axa-sqlite-diesel` (`0.1.0`) alongside `axa`'s `sqlite-sqlx`, `sqlite-seaorm`, and
+  `sqlite-diesel` features (`T-60`, `sqlx` `0.9.1` / `libsqlite3-sys` `0.40.0`, retiring
+  `RUSTSEC-2026-0459`), plus `toasty` `0.12` on `axa-postgres-toasty` and `axa-mysql-toasty` `0.4.0`
+- Post-0.25.0 audit fixes (`T-102` to `T-111`): idempotency heartbeat settlement (`IDM-11`),
+  bounded cron schedule completion & panic supervision across all queues (`WRK-35`,
+  `WRK-43`), outbox dedicated heartbeat pool & `SAVEPOINT` erasure (`OBX-11`, `OBX-12`,
+  `OBX-42`), `413` problem responses (`MID-29`), `axa-request-rate-limit` Redis TLS + PQC
+  (`RAT-17`), and `serde_json` `1.0.157`
 
 ### Version 0.25.0
 - Post-quantum TLS, T-95: the `post-quantum-cryptography` feature, and aws-lc-rs in place of ring

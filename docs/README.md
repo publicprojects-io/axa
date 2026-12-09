@@ -47,7 +47,8 @@ Learn how to use axa effectively:
 
 ### Migration Guides
 
-- **[Upgrading to 0.25](../help/upgrading-to-0.25/index.md)** - Latest upgrade guide
+- **[Upgrading to 0.26](../help/upgrading-to-0.26/index.md)** - Latest upgrade guide
+- **[Upgrading to 0.25](../help/upgrading-to-0.25/index.md)**
 - **[Upgrading to 0.23](../help/upgrading-to-0.23/index.md)**
 - **[Upgrading to 0.21](../help/upgrading-to-0.21/index.md)**
 - **[Upgrading to 0.20](../help/upgrading-to-0.20/index.md)**
@@ -75,7 +76,7 @@ This documentation follows these principles:
 1. **Task-oriented**: Each guide helps you accomplish a specific goal
 2. **Example-driven**: Code examples are working, tested snippets
 3. **Principle-based**: Explains the "why" behind the "how"
-4. **Up-to-date**: Matches the current version (0.25.0)
+4. **Up-to-date**: Matches the current version (0.26.0)
 
 ---
 
