@@ -14,10 +14,6 @@ Enable it through the `sqlite-diesel` feature of `axa`, which makes its `Pool`
 the service's `AppContext::db`, or depend on this crate alone.
 See the crate documentation for usage.
 
-## Not yet published
-
-`RUSTSEC-2026-0459` is resolved on `sqlx` `0.9.1` and `libsqlite3-sys` `0.40`; this crate awaits its initial release on crates.io.
-
 ## License
 
 See [LICENSE.md](https://github.com/publicprojects-io/axa/blob/main/LICENSE.md).

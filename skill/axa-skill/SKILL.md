@@ -17,7 +17,7 @@ to read the whole path from `main.rs` down. Reach for plain Axum whenever Axa ha
 opinion, because everything Axa returns is plain Axum.
 
 Check the version in the project's `Cargo.toml` before relying on a detail here. This
-skill describes 0.25, and says so where an earlier version differs.
+skill describes 0.26, and says so where an earlier version differs.
 
 ## Where the truth lives
 
@@ -29,6 +29,7 @@ Read these rather than guessing at an API:
 | Everything Axa provides, with examples | [README](https://github.com/publicprojects-io/axa/blob/main/README.md) |
 | Exact behaviour, and the test proving it | [Specification](https://github.com/publicprojects-io/axa/blob/main/spec/index.md) |
 | What changed between versions | [Changelog](https://github.com/publicprojects-io/axa/blob/main/CHANGELOG.md) |
+| Upgrading to 0.26 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.26/index.md) |
 | Upgrading to 0.25 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.25/index.md) |
 | Upgrading to 0.23 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.23/index.md) |
 | A service with its own store, not one of Axa's databases | [Guide](https://github.com/publicprojects-io/axa/blob/main/help/a-service-with-its-own-store/index.md) |
@@ -49,12 +50,12 @@ Read these rather than guessing at an API:
 
 ```toml
 [dependencies]
-axa = { version = "0.25", features = ["postgres-sqlx", "queue"] }
+axa = { version = "0.26", features = ["postgres-sqlx", "queue"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [dev-dependencies]
-axa-test = "0.16"
+axa-test = "0.17"
 ```
 
 Turn on only the features a service uses, since each one adds to what an auditor must
@@ -71,7 +72,7 @@ read. It needs Rust 1.98 or newer, on edition 2024.
 | Toasty, before 1.0, with forward-only migrations. `AppContext::db` becomes a `toasty::Db` | `postgres-toasty` |
 | SQL Server: a pool, migrations, and test resets as `axa::mssql`, beside any database or none. It is not `AppContext::db` | `mssql` |
 | MySQL through sqlx, SeaORM, Diesel, or Toasty | `mysql-sqlx`, `mysql-seaorm`, `mysql-diesel`, `mysql-toasty` |
-| SQLite through sqlx, SeaORM, or Diesel (not yet published on crates.io; `RUSTSEC-2026-0459` retired on `sqlx` `0.9.1`) | `sqlite-sqlx`, `sqlite-seaorm`, `sqlite-diesel` |
+| SQLite through sqlx, SeaORM, or Diesel | `sqlite-sqlx`, `sqlite-seaorm`, `sqlite-diesel` |
 | Opaque API tokens kept as SHA-256 hashes, with scopes and expiry | `api-tokens` |
 | Zstd response compression and request decompression (builds C zstd) | `zstd` |
 | TLS that prefers the hybrid `X25519MLKEM768`. Not for SQL Server below `Encrypt=strict` | `post-quantum-cryptography` |

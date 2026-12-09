@@ -17,7 +17,7 @@ Add it from crates.io:
 
 ```toml
 [dependencies]
-axa = "0.25"
+axa = "0.26"
 ```
 
 ### Always included
@@ -69,10 +69,10 @@ store of its own turns on none of them: see
 [A service with its own store](help/a-service-with-its-own-store/index.md).
 
 MySQL takes TLS from the URL's `ssl-mode`, which production requires, in every MySQL
-crate alike. `sqlx` `0.9.1` raises the `libsqlite3-sys` cap to `0.40`, retiring
-`RUSTSEC-2026-0459`, while `axa-sqlite-sqlx`, `axa-sqlite-seaorm`, and
-`axa-sqlite-diesel` remain unpublished on crates.io until their initial release.
-`axa-sqlite-job-queue` is published, and its README carries the advisory note.
+crate alike. With `sqlx` `0.9.1` and `libsqlite3-sys` `0.40` retiring `RUSTSEC-2026-0459`,
+`axa-sqlite-sqlx`, `axa-sqlite-seaorm`, and `axa-sqlite-diesel` are published on crates.io
+alongside `axa`'s `sqlite-sqlx`, `sqlite-seaorm`, and `sqlite-diesel` features, and
+`axa-sqlite-job-queue`'s README keeps the historical advisory note for `0.2.0`–`0.3.1`.
 
 Turn on one. With more than one, Postgres wins, then MySQL, then SQLite, and for each,
 sqlx, then SeaORM, Diesel, and Toasty.
@@ -855,7 +855,8 @@ how to move a service across.
 
 ## Relationship to Loco
 
-To upgrade from 0.24, read [Upgrading to Axa 0.25](help/upgrading-to-0.25/index.md),
+To upgrade from 0.25, read [Upgrading to Axa 0.26](help/upgrading-to-0.26/index.md),
+from 0.24, [Upgrading to Axa 0.25](help/upgrading-to-0.25/index.md),
 from 0.23, [Upgrading to Axa 0.24](help/upgrading-to-0.24/index.md),
 from 0.22, [Upgrading to Axa 0.23](help/upgrading-to-0.23/index.md),
 from 0.21, [Upgrading to Axa 0.22](help/upgrading-to-0.22/index.md),

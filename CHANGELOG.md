@@ -5,7 +5,13 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-08
+
+This covers `axa` 0.26.0 (now publishing the `sqlite-sqlx`, `sqlite-seaorm`, and `sqlite-diesel` features on crates.io), `axa-test` 0.17.0, the initial crates.io releases of `axa-sqlite-sqlx` 0.1.0, `axa-sqlite-seaorm` 0.1.0, and `axa-sqlite-diesel` 0.1.0, plus `axa-accepts-version-negotiation` 0.3.2, `axa-idempotency-key` 0.3.2, `axa-keycloak-auth` 0.5.5, `axa-mail` 0.1.5, `axa-minijinja-templates` 0.1.2, `axa-mysql-job-queue` 0.5.2, `axa-mysql-toasty` 0.4.0, `axa-openapi-docs` 0.1.3, `axa-paseto-auth` 0.7.5, `axa-postgres-job-queue` 0.7.2, `axa-postgres-toasty` 0.4.0, `axa-problem` 0.2.1, `axa-redis-cache` 0.3.2, `axa-request-rate-limit` 0.3.6, `axa-sqlite-job-queue` 0.3.2, `axa-storage-with-apache-arrow-and-aws` 0.1.2, `axa-tera-templates` 0.2.2, `axa-transactional-outbox` 0.5.1, `axa-web-session` 0.3.4, and `axa-webhooks` 0.1.4. To upgrade, read [Upgrading to Axa 0.26](help/upgrading-to-0.26/index.md).
+
 ### Added
+
+- Published `axa-sqlite-sqlx`, `axa-sqlite-seaorm`, and `axa-sqlite-diesel` `0.1.0` on crates.io alongside `axa`'s `sqlite-sqlx`, `sqlite-seaorm`, and `sqlite-diesel` features now that `sqlx` `0.9.1` and `libsqlite3-sys` `0.40.0` retire `RUSTSEC-2026-0459`.
 
 - `axa-request-rate-limit`: added `Store::connect_redis` installing the `aws-lc-rs` crypto
   provider for `rediss://` URLs and a `post-quantum-cryptography` feature wired from
@@ -53,8 +59,10 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   continued sealed-payload scanning past page 8 in `Outbox::run` and reset `scan_from` in
   `Outbox::opening` (`OBX-34`), rebuilt legacy 3-column `axa_outbox_owed_line` indexes in
   `OWED_LINE`, locked triggers safely to `TG_TABLE_SCHEMA` (`SET search_path = pg_catalog`)
-  for non-`public` schemas (`OBX-39`), and wrapped `erase` in `SAVEPOINT axa_outbox_erase`
-  for `REPEATABLE READ`/`SERIALIZABLE` callers (`OBX-42`).
+  for non-`public` schemas (`OBX-39`), wrapped `erase` in `SAVEPOINT axa_outbox_erase`
+  for `REPEATABLE READ`/`SERIALIZABLE` callers (`OBX-42`), and removed the sub-interval
+  `acquire_timeout` from `Outbox::open`'s lazy `heartbeat_pool` so slower initial
+  PostgreSQL connections can establish before reporting in (`OBX-5`).
 - `axa` & `axa-webhooks`: returned complete `413` problem responses (`payload_too_large` /
   `webhook_body_too_large`) when compressed wire or decoded bodies exceed limits (`MID-29`,
   `WHK-5`).

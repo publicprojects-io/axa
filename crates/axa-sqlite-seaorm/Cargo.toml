@@ -15,7 +15,7 @@ heck = "0.5"
 sea-orm = { version = "2.0", default-features = false, features = ["sqlx-sqlite", "runtime-tokio"] }
 sea-orm-migration = { version = "2.0", default-features = false, features = ["sqlx-sqlite", "runtime-tokio"] }
 # SeaORM's own TLS feature builds `ring`, so sqlx's is chosen here instead.
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs"] }
 
 [dev-dependencies]
 sea-orm = { version = "2.0", default-features = false, features = ["macros", "sqlx-sqlite", "runtime-tokio"] }

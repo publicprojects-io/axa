@@ -644,11 +644,11 @@ What each database cannot do in that shape is in its crate's documentation and s
 4.21: MySQL has no `TRUNCATE ... CASCADE` and commits each DDL statement as it runs, so a
 failed migration stays part applied, and SQLite has no network, so no TLS. A MySQL URL
 asks for TLS with sqlx's `ssl-mode`, which every MySQL crate reads, and a SQLite URL is
-`sqlite://path`, made only with `?mode=rwc`. With `sqlx` `0.9.1`, the SQLite crates
-build `libsqlite3-sys` `0.40`, retiring `RUSTSEC-2026-0459`; `axa-sqlite-sqlx`,
-`axa-sqlite-seaorm`, and `axa-sqlite-diesel` remain unpublished until their initial
-crates.io release. `axa-sqlite-job-queue` is published, and its README documents the
-historical advisory note (SQJ-6).
+`sqlite://path`, made only with `?mode=rwc`. With `sqlx` `0.9.1`, the SQLite crates require `libsqlite3-sys` `0.40`, retiring
+`RUSTSEC-2026-0459`; `axa-sqlite-sqlx`, `axa-sqlite-seaorm`, and `axa-sqlite-diesel`
+require `sqlx` `0.9.1+` / `libsqlite3-sys` `0.40` (`SLO-15`) and ship on crates.io
+starting in `0.26.0`. `axa-sqlite-job-queue` requires `sqlx` `0.9.1+` from `0.3.2` and
+documents the historical advisory note (SQJ-6).
 
 | Id | Requirement | Test |
 |---|---|---|

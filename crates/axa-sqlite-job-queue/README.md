@@ -12,7 +12,7 @@ Depend on this crate and register closures; it is not yet a feature of `axa`. Se
 
 Releases `0.2.0` through `0.3.1` built the `libsqlite3-sys` (`0.37`) that `sqlx` `0.9.0` allowed, which has
 [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html): a crafted
-database and `-wal` file pair can make queries return uninitialized memory. `sqlx` `0.9.1` raises the cap to allow `libsqlite3-sys` `0.40`, resolving `RUSTSEC-2026-0459` in the workspace and in releases built with `sqlx` `0.9.1+`. As good practice, still point the queue only at a database file your service creates and owns.
+database and `-wal` file pair can make queries return uninitialized memory. `sqlx` `0.9.1` raises the cap to allow `libsqlite3-sys` `0.40`, resolving `RUSTSEC-2026-0459` in the workspace and in releases built with `sqlx` `0.9.1+` (`0.3.2` and later require `sqlx` `0.9.1+`). As good practice, still point the queue only at a database file your service creates and owns.
 
 ## License
 

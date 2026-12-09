@@ -139,7 +139,7 @@ axa, with features
 ├── Databases, one makes AppContext::db its handle
 │   ├── Postgres: postgres-sqlx, postgres-seaorm, postgres-diesel, postgres-toasty
 │   ├── MySQL:    mysql-sqlx, mysql-seaorm, mysql-diesel, mysql-toasty
-│   └── SQLite:   sqlite-sqlx, sqlite-seaorm, sqlite-diesel (not yet published)
+│   └── SQLite:   sqlite-sqlx, sqlite-seaorm, sqlite-diesel
 ├── Jobs and events:   queue, outbox, outbox-encryption
 ├── Authentication:    paseto, keycloak, session
 ├── Requests in:       upload, idempotency, ratelimit, versioning, cursor-pagination
