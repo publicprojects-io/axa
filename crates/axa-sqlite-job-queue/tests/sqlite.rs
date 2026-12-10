@@ -22,8 +22,8 @@ use std::{
 };
 
 use axa_sqlite_job_queue::{
-    ADD_SAFE_TO_REPEAT, ADD_SCHEDULE_ENDED, ActKind, Error, JobState, NewJob, Queue, QueueOptions,
-    SETUP_STATEMENTS, Schedule, Timestamp, enqueue_all_on,
+    ADD_NUL_CHECKS, ADD_SAFE_TO_REPEAT, ADD_SCHEDULE_ENDED, ActKind, Error, JobState, NewJob,
+    Queue, QueueOptions, SETUP_STATEMENTS, Schedule, Timestamp, enqueue_all_on,
 };
 use jiff::{SignedDuration, tz::TimeZone};
 use sqlx::{Row, SqlitePool};
@@ -2305,4 +2305,317 @@ async fn a_shutdown_does_not_give_up_marking_a_lost_job_for_review() {
     assert_eq!(queue.requeue_stale().await.unwrap(), 0);
     assert!(!queue.run_one().await.unwrap());
     assert_eq!(started.load(Ordering::SeqCst), 1);
+}
+
+// Upgrades.
+
+/// The tables as `axa-sqlite-job-queue` 0.3.0 made them, before the checks that refuse
+/// a NUL character, `safe_to_repeat`, and `ended_at`.
+const FORMER_SCHEMA: [&str; 9] = [
+    "CREATE TABLE axa_queue (
+    id BLOB PRIMARY KEY,
+    name TEXT NOT NULL,
+    args TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',
+    error TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER,
+    priority INTEGER NOT NULL DEFAULT 0,
+    timeout_ms INTEGER,
+    tenant TEXT CHECK (tenant IS NULL OR (length(tenant) BETWEEN 1 AND 63
+        AND tenant NOT GLOB '*[^a-z0-9-]*' AND tenant NOT GLOB '-*' AND tenant NOT GLOB '*-')),
+    unique_key TEXT CHECK (unique_key IS NULL OR (length(unique_key) BETWEEN 1 AND 200
+        AND NOT unique_key GLOB ('*[' || char(1) || '-' || char(31) || char(127) || '-' || char(159) || ']*'))),
+    run_at INTEGER NOT NULL,
+    started_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+) STRICT",
+    "CREATE INDEX axa_queue_claim ON axa_queue (priority DESC, run_at) WHERE status = 'queued'",
+    "CREATE UNIQUE INDEX axa_queue_unique ON axa_queue (name, coalesce(tenant, ''), unique_key)
+    WHERE unique_key IS NOT NULL AND status IN ('queued', 'running')",
+    "CREATE INDEX axa_queue_stale ON axa_queue (status, updated_at)",
+    "CREATE TABLE axa_schedule (
+    name TEXT PRIMARY KEY,
+    due_at INTEGER NOT NULL,
+    last_job BLOB,
+    interval_ms INTEGER,
+    cron TEXT,
+    seen_at INTEGER NOT NULL,
+    archived_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+) STRICT",
+    "CREATE TABLE axa_job_acts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id BLOB NOT NULL,
+    job_name TEXT NOT NULL,
+    act TEXT NOT NULL CHECK (act IN ('cancelled', 'retried', 'released')),
+    attempts INTEGER NOT NULL,
+    by TEXT NOT NULL CHECK (length(by) BETWEEN 1 AND 200
+        AND NOT by GLOB ('*[' || char(1) || '-' || char(31) || char(127) || '-' || char(159) || ']*')),
+    reason TEXT NOT NULL CHECK (length(reason) BETWEEN 1 AND 200
+        AND NOT reason GLOB ('*[' || char(1) || '-' || char(31) || char(127) || '-' || char(159) || ']*')),
+    at INTEGER NOT NULL
+) STRICT",
+    "CREATE INDEX axa_job_acts_job ON axa_job_acts (job_id, id)",
+    "CREATE TRIGGER axa_job_acts_refuse_update BEFORE UPDATE ON axa_job_acts
+    BEGIN
+        SELECT RAISE(ABORT, 'UPDATE on axa_job_acts is refused: acts on jobs are only ever added to');
+    END",
+    "CREATE TRIGGER axa_job_acts_refuse_delete BEFORE DELETE ON axa_job_acts
+    BEGIN
+        SELECT RAISE(ABORT, 'DELETE on axa_job_acts is refused: acts on jobs are only ever added to');
+    END",
+];
+
+/// The jobs and acts a file of the former schema holds, as that release wrote them.
+struct Former {
+    uri: String,
+    keyed: Uuid,
+    done: Uuid,
+    acts: Vec<i64>,
+}
+
+/// A new file of the former schema, with a keyed job for a tenant, a finished job, a
+/// schedule, and three acts, whose sequence has passed the largest act id kept.
+async fn former() -> Former {
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("axa-sqlite-job-queue-former-{}.db", Uuid::new_v4()));
+    let uri = format!("sqlite://{}?mode=rwc", path.display());
+    let pool = SqlitePool::connect(&uri).await.unwrap();
+    for statement in FORMER_SCHEMA {
+        sqlx::raw_sql(statement).execute(&pool).await.unwrap();
+    }
+    let (keyed, done) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO axa_queue (id, name, args, status, attempts, tenant, unique_key,
+            run_at, created_at, updated_at)
+        VALUES (?1, 'Invoice', '{\"id\":7}', 'queued', 0, 'acme', 'invoice', 1, 1, 1),
+               (?2, 'Invoice', '{\"id\":6}', 'completed', 1, NULL, NULL, 1, 1, 2)",
+    )
+    .bind(keyed)
+    .bind(done)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO axa_schedule (name, due_at, interval_ms, seen_at, created_at, updated_at)
+        VALUES ('nightly', 1, 86400000, 1, 1, 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (by, reason) in [
+        ("ops:alice", "first"),
+        ("ops:bob", "second"),
+        ("ops:carol", "third"),
+    ] {
+        sqlx::query(
+            "INSERT INTO axa_job_acts (job_id, job_name, act, attempts, by, reason, at)
+            VALUES (?1, 'Invoice', 'retried', 1, ?2, ?3, 5)",
+        )
+        .bind(done)
+        .bind(by)
+        .bind(reason)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    // An act's id is never given again, though a row with it is gone: here the
+    // sequence has passed the largest id kept.
+    sqlx::query("UPDATE sqlite_sequence SET seq = 10 WHERE name = 'axa_job_acts'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let acts = sqlx::query_scalar("SELECT id FROM axa_job_acts ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    Former {
+        uri,
+        keyed,
+        done,
+        acts,
+    }
+}
+
+/// The names of the indexes and triggers on the queue's tables.
+async fn schema_objects(pool: &SqlitePool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT type || ' ' || name FROM sqlite_schema
+        WHERE type IN ('index', 'trigger') AND name NOT LIKE 'sqlite_autoindex%'
+        ORDER BY type, name",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// What a migrated file has kept of the former one, and what it now refuses.
+async fn kept_and_checked(queue: &Queue, former: &Former) {
+    let keyed = queue
+        .job(former.keyed)
+        .await
+        .unwrap()
+        .expect("the keyed job");
+    assert_eq!(keyed.name, "Invoice");
+    assert_eq!(keyed.state, JobState::Queued);
+    assert_eq!(keyed.tenant.as_deref(), Some("acme"));
+    assert_eq!(keyed.unique_key.as_deref(), Some("invoice"));
+    assert_eq!(
+        queue
+            .job(former.done)
+            .await
+            .unwrap()
+            .expect("the done job")
+            .state,
+        JobState::Completed
+    );
+    // The unique index is back: the key still names the job it named.
+    let again = NewJob::new("Invoice", serde_json::Value::Null)
+        .tenant("acme")
+        .unique("invoice");
+    assert_eq!(queue.enqueue_job(&again).await.unwrap(), former.keyed);
+    let schedules = queue.schedules().await.unwrap();
+    let names: Vec<&str> = schedules.iter().map(|info| info.name.as_str()).collect();
+    assert_eq!(names, ["nightly"]);
+    let acts = queue.acts(former.done).await.unwrap();
+    assert_eq!(
+        acts.iter().map(|act| act.id).collect::<Vec<_>>(),
+        former.acts
+    );
+    assert_eq!(acts.last().map(|act| act.by.as_str()), Some("ops:carol"));
+    assert_eq!(
+        schema_objects(queue.pool()).await,
+        [
+            "index axa_job_acts_job",
+            "index axa_queue_claim",
+            "index axa_queue_stale",
+            "index axa_queue_unique",
+            "trigger axa_job_acts_refuse_delete",
+            "trigger axa_job_acts_refuse_update",
+        ]
+    );
+    for refused in [
+        "UPDATE axa_job_acts SET reason = 'changed'",
+        "DELETE FROM axa_job_acts",
+    ] {
+        assert!(
+            sqlx::query(refused).execute(queue.pool()).await.is_err(),
+            "{refused}"
+        );
+    }
+    // The checks the former schema lacked now refuse a NUL character.
+    for (column, value) in [("tenant", "acme\0x"), ("unique_key", "key\0x")] {
+        let insert = format!(
+            "INSERT INTO axa_queue (id, name, args, {column}, run_at, created_at, updated_at)
+            VALUES (?1, 'Invoice', '{{}}', ?2, 0, 0, 0)"
+        );
+        let refused = sqlx::query(sqlx::AssertSqlSafe(insert))
+            .bind(Uuid::new_v4())
+            .bind(value)
+            .execute(queue.pool())
+            .await;
+        assert!(refused.is_err(), "a NUL in {column}");
+    }
+    for (by, reason) in [("ops\0x", "fine"), ("ops:alice", "fine\0x")] {
+        let refused = sqlx::query(
+            "INSERT INTO axa_job_acts (job_id, job_name, act, attempts, by, reason, at)
+            VALUES (?1, 'Invoice', 'cancelled', 0, ?2, ?3, 0)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(by)
+        .bind(reason)
+        .execute(queue.pool())
+        .await;
+        assert!(refused.is_err(), "a NUL in {by:?} or {reason:?}");
+    }
+    // The next act's id is past every one the sequence gave before.
+    let mut transaction = queue.pool().begin().await.unwrap();
+    assert!(
+        axa_sqlite_job_queue::cancel(&mut transaction, former.keyed, "ops:dave", "upgraded")
+            .await
+            .unwrap()
+    );
+    transaction.commit().await.unwrap();
+    let next: Vec<i64> = queue
+        .acts(former.keyed)
+        .await
+        .unwrap()
+        .iter()
+        .map(|act| act.id)
+        .collect();
+    assert_eq!(next.len(), 1);
+    assert!(next.iter().all(|id| *id > 10), "{next:?}");
+}
+
+#[tokio::test]
+async fn an_upgraded_file_gains_the_nul_checks_and_keeps_its_rows_acts_and_triggers() {
+    let former = former().await;
+    // A migration of an earlier release added the columns, but not the checks, and
+    // startup tells the two apart.
+    let pool = SqlitePool::connect(&former.uri).await.unwrap();
+    for statement in [ADD_SAFE_TO_REPEAT, ADD_SCHEDULE_ENDED] {
+        sqlx::raw_sql(statement).execute(&pool).await.unwrap();
+    }
+    let refused = Queue::connect_existing(&former.uri, quick())
+        .await
+        .expect_err("an unmigrated file is refused")
+        .to_string();
+    assert!(refused.contains("ADD_NUL_CHECKS"), "{refused}");
+    assert!(refused.contains("axa_queue and axa_job_acts"), "{refused}");
+
+    // The defect: the former checks let a NUL character in. Such a row fails the
+    // rebuild, which then changes nothing.
+    let nul = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO axa_queue (id, name, args, tenant, run_at, created_at, updated_at)
+        VALUES (?1, 'Invoice', '{}', ?2, 0, 0, 0)",
+    )
+    .bind(nul)
+    .bind("acme\0x")
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = schema_objects(&pool).await;
+    assert!(Queue::connect(&former.uri, quick()).await.is_err());
+    assert_eq!(schema_objects(&pool).await, before);
+    assert!(Queue::connect_existing(&former.uri, quick()).await.is_err());
+    sqlx::query("DELETE FROM axa_queue WHERE id = ?1")
+        .bind(nul)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // A migration runs the rebuild once, in a transaction of its own.
+    let mut migration = pool.begin().await.unwrap();
+    for statement in ADD_NUL_CHECKS {
+        sqlx::raw_sql(statement)
+            .execute(&mut *migration)
+            .await
+            .unwrap();
+    }
+    migration.commit().await.unwrap();
+    pool.close().await;
+    let queue = Queue::connect_existing(&former.uri, quick()).await.unwrap();
+    kept_and_checked(&queue, &former).await;
+    // Setup on a migrated file rebuilds nothing again.
+    Queue::connect(&former.uri, quick()).await.unwrap();
+}
+
+#[tokio::test]
+async fn connect_upgrades_a_file_of_the_former_schema_in_its_setup() {
+    let former = former().await;
+    assert!(Queue::connect_existing(&former.uri, quick()).await.is_err());
+    // Twice, as every boot runs it.
+    for _ in 0_i32..2_i32 {
+        Queue::connect(&former.uri, quick()).await.unwrap();
+    }
+    let queue = Queue::connect_existing(&former.uri, quick()).await.unwrap();
+    kept_and_checked(&queue, &former).await;
+    // A job from before `safe_to_repeat` did not say it was safe to repeat.
+    abandon(&queue, former.keyed, 1).await;
+    assert_eq!(queue.requeue_stale().await.unwrap(), 0);
 }

@@ -291,8 +291,11 @@ macro_rules! now {
     };
 }
 
+/// The columns of `axa_queue`, for [`SETUP`] and the rebuild in [`ADD_NUL_CHECKS`].
 /// Times are microseconds since the Unix epoch, in UTC, so they compare exactly.
-const SETUP: &str = "CREATE TABLE IF NOT EXISTS axa_queue (
+macro_rules! queue_columns {
+    () => {
+        "(
     id BLOB PRIMARY KEY,
     name TEXT NOT NULL,
     args TEXT NOT NULL,
@@ -313,7 +316,10 @@ const SETUP: &str = "CREATE TABLE IF NOT EXISTS axa_queue (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     safe_to_repeat INTEGER NOT NULL DEFAULT 0
-) STRICT";
+) STRICT"
+    };
+}
+const SETUP: &str = concat!("CREATE TABLE IF NOT EXISTS axa_queue ", queue_columns!());
 const SETUP_CLAIM_INDEX: &str = "CREATE INDEX IF NOT EXISTS axa_queue_claim
     ON axa_queue (priority DESC, run_at) WHERE status = 'queued'";
 /// At most one job queued or running per name, tenant, and key.
@@ -339,7 +345,9 @@ const SETUP_SCHEDULE: &str = "CREATE TABLE IF NOT EXISTS axa_schedule (
 /// deletes it, so an act names its job by id with no foreign key, and keeps the job's
 /// name and attempts as they were when the act was done. A code may hold no control
 /// character, C0 or C1, as Rust's `char::is_control` has them.
-const SETUP_ACTS: &str = "CREATE TABLE IF NOT EXISTS axa_job_acts (
+macro_rules! acts_columns {
+    () => {
+        "(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     job_id BLOB NOT NULL,
     job_name TEXT NOT NULL,
@@ -352,7 +360,10 @@ const SETUP_ACTS: &str = "CREATE TABLE IF NOT EXISTS axa_job_acts (
         AND instr(CAST(reason AS BLOB), X'00') = 0
         AND NOT reason GLOB ('*[' || char(1) || '-' || char(31) || char(127) || '-' || char(159) || ']*')),
     at INTEGER NOT NULL
-) STRICT";
+) STRICT"
+    };
+}
+const SETUP_ACTS: &str = concat!("CREATE TABLE IF NOT EXISTS axa_job_acts ", acts_columns!());
 const SETUP_ACTS_INDEX: &str =
     "CREATE INDEX IF NOT EXISTS axa_job_acts_job ON axa_job_acts (job_id, id)";
 /// Refuses an `UPDATE`, whoever sends it.
@@ -646,6 +657,60 @@ pub const ADD_SAFE_TO_REPEAT: &str =
 /// which has none. [`Queue::connect`] runs it where the column is missing. A service on
 /// [`Queue::connect_existing`] runs it once in a migration.
 pub const ADD_SCHEDULE_ENDED: &str = "ALTER TABLE axa_schedule ADD COLUMN ended_at INTEGER";
+
+/// Rebuilds `axa_queue` and `axa_job_acts` made by `axa-sqlite-job-queue` 0.3.0 or
+/// earlier, whose declarations lack the checks that refuse a NUL character in a tenant
+/// id, a unique key, or an act's `by` and `reason`. SQLite cannot add a check to a
+/// table, so each table is made again under another name, its rows copied with their
+/// ids, the old one dropped, and the new one renamed, then its indexes and the acts'
+/// triggers are made again. The acts keep their ids, and the next act's id stays above
+/// every earlier one.
+///
+/// [`Queue::connect`] runs these, in its setup transaction, where
+/// [`Queue::check`] finds the checks missing. A service on
+/// [`Queue::connect_existing`] runs them once in a migration, in order and in one
+/// transaction, after [`ADD_SAFE_TO_REPEAT`] where that was needed: they are not safe
+/// to repeat, and are not among [`SETUP_STATEMENTS`]. A row that already holds a NUL
+/// character fails its check, and the whole rebuild rolls back.
+pub const ADD_NUL_CHECKS: [&str; 16] = [
+    concat!("CREATE TABLE axa_queue_rebuilt ", queue_columns!()),
+    "INSERT INTO axa_queue_rebuilt (id, name, args, status, error, attempts, max_attempts,
+        priority, timeout_ms, tenant, unique_key, run_at, started_at, created_at, updated_at,
+        safe_to_repeat)
+    SELECT id, name, args, status, error, attempts, max_attempts,
+        priority, timeout_ms, tenant, unique_key, run_at, started_at, created_at, updated_at,
+        safe_to_repeat
+    FROM axa_queue",
+    "DROP TABLE axa_queue",
+    "ALTER TABLE axa_queue_rebuilt RENAME TO axa_queue",
+    SETUP_CLAIM_INDEX,
+    SETUP_UNIQUE_INDEX,
+    SETUP_STALE_INDEX,
+    concat!("CREATE TABLE axa_job_acts_rebuilt ", acts_columns!()),
+    "INSERT INTO axa_job_acts_rebuilt (id, job_id, job_name, act, attempts, by, reason, at)
+    SELECT id, job_id, job_name, act, attempts, by, reason, at FROM axa_job_acts ORDER BY id",
+    // An act's id never comes again, even past the largest kept.
+    "INSERT INTO sqlite_sequence (name, seq)
+    SELECT 'axa_job_acts_rebuilt', seq FROM sqlite_sequence WHERE name = 'axa_job_acts'
+      AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'axa_job_acts_rebuilt')",
+    "UPDATE sqlite_sequence SET seq = (SELECT max(seq) FROM sqlite_sequence
+        WHERE name IN ('axa_job_acts', 'axa_job_acts_rebuilt'))
+    WHERE name = 'axa_job_acts_rebuilt'",
+    "DROP TABLE axa_job_acts",
+    "ALTER TABLE axa_job_acts_rebuilt RENAME TO axa_job_acts",
+    SETUP_ACTS_INDEX,
+    SETUP_ACTS_UPDATE,
+    SETUP_ACTS_DELETE,
+];
+
+/// The checks that refuse a NUL character, by table, as the declarations of
+/// [`SETUP_STATEMENTS`] and [`ADD_NUL_CHECKS`] have them and older ones do not.
+const NUL_CHECKS: [(&str, &str); 4] = [
+    ("axa_queue", "instr(CAST(tenant AS BLOB), X'00') = 0"),
+    ("axa_queue", "instr(CAST(unique_key AS BLOB), X'00') = 0"),
+    ("axa_job_acts", "instr(CAST(by AS BLOB), X'00') = 0"),
+    ("axa_job_acts", "instr(CAST(reason AS BLOB), X'00') = 0"),
+];
 
 /// The statements that make the queue's tables, in order, each safe to repeat. A
 /// service whose role may not change the schema runs these in a migration, and calls
@@ -1786,6 +1851,11 @@ impl Queue {
                 .execute(&mut *setup)
                 .await?;
         }
+        if !lacking_nul_checks(&mut *setup).await?.is_empty() {
+            for statement in ADD_NUL_CHECKS {
+                sqlx::raw_sql(statement).execute(&mut *setup).await?;
+            }
+        }
         setup.commit().await?;
         Ok(queue)
     }
@@ -1829,13 +1899,23 @@ impl Queue {
         if !unique_index {
             missing.push("axa_queue_unique");
         }
-        if missing.is_empty() {
+        if !missing.is_empty() {
+            return Err(Error::Database(sqlx::Error::Configuration(
+                format!(
+                    "the job queue is missing {}: run SETUP_STATEMENTS",
+                    missing.join(", ")
+                )
+                .into(),
+            )));
+        }
+        let lacking = lacking_nul_checks(&self.pool).await?;
+        if lacking.is_empty() {
             Ok(())
         } else {
             Err(Error::Database(sqlx::Error::Configuration(
                 format!(
-                    "the job queue is missing {}: run SETUP_STATEMENTS",
-                    missing.join(", ")
+                    "the job queue's {} predate its checks for NUL characters: run ADD_NUL_CHECKS once",
+                    lacking.join(" and ")
                 )
                 .into(),
             )))
@@ -2645,6 +2725,27 @@ impl Queue {
     pub fn handled(&self) -> HashSet<&str> {
         self.handlers.keys().map(String::as_str).collect()
     }
+}
+
+/// The queue's tables whose declarations lack a check of [`NUL_CHECKS`], so were made
+/// before them and need [`ADD_NUL_CHECKS`].
+async fn lacking_nul_checks<'e, E: SqliteExecutor<'e>>(executor: E) -> Result<Vec<&'static str>> {
+    let declared: Vec<(String, String)> = sqlx::query_as(
+        "SELECT name, sql FROM sqlite_schema
+        WHERE type = 'table' AND name IN ('axa_queue', 'axa_job_acts')",
+    )
+    .fetch_all(executor)
+    .await?;
+    let mut lacking: Vec<&'static str> = Vec::new();
+    for (table, check) in NUL_CHECKS {
+        let has = declared
+            .iter()
+            .any(|(name, sql)| name == table && sql.contains(check));
+        if !has && !lacking.contains(&table) {
+            lacking.push(table);
+        }
+    }
+    Ok(lacking)
 }
 
 /// Run each of [`SETUP_STATEMENTS`] as plain SQL on `connection`.

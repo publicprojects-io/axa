@@ -30,6 +30,28 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   no longer reuses the base's readiness or startup success. A router whose migrations are
   pending answers `503` until its own callback succeeds. Request-time clones of a finished
   configuration still share their answers (HLT-12, T-117).
+- `axa-mysql-job-queue`: tables made by 0.5.0 or earlier kept `utf8mb4_bin`, which pads
+  with spaces, on every text column and index, so unique keys `invoice` and `invoice `
+  returned one job id and two such schedule names were one schedule. The new
+  `UPGRADE_COLLATION`, now the eleventh of `SETUP_STATEMENTS` (`[&str; 11]`), converts
+  `axa_queue` (the generated `unique_slot` and its unique index included),
+  `axa_schedule`, and `axa_job_acts` to `utf8mb4_0900_bin` where
+  `information_schema` shows another collation, and `Queue::check` and
+  `connect_existing` refuse a text column not yet converted (`MYQ-5`, `T-112`). To
+  upgrade:
+  - `Queue::connect` converts the tables at boot. A service on `connect_existing` runs
+    `SETUP_STATEMENTS` again in a migration before it deploys. Converting copies each
+    table, so it takes time on a long `axa_queue`.
+- `axa-sqlite-job-queue`: files made by 0.3.0 or earlier kept the older declarations of
+  `axa_queue` and `axa_job_acts`, without the checks that refuse a NUL character in a
+  tenant id, a unique key, or an act's `by` and `reason`. The new `ADD_NUL_CHECKS`
+  rebuilds both tables in one transaction, keeping their rows, the acts' ids and
+  sequence, the indexes, and the append-only triggers; `Queue::connect` runs it in its
+  setup transaction, and `Queue::check` and `connect_existing` refuse a file without
+  the checks (`SQJ-2`, `T-116`). To upgrade:
+  - A service on `connect_existing` runs `ADD_NUL_CHECKS` once in a migration, in order
+    and in one transaction, after `ADD_SAFE_TO_REPEAT` where that was needed. A row that
+    already holds a NUL character fails the rebuild, which then changes nothing.
 
 ## [0.26.0] - 2026-12-08
 
