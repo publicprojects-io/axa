@@ -7,6 +7,16 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Licence: every crate now offers CC-BY-SA-4.0 in place of CC-BY-NC-SA-4.0, beside MIT,
+  Apache-2.0, BSD-3-Clause, GPL-2.0-only, GPL-3.0-only, and OGL-UK-3.0. Commercial use
+  is allowed under all seven.
+- Postgres 19: CI, `podman-compose.yml`, and the service template run
+  `postgres:19-alpine`. The image will not start on Postgres 18 data, so compose now
+  mounts a new `postgres_19_data` volume and leaves `postgres_data` for `pg_upgrade` or
+  removal. Postgres 19.0 still defaults `ssl_groups` to `X25519:prime256v1`, so it
+  offers the hybrid key exchange only once set (SRV-23).
+- Dependencies: `axa-test` takes `jsonschema` 0.65.
+
 - Docs: the rustdoc of `axa::boot`, `axa::worker`, `axa::task`, and `axa-test`, and the
   [Choosing a database](help/choosing-a-database/index.md) guide, now say which APIs take
   an explicitly named `AppContext<D>` and which take only the default database type,
