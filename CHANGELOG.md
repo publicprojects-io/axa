@@ -24,6 +24,15 @@ This covers `axa` 0.26.1 and every subcrate, each released for the licence chang
   tells a reader whose browser runs no scripts where the OpenAPI document is (OAP-10,
   T-130).
 
+### Security
+
+- `axa-mail` requires `lettre` 0.11.26, for RUSTSEC-2026-0665 to 0669: path traversal in
+  `FileTransport::read`, SMTP command injection, header-name injection, quadratic
+  line-ending conversion, and predictable MIME boundaries on wasm. `axa-mail` uses the
+  file transport and re-exports `lettre`'s message types, so a service that uses
+  `axa-mail` should take this release. It brings `email-encoding` 0.4.4, which
+  `lettre` 0.11.26 requires (T-121).
+
 ### Changed
 
 - Licence: every crate now offers CC-BY-SA-4.0 in place of CC-BY-NC-SA-4.0, beside MIT,
