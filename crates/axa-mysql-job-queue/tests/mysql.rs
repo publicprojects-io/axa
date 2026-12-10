@@ -332,6 +332,48 @@ async fn jobs_in_flight_finish_at_shutdown_and_dropping_the_run_stops_them() {
 
 #[tokio::test]
 #[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn a_queue_whose_sender_is_gone_stops() {
+    let slow = QueueOptions {
+        poll_interval: Duration::from_hours(1),
+        maintenance_interval: Duration::from_hours(1),
+        ..quick()
+    };
+    // Gone before the run starts: no loop takes new work.
+    let mut queue = fresh(slow.clone()).await;
+    queue.handle("Job", |_| async { Ok::<(), String>(()) });
+    let waiting = queue.enqueue("Job", serde_json::Value::Null).await.unwrap();
+    let queue = Arc::new(queue);
+    let (stop, stopped) = watch::channel(false);
+    drop(stop);
+    tokio::time::timeout(Duration::from_secs(5), queue.clone().run(stopped))
+        .await
+        .expect("a run with no sender stopped at once");
+    assert_eq!(state(&queue, waiting).await, JobState::Queued);
+
+    // Gone while the idle loops wait out a long poll, the value still `false`: the job
+    // loops, the schedule ticks, and housekeeping stop, and so does a queue whose only
+    // loops beside its one job loop are housekeeping and the ticks.
+    for workers in [4, 0] {
+        let mut queue = fresh(QueueOptions {
+            workers,
+            ..slow.clone()
+        })
+        .await;
+        queue.handle("Tick", |_| async { Ok::<(), String>(()) });
+        every(&mut queue, "report", Duration::from_hours(1));
+        let (_queue, stop, run) = start(queue);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!run.is_finished(), "the run waits while its sender lives");
+        drop(stop);
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("the idle queue stopped instead of waiting out its poll")
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
 async fn a_delayed_job_is_not_claimed_before_its_time() {
     let mut queue = fresh(quick()).await;
     queue.handle("Job", |_| async { Ok::<(), String>(()) });

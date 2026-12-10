@@ -5,6 +5,16 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `axa-postgres-job-queue`, `axa-mysql-job-queue`, `axa-sqlite-job-queue`: a queue whose
+  every shutdown sender is dropped while the value is still `false` now stops, before
+  taking new work and while waiting between rounds, instead of polling its database with
+  no delay; a job already running still finishes (WRK-46, T-113).
+- `axa-postgres-job-queue`, `axa-mysql-job-queue`, `axa-sqlite-job-queue`: `Queue::limit`
+  holds a limit to between one and `Semaphore::MAX_PERMITS`, so `usize::MAX` no longer
+  panics at registration (WRK-2, T-118).
+
 ## [0.26.0] - 2026-12-08
 
 This covers `axa` 0.26.0 (now publishing the `sqlite-sqlx`, `sqlite-seaorm`, and `sqlite-diesel` features on crates.io), `axa-test` 0.17.0, the initial crates.io releases of `axa-sqlite-sqlx` 0.1.0, `axa-sqlite-seaorm` 0.1.0, and `axa-sqlite-diesel` 0.1.0, plus `axa-accepts-version-negotiation` 0.3.2, `axa-idempotency-key` 0.3.2, `axa-keycloak-auth` 0.5.5, `axa-mail` 0.1.5, `axa-minijinja-templates` 0.1.2, `axa-mysql-job-queue` 0.5.2, `axa-mysql-toasty` 0.4.0, `axa-openapi-docs` 0.1.3, `axa-paseto-auth` 0.7.5, `axa-postgres-job-queue` 0.7.2, `axa-postgres-toasty` 0.4.0, `axa-problem` 0.2.1, `axa-redis-cache` 0.3.2, `axa-request-rate-limit` 0.3.6, `axa-sqlite-job-queue` 0.3.2, `axa-storage-with-apache-arrow-and-aws` 0.1.2, `axa-tera-templates` 0.2.2, `axa-transactional-outbox` 0.5.1, `axa-web-session` 0.3.4, and `axa-webhooks` 0.1.4. To upgrade, read [Upgrading to Axa 0.26](help/upgrading-to-0.26/index.md).

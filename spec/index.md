@@ -838,7 +838,7 @@ is a record (P-7) of what a person did to a job, and is only ever inserted into.
 | Id | Requirement | Test |
 |---|---|---|
 | WRK-1 | A process runs at most `workers` jobs at once. | `a_process_runs_no_more_jobs_at_once_than_its_loops` |
-| WRK-2 | `limit` caps one job type in a process, at least one, and other types keep the remaining loops. A limit is per process, not across replicas. | `a_limit_holds_one_job_type_and_the_rest_keep_the_loops` |
+| WRK-2 | `limit` caps one job type in a process, at least one, and other types keep the remaining loops. A limit is per process, not across replicas. A limit above `Semaphore::MAX_PERMITS`, `usize::MAX` included, is held to it rather than panicking. | `a_limit_holds_one_job_type_and_the_rest_keep_the_loops`, `a_limit_is_held_between_one_and_the_most_a_semaphore_allows` |
 | WRK-3 | Any number of processes run each job once. | `two_processes_run_each_job_once` |
 | WRK-4 | Jobs in progress finish at shutdown. Dropping `run` at a time limit stops its jobs too, and leaves them for stale recovery, which marks each for review unless it is safe to repeat (WRK-45). | `jobs_in_flight_finish_at_shutdown_and_dropping_the_run_stops_them` |
 | WRK-5 | A job delayed by `run_in` or `run_at` is not claimed before its time, on the database's clock. | `a_delayed_job_is_not_claimed_before_its_time` |
@@ -882,6 +882,7 @@ is a record (P-7) of what a person did to a job, and is only ever inserted into.
 | WRK-43 | A job whose handler panics (synchronously before returning a future or asynchronously inside either `handle` or `handle_with_tenant`) fails, keeping `the job panicked` and none of the panic's own text, and its loop goes on to the next job, as QUE-12 says of `axa::queue`. `enqueue_limited` keeps its limit on the job, `handled` names the handlers, and `ping` asks the database. | `a_job_that_panics_fails_and_its_loop_carries_on`, `a_synchronous_panic_in_handle_or_handle_with_tenant_fails_and_loop_carries_on` |
 | WRK-44 | An `Error` keeps what caused it: a database or encoding error is its `source`, with the same text, and no other has one. A `Queue`'s `Debug` text counts its handlers, limits, and schedules, and shows its options, never its pool. A `NewJob` and a `Schedule` say their names. | `an_error_keeps_what_caused_it_and_only_a_database_or_encoding_error_has_a_source`, `a_queue_shows_how_much_it_holds_and_its_options_and_never_its_pool`, `a_job_and_a_schedule_say_their_names_and_a_failure_its_text` |
 | WRK-45 | A job not heard from for `stale_minutes` may have done part or all of its work, or still be running, so stale recovery marks it `needs_review`, `abandoned by its worker`, and only `retry` releases it. A job queued with `NewJob::safe_to_repeat` is instead queued again if it has attempts left, and otherwise fails. Attempts alone never rerun a lost job. A job queued before the column existed did not say so. | `a_lost_job_waits_for_review_unless_it_is_safe_to_repeat`, `a_stale_job_with_tries_left_is_queued_again_and_one_without_fails`, `a_table_from_before_the_declaration_gains_it_and_its_jobs_wait_for_review` |
+| WRK-46 | A queue whose every shutdown sender is dropped stops as if told to, though the last value sent was `false`: its job loops take no new job, and its job loops, schedule ticks, housekeeping, and the Postgres listener end a wait between rounds at once rather than polling with no delay, with any number of `workers`, `0` included. A job already running finishes, as WRK-4 has it. | `a_queue_whose_sender_is_gone_stops`, `the_maintenance_loop_stops_when_its_sender_is_gone` |
 
 ### 4.19 MySQL job queue
 
@@ -892,7 +893,7 @@ names of the tests in section 4.18 except where a row below names its own.
 
 | Id | Requirement | Test |
 |---|---|---|
-| MYQ-1 | It meets WRK-1 to WRK-13, WRK-15 to WRK-24, WRK-26, WRK-28 to WRK-41, and WRK-43 to WRK-45, each by the tests named there. | As named in section 4.18 |
+| MYQ-1 | It meets WRK-1 to WRK-13, WRK-15 to WRK-24, WRK-26, WRK-28 to WRK-41, and WRK-43 to WRK-46, each by the tests named there. | As named in section 4.18 |
 | MYQ-2 | `connect_existing` fails on a missing or out-of-date `axa_queue` or `axa_schedule`, or a missing `axa_job_acts` or one of its two triggers, and changes no schema. `connect` makes them all, one process at a time under a named lock. | `connecting_to_tables_missing_or_out_of_date_fails_and_changes_nothing`, `a_missing_acts_trigger_stops_the_queue` |
 | MYQ-3 | An act locks its job, changes it, and keeps the act, all in the caller's transaction, so they and the service's own audit row commit or roll back together (P-9). There is no form that takes a pool. | `an_act_commits_with_its_change_and_the_callers_audit` |
 | MYQ-4 | `UPDATE` and `DELETE` on `axa_job_acts` are refused by the database, whoever sends them. MySQL has no trigger for `TRUNCATE`, which needs the `DROP` privilege, so a service's role is given no `DROP` on it. | `the_acts_table_refuses_every_change` |
@@ -910,7 +911,7 @@ in section 4.18 except where a row below names its own.
 
 | Id | Requirement | Test |
 |---|---|---|
-| SQJ-1 | It meets WRK-1 to WRK-13, WRK-15 to WRK-24, WRK-26, WRK-28 to WRK-41, and WRK-43 to WRK-45, each by the tests named there. | As named in section 4.18 |
+| SQJ-1 | It meets WRK-1 to WRK-13, WRK-15 to WRK-24, WRK-26, WRK-28 to WRK-41, and WRK-43 to WRK-46, each by the tests named there. | As named in section 4.18 |
 | SQJ-2 | `connect_existing` fails on a missing or out-of-date `axa_queue` or `axa_schedule`, or a missing `axa_job_acts` or one of its two triggers, and changes no schema. `connect` makes them all, in one `BEGIN IMMEDIATE` transaction, and adds `safe_to_repeat` / `ended_at` where missing, which `SETUP_STATEMENTS` cannot: a migration runs `ADD_SAFE_TO_REPEAT` or `ADD_SCHEDULE_ENDED` once. | `connecting_to_tables_missing_or_out_of_date_fails_and_changes_nothing`, `a_missing_acts_trigger_stops_the_queue`, `an_exhausted_cron_schedule_commits_its_final_job_ends_and_can_reactivate` |
 | SQJ-3 | An act changes its job and keeps the act in the caller's transaction, so they and the service's own audit row commit or roll back together (P-9). There is no form that takes a pool. | `an_act_commits_with_its_change_and_the_callers_audit` |
 | SQJ-4 | `UPDATE` and `DELETE` on `axa_job_acts` are refused by the database, whoever sends them. | `the_acts_table_refuses_every_change` |
