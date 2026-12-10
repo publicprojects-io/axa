@@ -24,6 +24,16 @@
 //! ```
 //!
 //! Add it as a dev-dependency, so it never ships in a service's binary.
+//!
+//! # The database type
+//!
+//! [`boot_test`], [`boot_test_with`], [`request`], and [`request_with`] use
+//! [`TestApp`], whose boot returns a [`BootResult`] with `axa`'s default database type,
+//! and the callbacks of `request` and `request_with` receive an `AppContext` of that
+//! type. With more than one database feature on, the default is the first in Postgres,
+//! MySQL, SQLite order, so a service whose `AppContext<D>` names another pool cannot use
+//! them. It builds its own context and router, with
+//! `AppRoutes::<D>::with_default_routes_for`, and wraps the router in a [`TestServer`].
 
 use std::{future::Future, net::SocketAddr};
 

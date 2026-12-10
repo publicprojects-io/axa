@@ -50,7 +50,7 @@ jobs:
   #   runs-on: ubuntu-latest
   #   services:
   #     postgres:
-  #       image: postgres:18-alpine
+  #       image: postgres:19-alpine
   #       env:
   #         POSTGRES_USER: service
   #         POSTGRES_PASSWORD: service
@@ -121,6 +121,21 @@ jobs:
 
       - name: Run supply chain checks
         run: cargo deny --all-features check advisories bans licenses sources
+
+      # What the service is built from, as a CycloneDX document: each crate with its
+      # version, licence, and checksum. Keep the one for each release you deploy.
+      - name: Install cargo-cyclonedx
+        run: cargo install cargo-cyclonedx --locked
+
+      - name: Bill of materials
+        run: cargo cyclonedx --format json --spec-version 1.5 --override-filename sbom
+
+      - name: Keep the bill of materials
+        uses: actions/upload-artifact@v7
+        with:
+          name: sbom
+          path: sbom.json
+          if-no-files-found: error
 
   # Release
   release:

@@ -332,6 +332,48 @@ async fn jobs_in_flight_finish_at_shutdown_and_dropping_the_run_stops_them() {
 
 #[tokio::test]
 #[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn a_queue_whose_sender_is_gone_stops() {
+    let slow = QueueOptions {
+        poll_interval: Duration::from_hours(1),
+        maintenance_interval: Duration::from_hours(1),
+        ..quick()
+    };
+    // Gone before the run starts: no loop takes new work.
+    let mut queue = fresh(slow.clone()).await;
+    queue.handle("Job", |_| async { Ok::<(), String>(()) });
+    let waiting = queue.enqueue("Job", serde_json::Value::Null).await.unwrap();
+    let queue = Arc::new(queue);
+    let (stop, stopped) = watch::channel(false);
+    drop(stop);
+    tokio::time::timeout(Duration::from_secs(5), queue.clone().run(stopped))
+        .await
+        .expect("a run with no sender stopped at once");
+    assert_eq!(state(&queue, waiting).await, JobState::Queued);
+
+    // Gone while the idle loops wait out a long poll, the value still `false`: the job
+    // loops, the schedule ticks, and housekeeping stop, and so does a queue whose only
+    // loops beside its one job loop are housekeeping and the ticks.
+    for workers in [4, 0] {
+        let mut queue = fresh(QueueOptions {
+            workers,
+            ..slow.clone()
+        })
+        .await;
+        queue.handle("Tick", |_| async { Ok::<(), String>(()) });
+        every(&mut queue, "report", Duration::from_hours(1));
+        let (_queue, stop, run) = start(queue);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!run.is_finished(), "the run waits while its sender lives");
+        drop(stop);
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("the idle queue stopped instead of waiting out its poll")
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
 async fn a_delayed_job_is_not_claimed_before_its_time() {
     let mut queue = fresh(quick()).await;
     queue.handle("Job", |_| async { Ok::<(), String>(()) });
@@ -2300,4 +2342,232 @@ async fn a_shutdown_does_not_give_up_marking_a_lost_job_for_review() {
     assert_eq!(queue.requeue_stale().await.unwrap(), 0);
     assert!(!queue.run_one().await.unwrap());
     assert_eq!(started.load(Ordering::SeqCst), 1);
+}
+
+// Upgrades.
+
+/// The tables as `axa-mysql-job-queue` 0.5.0 made them, on `utf8mb4_bin`, which pads
+/// with spaces, and before `safe_to_repeat` and `ended_at`.
+const FORMER_SCHEMA: [&str; 5] = [
+    "CREATE TABLE axa_queue (
+    id BINARY(16) NOT NULL PRIMARY KEY,
+    name VARCHAR(255) NOT NULL,
+    args JSON NOT NULL,
+    status VARCHAR(16) NOT NULL DEFAULT 'queued',
+    error TEXT,
+    attempts INT NOT NULL DEFAULT 0,
+    max_attempts INT,
+    priority SMALLINT NOT NULL DEFAULT 0,
+    timeout_ms BIGINT,
+    run_at DATETIME(6) NOT NULL,
+    started_at DATETIME(6),
+    created_at DATETIME(6) NOT NULL,
+    updated_at DATETIME(6) NOT NULL,
+    tenant VARCHAR(63) NULL,
+    unique_key VARCHAR(200) NULL,
+    unique_slot VARCHAR(264) GENERATED ALWAYS AS (
+        IF(unique_key IS NOT NULL AND status IN ('queued', 'running'),
+            CONCAT(COALESCE(tenant, ''), ' ', unique_key), NULL)) VIRTUAL,
+    INDEX axa_queue_claim (status, priority DESC, run_at),
+    INDEX axa_queue_stale (status, updated_at),
+    UNIQUE INDEX axa_queue_unique (name, unique_slot),
+    CONSTRAINT axa_queue_tenant_id
+        CHECK (REGEXP_LIKE(tenant, '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$', 'c')),
+    CONSTRAINT axa_queue_unique_key_code CHECK (
+        CHAR_LENGTH(unique_key) BETWEEN 1 AND 200
+        AND NOT REGEXP_LIKE(unique_key, '[[:cntrl:]]'))
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_bin",
+    "CREATE TABLE axa_schedule (
+    name VARCHAR(200) NOT NULL PRIMARY KEY,
+    due_at DATETIME(6) NOT NULL,
+    last_job BINARY(16),
+    interval_ms BIGINT,
+    seen_at DATETIME(6) NOT NULL,
+    archived_at DATETIME(6),
+    created_at DATETIME(6) NOT NULL,
+    updated_at DATETIME(6) NOT NULL,
+    cron VARCHAR(255) NULL
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_bin",
+    "CREATE TABLE axa_job_acts (
+    id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    job_id BINARY(16) NOT NULL,
+    job_name VARCHAR(255) NOT NULL,
+    act VARCHAR(16) NOT NULL,
+    attempts INT NOT NULL,
+    `by` VARCHAR(200) NOT NULL,
+    reason VARCHAR(200) NOT NULL,
+    `at` DATETIME(6) NOT NULL,
+    INDEX axa_job_acts_job (job_id, id),
+    CONSTRAINT axa_job_acts_act CHECK (act IN ('cancelled', 'retried', 'released')),
+    CONSTRAINT axa_job_acts_by CHECK (
+        CHAR_LENGTH(`by`) BETWEEN 1 AND 200 AND NOT REGEXP_LIKE(`by`, '[[:cntrl:]]')),
+    CONSTRAINT axa_job_acts_reason CHECK (
+        CHAR_LENGTH(reason) BETWEEN 1 AND 200 AND NOT REGEXP_LIKE(reason, '[[:cntrl:]]'))
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_bin",
+    "CREATE TRIGGER axa_job_acts_refuse_update
+    BEFORE UPDATE ON axa_job_acts FOR EACH ROW
+    SIGNAL SQLSTATE '45000'
+    SET MESSAGE_TEXT = 'UPDATE on axa_job_acts is refused: acts on jobs are only ever added to'",
+    "CREATE TRIGGER axa_job_acts_refuse_delete
+    BEFORE DELETE ON axa_job_acts FOR EACH ROW
+    SIGNAL SQLSTATE '45000'
+    SET MESSAGE_TEXT = 'DELETE on axa_job_acts is refused: acts on jobs are only ever added to'",
+];
+
+/// How many rows of `axa_queue` have the unique key `key`, as the database compares.
+async fn keyed(pool: &MySqlPool, key: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM axa_queue WHERE unique_key = ?")
+        .bind(key)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// The former tables, in place of the queue's, holding a queued job keyed `invoice`, a
+/// completed job with an act, and a schedule `nightly`, as that release wrote them.
+/// Answers the two jobs' ids.
+async fn former_installation(admin: &MySqlPool) -> (Uuid, Uuid) {
+    for statement in [
+        "DROP TABLE IF EXISTS axa_job_acts",
+        "DROP TABLE IF EXISTS axa_queue",
+        "DROP TABLE IF EXISTS axa_schedule",
+    ] {
+        sqlx::query(statement).execute(admin).await.unwrap();
+    }
+    for statement in FORMER_SCHEMA {
+        sqlx::raw_sql(statement).execute(admin).await.unwrap();
+    }
+    // Jobs, a schedule, and an act, as the former release wrote them.
+    let (invoice, done) = (Uuid::new_v4(), Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO axa_queue (id, name, args, status, attempts, unique_key, run_at,
+            created_at, updated_at)
+        VALUES (?, 'Invoice', '{\"id\":7}', 'queued', 0, 'invoice', UTC_TIMESTAMP(6),
+            UTC_TIMESTAMP(6), UTC_TIMESTAMP(6)),
+            (?, 'Invoice', '{\"id\":6}', 'completed', 1, NULL, UTC_TIMESTAMP(6),
+            UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))",
+    )
+    .bind(invoice)
+    .bind(done)
+    .execute(admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO axa_schedule (name, due_at, interval_ms, seen_at, created_at, updated_at)
+        VALUES ('nightly', UTC_TIMESTAMP(6), 86400000, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6),
+            UTC_TIMESTAMP(6))",
+    )
+    .execute(admin)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO axa_job_acts (job_id, job_name, act, attempts, `by`, reason, `at`)
+        VALUES (?, 'Invoice', 'retried', 1, 'ops:alice', 'before', UTC_TIMESTAMP(6))",
+    )
+    .bind(done)
+    .execute(admin)
+    .await
+    .unwrap();
+    (invoice, done)
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn an_upgraded_installation_compares_keys_byte_for_byte_after_its_migration() {
+    let admin = MySqlPool::connect(&uri()).await.expect("connect");
+    let (invoice, done) = former_installation(&admin).await;
+    // The defect: on `utf8mb4_bin`, `invoice ` is `invoice`, and `nightly ` is `nightly`.
+    assert_eq!(keyed(&admin, "invoice ").await, 1);
+    assert_eq!(
+        count(
+            &admin,
+            "SELECT COUNT(*) FROM axa_schedule WHERE name = 'nightly '"
+        )
+        .await,
+        1
+    );
+
+    // A migration of an earlier release added the columns, but not the collation, and
+    // startup refuses that.
+    sqlx::query("ALTER TABLE axa_queue ADD COLUMN safe_to_repeat BOOLEAN NOT NULL DEFAULT FALSE")
+        .execute(&admin)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE axa_schedule ADD COLUMN ended_at DATETIME(6) NULL")
+        .execute(&admin)
+        .await
+        .unwrap();
+    let refused = Queue::connect_existing(&uri(), quick())
+        .await
+        .expect_err("an unmigrated installation is refused")
+        .to_string();
+    assert!(refused.contains("utf8mb4_0900_bin"), "{refused}");
+    assert!(refused.contains("axa_queue.unique_slot"), "{refused}");
+    assert!(refused.contains("axa_schedule.name"), "{refused}");
+
+    // The migration runs `SETUP_STATEMENTS` again; twice, to show it is safe to repeat.
+    for _ in 0_i32..2_i32 {
+        for statement in SETUP_STATEMENTS {
+            sqlx::raw_sql(statement).execute(&admin).await.unwrap();
+        }
+    }
+    assert_eq!(
+        count(
+            &admin,
+            "SELECT COUNT(*) FROM information_schema.columns
+            WHERE table_schema = DATABASE()
+              AND table_name IN ('axa_queue', 'axa_schedule', 'axa_job_acts')
+              AND collation_name IS NOT NULL AND collation_name <> 'utf8mb4_0900_bin'"
+        )
+        .await,
+        0
+    );
+    let queue = Queue::connect_existing(&uri(), quick()).await.unwrap();
+
+    // The keys are apart now, and the earlier jobs, schedule, and act are all there.
+    assert_eq!(keyed(queue.pool(), "invoice ").await, 0);
+    let job = |key: &str| NewJob::new("Invoice", serde_json::Value::Null).unique(key);
+    assert_eq!(queue.enqueue_job(&job("invoice")).await.unwrap(), invoice);
+    let spaced = queue.enqueue_job(&job("invoice ")).await.unwrap();
+    assert_ne!(spaced, invoice);
+    assert_eq!(queue.enqueue_job(&job("invoice ")).await.unwrap(), spaced);
+    let kept = queue.job(invoice).await.unwrap().expect("the earlier job");
+    assert_eq!(kept.state, JobState::Queued);
+    assert_eq!(kept.unique_key.as_deref(), Some("invoice"));
+    assert_eq!(
+        queue
+            .job(spaced)
+            .await
+            .unwrap()
+            .unwrap()
+            .unique_key
+            .as_deref(),
+        Some("invoice ")
+    );
+    assert_eq!(
+        queue.job(done).await.unwrap().expect("the done job").state,
+        JobState::Completed
+    );
+    let acts = queue.acts(done).await.unwrap();
+    assert_eq!(acts.len(), 1);
+    assert_eq!(acts[0].reason, "before");
+    assert_eq!(
+        count(
+            queue.pool(),
+            "SELECT COUNT(*) FROM axa_schedule WHERE name = 'nightly '"
+        )
+        .await,
+        0
+    );
+    let schedules = queue.schedules().await.unwrap();
+    assert_eq!(schedules.len(), 1);
+    assert_eq!(schedules[0].name, "nightly");
+    // The triggers survived the conversion.
+    assert!(
+        sqlx::query("DELETE FROM axa_job_acts")
+            .execute(queue.pool())
+            .await
+            .is_err()
+    );
+    admin.close().await;
 }

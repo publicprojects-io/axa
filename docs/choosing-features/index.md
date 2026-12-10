@@ -7,44 +7,53 @@ Use it as a decision tree when starting a new project or adding functionality.
 
 ## Quick Reference Table
 
+A feature goes in `axa`'s `features` list in `Cargo.toml`. The crate is what the feature
+re-exports under `axa::`, and can also be used by itself.
+
 | Need | Feature | Crate | When to Use |
 |------|---------|-------|-------------|
-| Database (Postgres) | `postgres-sqlx` | `axa-postgres-sqlx` | Raw SQL, full control |
-| Database (Postgres) | `postgres-seaorm` | `axa-postgres-seaorm` | ORM, migrations, Loco projects |
-| Database (Postgres) | `postgres-diesel` | `axa-postgres-diesel` | ORM, compile-time safety, no C libs |
-| Database (Postgres) | `postgres-toasty` | `axa-postgres-toasty` | Async ORM, migrations forward-only |
-| Database (MySQL) | `mysql-sqlx` | `axa-mysql-sqlx` | Raw SQL, full control |
-| Database (MySQL) | `mysql-seaorm` | `axa-mysql-seaorm` | ORM, migrations |
-| Database (MySQL) | `mysql-diesel` | `axa-mysql-diesel` | ORM, compile-time safety, no C libs |
-| Database (MySQL) | `mysql-toasty` | `axa-mysql-toasty` | Async ORM, migrations forward-only |
-| Database (SQLite) | `sqlite-sqlx` | `axa-sqlite-sqlx` | Raw SQL, embedded database |
-| Database (SQLite) | `sqlite-seaorm` | `axa-sqlite-seaorm` | ORM, migrations |
-| Database (SQLite) | `sqlite-diesel` | `axa-sqlite-diesel` | ORM, compile-time safety |
-| Job Queue (Postgres) | `queue` | `axa-postgres-job-queue` | Background jobs with Postgres |
-| Job Queue (MySQL) | N/A | `axa-mysql-job-queue` | Background jobs with MySQL |
-| Job Queue (SQLite) | N/A | `axa-sqlite-job-queue` | Background jobs with SQLite |
-| Authentication | PASETO | `axa-paseto-auth` | Stateless tokens, recommended |
-| Authentication | Keycloak | `axa-keycloak-auth` | Keycloak integration |
-| Observability | Tracing | `axa-tracing` | Logging with request tracking |
-| Observability | OpenTelemetry | `axa-opentelemetry` | Distributed tracing export |
-| Observability | Prometheus | `axa-prometheus-metrics` | Metrics collection |
-| API Docs | OpenAPI | `axa-openapi-docs` | OpenAPI specification |
-| API Docs | Swagger UI | `axa-swagger-ui` | Interactive API documentation |
-| Caching | Redis | `axa-redis-cache` | Distributed cache |
-| Caching | Memory | `axa-memory-cache` | In-process cache |
-| Web | Session | `axa-web-session` | Cookie-based sessions |
-| Web | Templates (Tera) | `axa-tera-templates` | HTML templates |
-| Web | Templates (Maud) | `axa-maud-templates` | Compile-time HTML templates |
-| Web | Templates (MiniJinja) | `axa-minijinja-templates` | Jinja2 HTML templates |
-| Web | Pagination | `axa-cursor-pagination` | Cursor-based pagination |
-| Web | Webhooks | `axa-webhooks` | Standard Webhooks signing and verifying |
-| Web | Outbound HTTP | `axa-http-client` | Requests that cannot reach private addresses |
-| Outbox | Transactional | `axa-transactional-outbox` | Reliable event publishing |
-| Outbox | Encryption | `axa-transactional-outbox`, with `outbox-encryption` | Encrypt outbox payloads |
-| Security | Idempotency | `axa-idempotency-key` | Prevent duplicate processing |
-| Security | Rate Limit | `axa-request-rate-limit` | Request throttling |
-| Versioning | Accepts-Version | `axa-accepts-version-negotiation` | API version negotiation |
-| Test Helpers | N/A | `axa-test` | Request-level test utilities |
+| Database (Postgres) | `postgres-sqlx` | `axa-postgres-sqlx` | SQL written by hand. The default choice |
+| Database (Postgres) | `postgres-seaorm` | `axa-postgres-seaorm` | An ORM with models, or a move from Loco |
+| Database (Postgres) | `postgres-diesel` | `axa-postgres-diesel` | Queries checked at compile time, with no `libpq` |
+| Database (Postgres) | `postgres-toasty` | `axa-postgres-toasty` | Toasty, which is before 1.0, with forward-only migrations |
+| Database (MySQL) | `mysql-sqlx` | `axa-mysql-sqlx` | SQL written by hand |
+| Database (MySQL) | `mysql-seaorm` | `axa-mysql-seaorm` | An ORM with models |
+| Database (MySQL) | `mysql-diesel` | `axa-mysql-diesel` | Queries checked at compile time, with no `libmysqlclient` |
+| Database (MySQL) | `mysql-toasty` | `axa-mysql-toasty` | Toasty, which is before 1.0, with forward-only migrations |
+| Database (SQLite) | `sqlite-sqlx` | `axa-sqlite-sqlx` | SQL written by hand, in an embedded database |
+| Database (SQLite) | `sqlite-seaorm` | `axa-sqlite-seaorm` | An ORM with models |
+| Database (SQLite) | `sqlite-diesel` | `axa-sqlite-diesel` | Queries checked at compile time |
+| Database (SQL Server) | `mssql` | `axa-mssql` | A pool, migrations, and test resets, beside any feature above. Not `AppContext::db` |
+| Job Queue (Postgres) | `queue` | `axa-postgres-job-queue` | Background jobs and schedules, as `axa::queue` |
+| Job Queue (MySQL) | None: add the crate | `axa-mysql-job-queue` | The same queue on MySQL 8.4 or later |
+| Job Queue (SQLite) | None: add the crate | `axa-sqlite-job-queue` | The same queue on SQLite |
+| Authentication | `paseto` | `axa-paseto-auth` | PASETO bearer tokens that an authentication service issues |
+| Authentication | `keycloak` | `axa-keycloak-auth` | Bearer tokens from a Keycloak realm |
+| Authentication | `api-tokens` | `axa-api-tokens` | Tokens the service issues to scripts and integrations |
+| Observability | `tracing` | `axa-tracing` | Redaction, the request id deep in the code, slow spans |
+| Observability | `opentelemetry` | `axa-opentelemetry` | OTLP export of traces and request metrics |
+| Observability | `prometheus`, `prometheus-tokio` | `axa-prometheus-metrics` | Metrics at `/metrics.prom`, and Tokio runtime metrics |
+| API Docs | `openapi` | `axa-openapi-docs` | Serving an OpenAPI document and a pinned Swagger UI, and checking the document against the routes |
+| Caching | `redis` | `axa-redis-cache` | A Redis cache with mandatory expiry. `Cache::memory` is the same inside one process |
+| Web | `session` | `axa-web-session` | Cookie-based sessions, kept in Postgres |
+| Web | `tera` | `axa-tera-templates` | HTML templates |
+| Web | `maud` | `axa-maud-templates` | Compile-time HTML templates |
+| Web | `minijinja` | `axa-minijinja-templates` | Jinja2 HTML templates |
+| Web | `cursor-pagination` | `axa-cursor-pagination` | Signed cursor pages with no total |
+| Web | `upload` | None: in `axa` | Bounded multipart uploads |
+| Web | `webhooks` | `axa-webhooks` | Standard Webhooks signing and verifying |
+| Web | `http-client` | `axa-http-client` | Requests that cannot reach private addresses |
+| Web | `mail` | `axa-mail` | Mail over SMTP, file, or memory transports |
+| Web | `storage` | `axa-storage-with-apache-arrow-and-aws` | Object storage on local disk, memory, or S3 |
+| Outbox | `outbox` | `axa-transactional-outbox` | Events that commit with the record, on Postgres |
+| Outbox | `outbox-encryption` | `axa-transactional-outbox` | `outbox`, with payloads sealed at rest |
+| Security | `idempotency` | `axa-idempotency-key` | A retried write runs once, on Postgres |
+| Security | `ratelimit` | `axa-request-rate-limit` | Request limits and failed-login lockout, in one process |
+| Security | `ratelimit-postgres`, `ratelimit-redis` | `axa-request-rate-limit` | A limit shared across replicas |
+| Security | `post-quantum-cryptography` | None | TLS key exchange that prefers the hybrid `X25519MLKEM768` |
+| Versioning | `versioning` | `axa-accepts-version-negotiation` | `Accepts-version` header negotiation |
+| Compression | `zstd` | None | Zstd beside gzip, Brotli, and deflate. Needs a C compiler |
+| Test Helpers | None: a dev-dependency | `axa-test` | Request tests, a Postgres database for each test, PASETO test tokens |
 
 ---
 
@@ -63,46 +72,53 @@ pair, with a decision tree.
 
 ### Choosing Authentication
 
+The tree below asks who signs callers in. Keycloak leads to the `keycloak` feature, an
+authentication service that issues PASETO tokens to `paseto`, tokens the service issues
+itself to `api-tokens`, and people signing in through a browser to `session`.
+
 ```
-Do you need third-party auth?
-├── Yes, Keycloak → axa-keycloak-auth
-│
-└── No
-    ├── Do you need PASETO tokens?
-    │   ├── Yes → axa-paseto-auth
-    │   └── No → Implement your own or use a third-party crate
-    │
-    └── Need sessions? → axa-web-session
+Who signs callers in?
+├── A Keycloak realm → keycloak
+├── An authentication service that issues PASETO tokens → paseto
+├── This service, issuing tokens to scripts and integrations → api-tokens
+└── This service, signing people in through a browser → session
 ```
+
+These combine: a service can take bearer tokens on `/api` and sessions on its pages.
 
 ### Choosing Caching
 
-```
-Do you need distributed caching?
-├── Yes → axa-redis-cache
-│
-└── No (in-process only) → axa-memory-cache
-```
+There is one cache feature, `redis`. `Cache::connect` uses Redis, shared by every
+replica, and `Cache::memory` gives the same behaviour inside one process, for tests and
+for development with no Redis.
 
 ### Choosing Job Queue
 
+The tree below picks a job queue by database: the `queue` feature for Postgres, and a
+crate added directly for MySQL or SQLite.
+
 ```
 Which database are you using?
-├── Postgres → axa-postgres-job-queue
-├── MySQL → axa-mysql-job-queue
-└── SQLite → axa-sqlite-job-queue
-
-Note: All queues use the same axa-queue interface via features
+├── Postgres → the queue feature (axa-postgres-job-queue)
+├── MySQL → the axa-mysql-job-queue crate
+└── SQLite → the axa-sqlite-job-queue crate
 ```
+
+The three crates have the same API. Only the Postgres one is a feature of `axa`, so
+`axa::queue`, `WORKER_MODE=BackgroundQueue`, and `server::run` use Postgres.
 
 ### Choosing Templates
 
+The tree below picks a template feature by engine: `tera`, `minijinja`, or `maud`.
+
 ```
 Which template engine?
-├── Tera (string-based) → axa-tera-templates
-├── MiniJinja (Jinja2, string-based) → axa-minijinja-templates
-└── Maud (compile-time) → axa-maud-templates
+├── Tera (template files) → tera
+├── MiniJinja (Jinja2 template files) → minijinja
+└── Maud (templates in Rust, checked at compile time) → maud
 ```
+
+All three escape HTML by default.
 
 ---
 
@@ -111,21 +127,23 @@ Which template engine?
 ### Core Features (Always Included)
 
 - **Environment Detection**: `axa-environment` - Distinguish dev/test/prod
-- **Problem Details**: `axa-problem` - RFC 9457 error handling
+- **Problem Details**: `axa-problem` - RFC 9457 problems, which every error answers as
 - **Routing**: Built-in route tables
 - **Configuration**: Environment-based settings
 - **Middleware**: Standard HTTP middleware stack
 - **Health**: `/_health/live`, `/_health/ready`, `/_health/startup`
 - **Logging**: Structured logging setup
-- **Error Handling**: Generic errors, RFC 9457 problems
+- **Error Handling**: An internal failure tells the caller nothing, and is logged
+- **Graceful shutdown**: On `SIGTERM` or Ctrl-C, requests in flight finish
+- **Command line**: `start`, `db`, `task`, `check`, and `health`
 
 ### Database Features
 
 All database features provide:
 - Connection pooling
-- Health checks
-- Configuration from environment
-- Graceful shutdown
+- A readiness check on `/_health/ready`
+- Configuration from `DB_URL` and the other `DB_` variables
+- Migrations, and errors answered as problems: `409` or `422` for a violated constraint
 
 **Choose based on:**
 - ORM vs raw SQL preference
@@ -134,33 +152,35 @@ All database features provide:
 
 ### Authentication Features
 
-- **axa-paseto-auth**: PASETO v4 tokens, local authentication
-- **axa-keycloak-auth**: Keycloak/OIDC integration
-- **axa-web-session**: Cookie-based sessions
+- **axa-paseto-auth**, the `paseto` feature: PASETO bearer tokens verified against a public key set, with ABAC policy
+- **axa-keycloak-auth**, the `keycloak` feature: bearer tokens from a Keycloak realm, with ABAC policy
+- **axa-api-tokens**, the `api-tokens` feature: opaque tokens kept only as a hash, with scopes and expiry
+- **axa-web-session**, the `session` feature: cookie-based sessions
 
 **Note:** You can use multiple auth features together
 
 ### Observability Features
 
-- **axa-tracing**: Request tracing, structured logging
-- **axa-opentelemetry**: OpenTelemetry export
-- **axa-prometheus-metrics**: Prometheus metrics
+- **axa-tracing**, the `tracing` feature: redaction, request tracking, and diagnostics
+- **axa-opentelemetry**, the `opentelemetry` feature: OTLP export, off until `OTLP_ENDPOINT` is set
+- **axa-prometheus-metrics**, the `prometheus` feature: Prometheus metrics
 
-**Recommended:** Use all three for comprehensive observability
+**Note:** The core already logs each request with its id. These add to that, and each
+works without the others
 
 ### API Documentation Features
 
-- **axa-openapi-docs**: OpenAPI 3.0 specification generation
-- **axa-swagger-ui**: Interactive API documentation
+- **axa-openapi-docs**, the `openapi` feature: serves an OpenAPI document, generated by
+  `utoipa` or written by hand, and a pinned Swagger UI, and checks the document against
+  the mounted routes
 
-**Note:** These work best together
+**Note:** Both routes are public by design. A deployment that does not want its API
+described publicly does not mount them
 
 ### Caching Features
 
-- **axa-redis-cache**: Redis-based caching
-- **axa-memory-cache**: In-memory caching
-
-**Note:** Can be used independently or together
+- **axa-redis-cache**, the `redis` feature: a Redis cache with mandatory expiry, and
+  `Cache::memory` for a cache inside one process
 
 ### Web Features
 
@@ -171,18 +191,22 @@ All database features provide:
 - **axa-cursor-pagination**: Cursor-based pagination
 - **axa-webhooks**: Standard Webhooks signing and verifying
 - **axa-http-client**: Outbound requests that cannot reach private addresses
+- **axa-mail**: Mail over SMTP, file, or memory transports
+- **axa-storage-with-apache-arrow-and-aws**: Object storage on local disk, memory, or S3
+- **upload**, a feature with no crate of its own: bounded multipart uploads
 
 ### Outbox Pattern Features
 
-- **axa-transactional-outbox**: Transactional outbox pattern
-- **axa-outbox-encryption**: Encryption for outbox payloads
+- **axa-transactional-outbox**, the `outbox` feature: the transactional outbox and its relay
+- The `outbox-encryption` feature: the same crate, with payloads sealed at rest
 
-**Note:** Outbox requires a database feature
+**Note:** The outbox needs Postgres, and turns on the `queue` feature
 
 ### Security Features
 
 - **axa-idempotency-key**: Idempotency key handling
-- **axa-request-rate-limit**: Request rate limiting
+- **axa-request-rate-limit**: Request rate limiting and failed-login lockout
+- The `post-quantum-cryptography` feature: TLS key exchange that prefers the hybrid `X25519MLKEM768`
 
 ### Versioning Features
 
@@ -196,21 +220,21 @@ All database features provide:
 
 ```toml
 [dependencies]
-axa = { version = "0.26", features = ["postgres-sqlx"] }
+axa = { version = "0.26.1", features = ["postgres-sqlx"] }
 ```
 
 ### REST API with Postgres + Auth + Observability
 
 ```toml
 [dependencies]
-axa = { version = "0.26", features = ["postgres-seaorm", "paseto", "tracing", "opentelemetry", "prometheus"] }
+axa = { version = "0.26.1", features = ["postgres-seaorm", "paseto", "tracing", "opentelemetry", "prometheus"] }
 ```
 
 ### Background Jobs with Postgres
 
 ```toml
 [dependencies]
-axa = { version = "0.26", features = ["queue"] }
+axa = { version = "0.26.1", features = ["postgres-sqlx", "queue"] }
 ```
 
 ### Full-featured Service
@@ -218,7 +242,7 @@ axa = { version = "0.26", features = ["queue"] }
 ```toml
 [dependencies]
 axa = { 
-  version = "0.26", 
+  version = "0.26.1", 
   features = [
     "postgres-seaorm",
     "queue",
@@ -250,10 +274,10 @@ If migrating from Loco, use these equivalent features:
 |------|-----|
 | `loco_rs` | `axa` (core) + database feature |
 | `loco_rs::model` | `axa::model` |
-| `loco_rs::controller` | Your own handlers |
-| SeaORM integration | `axa-postgres-seaorm` or `axa-mysql-seaorm` |
-| Job queue | `axa-postgres-job-queue` |
-| Idempotency | `axa-idempotency-key` |
+| `loco_rs::controller` | `axa::routes`, `axa::format`, and `axa::error`, with your own handlers |
+| SeaORM integration | The `postgres-seaorm`, `mysql-seaorm`, or `sqlite-seaorm` feature |
+| Job queue | The `queue` feature |
+| `LOCO_ENV` | `APP_ENV` |
 
 See [help/from-loco-into-axa/](../../help/from-loco-into-axa/index.md) for detailed migration.
 
@@ -272,6 +296,6 @@ See [help/axa-for-actix-users/](../../help/axa-for-actix-users/index.md) for det
 ## See Also
 
 - [features/](../features/index.md) - Complete feature list
-- [quickstart/](../quickstart/index.md) - Get started in 5 minutes
+- [quickstart/](../quickstart/index.md) - A first service, step by step
 - [configuration/](../configuration/index.md) - All configuration options
 - [examples/](../examples/index.md) - Real-world usage patterns

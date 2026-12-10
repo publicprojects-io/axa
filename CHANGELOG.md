@@ -5,6 +5,106 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.26.1] - 2026-12-10
+
+This covers `axa` 0.26.1 and every subcrate, each released for the licence change: `axa-accepts-version-negotiation` 0.3.3, `axa-api-tokens` 0.1.2, `axa-cursor-pagination` 0.1.6, `axa-environment` 0.2.1, `axa-http-client` 0.2.4, `axa-idempotency-key` 0.3.3, `axa-keycloak-auth` 0.5.6, `axa-mail` 0.1.6, `axa-maud-templates` 0.1.1, `axa-minijinja-templates` 0.1.3, `axa-mssql` 0.1.2, `axa-mysql-diesel` 0.3.3, `axa-mysql-job-queue` 0.6.0, `axa-mysql-seaorm` 0.2.2, `axa-mysql-sqlx` 0.2.2, `axa-mysql-toasty` 0.4.1, `axa-openapi-docs` 0.1.4, `axa-opentelemetry` 0.1.3, `axa-paseto-auth` 0.7.6, `axa-postgres-diesel` 0.4.3, `axa-postgres-job-queue` 0.7.3, `axa-postgres-seaorm` 0.4.3, `axa-postgres-sqlx` 0.2.3, `axa-postgres-toasty` 0.4.1, `axa-problem` 0.2.2, `axa-prometheus-metrics` 0.1.4, `axa-redis-cache` 0.3.3, `axa-request-rate-limit` 0.3.7, `axa-sqlite-diesel` 0.1.1, `axa-sqlite-job-queue` 0.4.0, `axa-sqlite-seaorm` 0.1.1, `axa-sqlite-sqlx` 0.1.1, `axa-storage-with-apache-arrow-and-aws` 0.1.3, `axa-tera-templates` 0.2.3, `axa-test` 0.17.1, `axa-tracing` 0.1.3, `axa-transactional-outbox` 0.5.2, `axa-web-session` 0.3.5, `axa-webhooks` 0.1.5. `axa-mysql-job-queue` 0.6.0 and `axa-sqlite-job-queue` 0.4.0 are minor releases, as their startup check now refuses tables made by older versions until they are migrated: see their entries under Fixed.
+
+### Added
+
+- Docs: [Axa in regulated services](help/regulated-services/index.md), for a clinical,
+  hospital, or government service: the controls Axa gives with the requirement ids to
+  cite, what stays with the service, hazards for a hazard log, and what Axa does not do.
+  It claims no compliance (T-127).
+- A CycloneDX bill of materials for `axa` with every feature: `bin/sbom` writes it, CI
+  makes it on every change, and a release carries it from this version on. The service
+  template's CI makes one for the service (T-132).
+- `bin/publish` is the release script, in the repository: subcrates, then `axa`, then
+  `axa-test`, then the tag, from the commit CI passed on (T-133).
+- `axa-openapi-docs`: the Swagger UI page holds the viewer in a `main` landmark, and
+  tells a reader whose browser runs no scripts where the OpenAPI document is (OAP-10,
+  T-130).
+
+### Security
+
+- `axa-mail` requires `lettre` 0.11.26, for RUSTSEC-2026-0665 to 0669: path traversal in
+  `FileTransport::read`, SMTP command injection, header-name injection, quadratic
+  line-ending conversion, and predictable MIME boundaries on wasm. `axa-mail` uses the
+  file transport and re-exports `lettre`'s message types, so a service that uses
+  `axa-mail` should take this release. It brings `email-encoding` 0.4.4, which
+  `lettre` 0.11.26 requires (T-121).
+
+### Changed
+
+- Licence: every crate now offers CC-BY-SA-4.0 in place of CC-BY-NC-SA-4.0, beside MIT,
+  Apache-2.0, BSD-3-Clause, GPL-2.0-only, GPL-3.0-only, and OGL-UK-3.0. Commercial use
+  is allowed under all seven.
+- Postgres 19: CI, `podman-compose.yml`, and the service template run
+  `postgres:19-alpine`. The image will not start on Postgres 18 data, so compose now
+  mounts a new `postgres_19_data` volume and leaves `postgres_data` for `pg_upgrade` or
+  removal. Postgres 19.0 still defaults `ssl_groups` to `X25519:prime256v1`, so it
+  offers the hybrid key exchange only once set (SRV-23).
+- Dependencies: `axa-test` takes `jsonschema` 0.65. The lockfile takes `serde` 1.0.230
+  in place of 1.0.229, which was yanked (T-122).
+
+- Docs: the rustdoc of `axa::boot`, `axa::worker`, `axa::task`, and `axa-test`, and the
+  [Choosing a database](help/choosing-a-database/index.md) guide, now say which APIs take
+  an explicitly named `AppContext<D>` and which take only the default database type,
+  with a workaround for each. No signature changed (T-115).
+
+### Fixed
+
+- Docs: the [quick start](docs/quickstart/index.md) did not compile. Every Rust listing
+  in it is now copied from `examples/basic-service`, and a test fails when they differ
+  (T-126).
+- Docs: the listings under `docs/` named APIs that do not exist, and few compiled. The
+  [examples and recipes](docs/examples/index.md), [configuration](docs/configuration/index.md),
+  [features](docs/features/index.md), [choosing features](docs/choosing-features/index.md),
+  and [architecture](docs/architecture/index.md) pages are corrected against the code.
+  The configuration reference gains `HTTP_HSTS`, `HTTP_PERMISSIONS_POLICY`,
+  `PROXY_PROTOCOL_FROM`, and `SHUTDOWN_DRAIN_SECONDS`, and each diagram has a description
+  in words (T-129).
+- Docs: the [documentation index](docs/README.md) lists every guide, in the order a
+  newcomer needs them (T-131).
+
+- `axa-postgres-job-queue`, `axa-mysql-job-queue`, `axa-sqlite-job-queue`: a queue whose
+  every shutdown sender is dropped while the value is still `false` now stops, before
+  taking new work and while waiting between rounds, instead of polling its database with
+  no delay; a job already running still finishes (WRK-46, T-113).
+- `axa-postgres-job-queue`, `axa-mysql-job-queue`, `axa-sqlite-job-queue`: `Queue::limit`
+  holds a limit to between one and `Semaphore::MAX_PERMITS`, so `usize::MAX` no longer
+  panics at registration (WRK-2, T-118).
+- `axa-transactional-outbox`: a relay whose every shutdown sender is dropped now stops
+  before the next event of a batch as well as between rounds. With a backlog it finishes
+  the publish in progress, gives the rest of the batch back charged nothing, and claims
+  no more, where before it published the rest and kept claiming (OBX-17, T-114).
+- `axa::health`: `Checks::add`, `Checks::migrations`, and `Checks::time_limit` now give
+  the probes they affect fresh cached answers, so a configuration built from a shared base
+  no longer reuses the base's readiness or startup success. A router whose migrations are
+  pending answers `503` until its own callback succeeds. Request-time clones of a finished
+  configuration still share their answers (HLT-12, T-117).
+- `axa-mysql-job-queue`: tables made by 0.5.0 or earlier kept `utf8mb4_bin`, which pads
+  with spaces, on every text column and index, so unique keys `invoice` and `invoice `
+  returned one job id and two such schedule names were one schedule. The new
+  `UPGRADE_COLLATION`, now the eleventh of `SETUP_STATEMENTS` (`[&str; 11]`), converts
+  `axa_queue` (the generated `unique_slot` and its unique index included),
+  `axa_schedule`, and `axa_job_acts` to `utf8mb4_0900_bin` where
+  `information_schema` shows another collation, and `Queue::check` and
+  `connect_existing` refuse a text column not yet converted (`MYQ-5`, `T-112`). To
+  upgrade:
+  - `Queue::connect` converts the tables at boot. A service on `connect_existing` runs
+    `SETUP_STATEMENTS` again in a migration before it deploys. Converting copies each
+    table, so it takes time on a long `axa_queue`.
+- `axa-sqlite-job-queue`: files made by 0.3.0 or earlier kept the older declarations of
+  `axa_queue` and `axa_job_acts`, without the checks that refuse a NUL character in a
+  tenant id, a unique key, or an act's `by` and `reason`. The new `ADD_NUL_CHECKS`
+  rebuilds both tables in one transaction, keeping their rows, the acts' ids and
+  sequence, the indexes, and the append-only triggers; `Queue::connect` runs it in its
+  setup transaction, and `Queue::check` and `connect_existing` refuse a file without
+  the checks (`SQJ-2`, `T-116`). To upgrade:
+  - A service on `connect_existing` runs `ADD_NUL_CHECKS` once in a migration, in order
+    and in one transaction, after `ADD_SAFE_TO_REPEAT` where that was needed. A row that
+    already holds a NUL character fails the rebuild, which then changes nothing.
+
 ## [0.26.0] - 2026-12-08
 
 This covers `axa` 0.26.0 (now publishing the `sqlite-sqlx`, `sqlite-seaorm`, and `sqlite-diesel` features on crates.io), `axa-test` 0.17.0, the initial crates.io releases of `axa-sqlite-sqlx` 0.1.0, `axa-sqlite-seaorm` 0.1.0, and `axa-sqlite-diesel` 0.1.0, plus `axa-accepts-version-negotiation` 0.3.2, `axa-idempotency-key` 0.3.2, `axa-keycloak-auth` 0.5.5, `axa-mail` 0.1.5, `axa-minijinja-templates` 0.1.2, `axa-mysql-job-queue` 0.5.2, `axa-mysql-toasty` 0.4.0, `axa-openapi-docs` 0.1.3, `axa-paseto-auth` 0.7.5, `axa-postgres-job-queue` 0.7.2, `axa-postgres-toasty` 0.4.0, `axa-problem` 0.2.1, `axa-redis-cache` 0.3.2, `axa-request-rate-limit` 0.3.6, `axa-sqlite-job-queue` 0.3.2, `axa-storage-with-apache-arrow-and-aws` 0.1.2, `axa-tera-templates` 0.2.2, `axa-transactional-outbox` 0.5.1, `axa-web-session` 0.3.4, and `axa-webhooks` 0.1.4. To upgrade, read [Upgrading to Axa 0.26](help/upgrading-to-0.26/index.md).

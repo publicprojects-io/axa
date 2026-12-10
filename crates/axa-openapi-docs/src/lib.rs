@@ -85,10 +85,28 @@ fn escape_html(text: &str) -> String {
     escaped
 }
 
+/// Where the document is, for a reader whose browser runs no scripts: a link when
+/// `spec_url` is a path on this host or an `http` or `https` URL, and otherwise its text
+/// alone, so that no other scheme becomes something to click.
+fn document_reference(spec_url: &str) -> String {
+    let text = escape_html(spec_url);
+    let local = spec_url.starts_with('/') && !spec_url.starts_with("//");
+    if local || spec_url.starts_with("https://") || spec_url.starts_with("http://") {
+        format!(r#"<a href="{text}">{text}</a>"#)
+    } else {
+        format!("<code>{text}</code>")
+    }
+}
+
 /// The Swagger UI page for the document at `spec_url`.
+///
+/// The page names its language, holds the viewer in a `main` landmark, and tells a
+/// reader whose browser runs no scripts where the document is. The viewer itself is
+/// Swagger UI, so its accessibility is that project's.
 #[must_use]
 pub fn swagger_html(title: &str, spec_url: &str) -> String {
     let title = escape_html(title);
+    let reference = document_reference(spec_url);
     // A JSON string is a valid JavaScript string, and escaping HTML-sensitive characters
     // keeps it from breaking out of the `<script>` element.
     let spec_url = json!(spec_url)
@@ -107,7 +125,10 @@ pub fn swagger_html(title: &str, spec_url: &str) -> String {
   <link rel="stylesheet" href="{base}/swagger-ui.css" integrity="{CSS_INTEGRITY}" crossorigin="anonymous" />
 </head>
 <body>
-  <div id="swagger-ui"></div>
+  <main>
+    <noscript>This page needs JavaScript to show the API documentation. The OpenAPI document is at {reference}.</noscript>
+    <div id="swagger-ui"></div>
+  </main>
   <script src="{base}/swagger-ui-bundle.js" integrity="{JS_INTEGRITY}" crossorigin="anonymous"></script>
   <script>
     window.ui = SwaggerUIBundle({{ url: {spec_url}, dom_id: '#swagger-ui' }});
@@ -258,6 +279,45 @@ mod tests {
     fn the_spec_url_cannot_break_out_of_the_script() {
         let page = swagger_html("T", "</script><script>alert(1)</script>");
         assert!(!page.contains("<script>alert"));
+    }
+
+    #[test]
+    fn the_page_has_a_language_a_landmark_and_a_way_in_without_scripts() {
+        let page = swagger_html("Places", SPEC_PATH);
+        assert!(page.contains(r#"<html lang="en">"#));
+        assert!(page.contains("<title>Places</title>"));
+        let (_, main) = page.split_once("<main>").unwrap();
+        let (main, _) = main.split_once("</main>").unwrap();
+        assert!(main.contains(r#"<div id="swagger-ui"></div>"#));
+        let (_, fallback) = main.split_once("<noscript>").unwrap();
+        let (fallback, _) = fallback.split_once("</noscript>").unwrap();
+        assert!(fallback.contains(&format!(r#"<a href="{SPEC_PATH}">{SPEC_PATH}</a>"#)));
+    }
+
+    #[test]
+    fn only_a_path_or_a_web_url_becomes_a_link() {
+        for url in [
+            "/openapi.json",
+            "https://a.example/o.json",
+            "http://a.example/o.json",
+        ] {
+            assert_eq!(
+                document_reference(url),
+                format!(r#"<a href="{url}">{url}</a>"#)
+            );
+        }
+        for url in [
+            "javascript:alert(1)",
+            "//other.example/o.json",
+            "data:text/html,x",
+            "",
+        ] {
+            assert_eq!(document_reference(url), format!("<code>{url}</code>"));
+        }
+        assert_eq!(
+            document_reference(r#"/a"><b>"#),
+            r#"<a href="/a&quot;&gt;&lt;b&gt;">/a&quot;&gt;&lt;b&gt;</a>"#
+        );
     }
 
     #[test]

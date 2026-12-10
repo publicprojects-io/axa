@@ -165,6 +165,13 @@ Ctrl-C, letting requests in flight finish.
 
 The default port spells the name: a=1, x=24, a=1.
 
+To go on from here:
+
+- **Try it.** The [quick start](docs/quickstart/index.md) builds, runs, and tests a
+  small service, and [`examples/`](examples/README.md) has six services to run.
+- **Start a service.** Copy the [service template](templates/service-template/README.md).
+- **Take it to production.** See [Running in production](#running-in-production).
+
 ## What it provides
 
 ### Routes
@@ -811,6 +818,9 @@ boot, and `Operator::or` holds a second while one is rotated.
 
 - [Deployment security checklist](help/security-checklist/index.md)
 - [Rotating keys and credentials](help/key-rotation/index.md)
+- [Axa in regulated services](help/regulated-services/index.md), for a clinical, hospital,
+  or government service: which controls Axa gives, where each is specified and tested,
+  and which stay with the service
 
 ## Requirements
 

@@ -8,6 +8,8 @@ Each requirement below has an id and names the test that proves it. A
 requirement with no test is marked **unverified**, and that is a gap to close.
 
 The licence options and the SPDX expression are in [Licenses](licenses/index.md).
+What a service in a hospital, a clinic, or a public body needs from Axa, and what is
+still open, is in [Regulated services](regulated-services/index.md).
 
 ## 1. Purpose
 
@@ -521,6 +523,7 @@ still on Axa 0.8 or earlier, and are not published again. `axa` 0.9 has no
 | OAP-7 | `axa-openapi-docs` | A path kept out on purpose, and a path item's other members, are not reported. | `a_path_kept_out_on_purpose_is_not_reported`, `a_path_items_other_members_are_not_operations` |
 | OAP-8 | `axa-openapi-docs` | `dangling_refs` reports a local `$ref` to nothing, and leaves references to other files alone. | `a_reference_that_resolves_is_not_reported`, `a_reference_to_nothing_is_reported_wherever_it_is`, `a_reference_to_another_file_is_left_alone` |
 | OAP-9 | `axa-openapi-docs` | The Swagger UI page sets its own `content-security-policy`, so the production default does not blank it. | `the_page_sets_a_policy_that_lets_it_load` |
+| OAP-10 | `axa-openapi-docs` | The page names its language and its title, holds the viewer in a `main` landmark, and tells a reader whose browser runs no scripts where the document is. That is a link only for a path on this host or an `http` or `https` URL, and escaped text otherwise. | `the_page_has_a_language_a_landmark_and_a_way_in_without_scripts`, `only_a_path_or_a_web_url_becomes_a_link` |
 | SOR-1 | `axa-postgres-seaorm` | Pool settings reach `SeaORM`. | `pool_settings_reach_the_options` |
 | SOR-2 | `axa-postgres-seaorm` | `query::condition()` builds the same conditions as Loco's, all of which must hold. | `eq_and_ne_compare_values`, `several_conditions_must_all_hold` |
 | SOR-3 | `axa` | With `sea-orm`, validation failures become a `DbErr` with Loco's compact JSON text, so snapshots do not change. | `the_database_error_is_compact_json` |
@@ -792,7 +795,7 @@ These tests need `AXA_TEST_DB_URL`, except where the name is in `src/`.
 | OBX-14 | A log line holds no payload, key, reason, or publisher's error text, and the `Debug` text of `Event`, `Claimed`, and `Attempt` leaves out the payload and the key. An `Outbox`'s names its relay and options, and nothing of its pool. | `no_log_line_holds_a_payload_a_key_or_a_failure_text`, `debug_text_leaves_out_the_payload_and_the_key`, `a_missing_trigger_stops_the_relay` |
 | OBX-15 | Relays booting together all connect, and `Outbox::connect_existing` changes no schema. A migration runs `SETUP_STATEMENTS`. | `relays_booting_together_all_connect`, `connecting_to_existing_tables_changes_no_schema` |
 | OBX-16 | Events already delivered do not slow a claim or `stats`: a claim reads only what is owed, and `stats` only that and the last hour of outcomes. | `what_is_owed_is_found_without_reading_delivered_events` |
-| OBX-17 | On shutdown a publish in progress finishes and the rest of the batch goes back, charged nothing. A relay started beside `server::run` and stopped after it survives a real `SIGTERM`, and the process exits with success. A relay whose sender is gone stops rather than spins, and one whose database fails keeps trying and still stops. Giving back or reporting in for no events touches nothing. | `a_publish_in_progress_finishes_and_the_rest_go_back`, `a_relay_whose_database_fails_keeps_trying_and_still_stops`, `giving_back_or_reporting_for_no_events_touches_nothing`, `sigterm_lets_a_publish_in_progress_finish_beside_a_server`, `a_relay_stops_while_waiting_for_work`, `a_relay_nobody_can_stop_stops` |
+| OBX-17 | On shutdown a publish in progress finishes and the rest of the batch goes back, charged nothing. A relay started beside `server::run` and stopped after it survives a real `SIGTERM`, and the process exits with success. A relay whose sender is gone stops rather than spins, and one whose database fails keeps trying and still stops. A relay notices a gone sender wherever it checks for shutdown, before each event of a batch as well as between rounds, so with a backlog it finishes the publish in progress, gives the rest back charged nothing, and claims no more. Giving back or reporting in for no events touches nothing. | `a_publish_in_progress_finishes_and_the_rest_go_back`, `a_relay_with_a_backlog_stops_when_its_sender_goes`, `a_relay_whose_database_fails_keeps_trying_and_still_stops`, `giving_back_or_reporting_for_no_events_touches_nothing`, `sigterm_lets_a_publish_in_progress_finish_beside_a_server`, `a_relay_stops_while_waiting_for_work`, `a_relay_nobody_can_stop_stops` |
 | OBX-18 | `Outbox::stats` says what is owed, held, and failed, and how long the oldest of each has waited (OBX-24). | `stats_count_every_outcome` |
 | OBX-19 | A service can do all of this from its own loop, with `claim`, `publishing`, `delivered`, `failed`, `refused`, `returned`, and `heartbeat`. Each outcome takes the caller's transaction (OBX-28). | `a_service_can_drive_the_outbox_from_its_own_loop` |
 | OBX-20 | Options that cannot work are refused before connecting. | `options_that_cannot_work_are_refused`, `refused_options_stop_a_connect_before_it_reaches_the_network`, `the_default_options_are_valid` |
@@ -838,7 +841,7 @@ is a record (P-7) of what a person did to a job, and is only ever inserted into.
 | Id | Requirement | Test |
 |---|---|---|
 | WRK-1 | A process runs at most `workers` jobs at once. | `a_process_runs_no_more_jobs_at_once_than_its_loops` |
-| WRK-2 | `limit` caps one job type in a process, at least one, and other types keep the remaining loops. A limit is per process, not across replicas. | `a_limit_holds_one_job_type_and_the_rest_keep_the_loops` |
+| WRK-2 | `limit` caps one job type in a process, at least one, and other types keep the remaining loops. A limit is per process, not across replicas. A limit above `Semaphore::MAX_PERMITS`, `usize::MAX` included, is held to it rather than panicking. | `a_limit_holds_one_job_type_and_the_rest_keep_the_loops`, `a_limit_is_held_between_one_and_the_most_a_semaphore_allows` |
 | WRK-3 | Any number of processes run each job once. | `two_processes_run_each_job_once` |
 | WRK-4 | Jobs in progress finish at shutdown. Dropping `run` at a time limit stops its jobs too, and leaves them for stale recovery, which marks each for review unless it is safe to repeat (WRK-45). | `jobs_in_flight_finish_at_shutdown_and_dropping_the_run_stops_them` |
 | WRK-5 | A job delayed by `run_in` or `run_at` is not claimed before its time, on the database's clock. | `a_delayed_job_is_not_claimed_before_its_time` |
@@ -848,7 +851,7 @@ is a record (P-7) of what a person did to a job, and is only ever inserted into.
 | WRK-9 | `retry(tx, id, by, reason)` queues a failed job, or one in review, for one more try, and a run given up on (including a late `mark_lost` after an operator release) still cannot write over it. | `a_failed_job_retried_gets_one_more_try_and_a_lost_run_cannot_overwrite_it`, `a_late_mark_lost_does_not_overwrite_an_operator_released_job` |
 | WRK-10 | `enqueue_all` queues a batch whole or not at all, and `enqueue_all_on` rolls back with its transaction. | `a_batch_is_queued_whole_or_not_at_all` |
 | WRK-11 | A job has no time limit unless it is given one. Past its limit a run is stopped and fails with `timed out after` and the limit. | `a_job_has_no_time_limit_unless_it_is_given_one` |
-| WRK-12 | A run whose claim is taken, or that cannot report in, is stopped: a heartbeat waits at most `heartbeat_interval` and runs beside the job, and a run unheard for `stale_minutes` less two heartbeats stops before another worker may take it. A `heartbeat_interval` under 20 ms or over a quarter of `stale_minutes`, a `stale_minutes` under one, and `workers` that do not fit a `u32` are refused with `Error::OutOfRange` when the queue is made, not held to a limit. Its job is then marked `needs_review` with the reason. So is one that finishes and finds its claim gone. Stale recovery, retention, and attempts never touch it, and only `retry` releases it, kept as a `released` act (P-8). A mark the database refuses is tried again until it is written, through a graceful shutdown too. A process forced to exit before then leaves the job `running`, and stale recovery marks it for review, or, for a job safe to repeat, treats it as WRK-45 says. | `a_run_that_loses_its_claim_is_stopped_and_waits_for_review`, `a_run_that_finishes_after_losing_its_claim_waits_for_review`, `a_heartbeat_that_hangs_stops_the_job_before_another_worker_may_take_it`, `the_time_to_give_up_is_two_heartbeats_before_the_stale_time`, `options_out_of_range_are_refused`, `a_shutdown_does_not_give_up_marking_a_lost_job_for_review` |
+| WRK-12 | A run whose claim is taken, or that cannot report in, is stopped: a heartbeat waits at most `heartbeat_interval` and runs beside the job, and a run unheard for `stale_minutes` less two heartbeats stops before another worker may take it. A `heartbeat_interval` under 20 ms or over a quarter of `stale_minutes`, a `stale_minutes` under one, and `workers` that do not fit a `u32` are refused with `Error::OutOfRange` when the queue is made, not held to a limit. Its job is then marked `needs_review` with the reason. So is one that finishes and finds its claim gone. Stale recovery, retention, and attempts never touch it, and only `retry` releases it, kept as a `released` act (P-8). A mark the database refuses is tried again until it is written, through a graceful shutdown too. A process forced to exit before then leaves the job `running`, and stale recovery marks it for review, or, for a job safe to repeat, treats it as WRK-45 says. | `a_run_that_loses_its_claim_is_stopped_and_waits_for_review`, `a_run_that_finishes_after_losing_its_claim_waits_for_review`, `a_heartbeat_that_hangs_stops_the_job_before_another_worker_may_take_it`, `a_run_that_cannot_report_in_is_given_up_two_heartbeats_before_stale`, `the_time_to_give_up_is_two_heartbeats_before_the_stale_time`, `options_out_of_range_are_refused`, `a_shutdown_does_not_give_up_marking_a_lost_job_for_review` |
 | WRK-13 | `counts` says how many jobs are in each state, and how long the oldest ready one has waited. | `a_delayed_job_is_not_claimed_before_its_time`, `a_run_that_loses_its_claim_is_stopped_and_waits_for_review` |
 | WRK-14 | `connect_existing` fails on tables without the `priority`, `timeout_ms`, and `safe_to_repeat` columns, the `axa_schedule` table, or the `axa_job_acts` table and its triggers, set to fire always, and changes no schema. `connect` makes them all. There is no option to run without the triggers. | `connecting_to_tables_without_the_new_columns_fails_and_changes_nothing`, `a_missing_or_turned_off_acts_trigger_stops_the_queue` |
 | WRK-15 | Across any number of processes ticking at once, each due time of a schedule is queued once, as an ordinary job. | `replicas_ticking_together_queue_each_due_time_once`, `a_scheduled_job_is_an_ordinary_job_and_shutdown_stops_the_ticks` |
@@ -882,6 +885,7 @@ is a record (P-7) of what a person did to a job, and is only ever inserted into.
 | WRK-43 | A job whose handler panics (synchronously before returning a future or asynchronously inside either `handle` or `handle_with_tenant`) fails, keeping `the job panicked` and none of the panic's own text, and its loop goes on to the next job, as QUE-12 says of `axa::queue`. `enqueue_limited` keeps its limit on the job, `handled` names the handlers, and `ping` asks the database. | `a_job_that_panics_fails_and_its_loop_carries_on`, `a_synchronous_panic_in_handle_or_handle_with_tenant_fails_and_loop_carries_on` |
 | WRK-44 | An `Error` keeps what caused it: a database or encoding error is its `source`, with the same text, and no other has one. A `Queue`'s `Debug` text counts its handlers, limits, and schedules, and shows its options, never its pool. A `NewJob` and a `Schedule` say their names. | `an_error_keeps_what_caused_it_and_only_a_database_or_encoding_error_has_a_source`, `a_queue_shows_how_much_it_holds_and_its_options_and_never_its_pool`, `a_job_and_a_schedule_say_their_names_and_a_failure_its_text` |
 | WRK-45 | A job not heard from for `stale_minutes` may have done part or all of its work, or still be running, so stale recovery marks it `needs_review`, `abandoned by its worker`, and only `retry` releases it. A job queued with `NewJob::safe_to_repeat` is instead queued again if it has attempts left, and otherwise fails. Attempts alone never rerun a lost job. A job queued before the column existed did not say so. | `a_lost_job_waits_for_review_unless_it_is_safe_to_repeat`, `a_stale_job_with_tries_left_is_queued_again_and_one_without_fails`, `a_table_from_before_the_declaration_gains_it_and_its_jobs_wait_for_review` |
+| WRK-46 | A queue whose every shutdown sender is dropped stops as if told to, though the last value sent was `false`: its job loops take no new job, and its job loops, schedule ticks, housekeeping, and the Postgres listener end a wait between rounds at once rather than polling with no delay, with any number of `workers`, `0` included. A job already running finishes, as WRK-4 has it. | `a_queue_whose_sender_is_gone_stops`, `the_maintenance_loop_stops_when_its_sender_is_gone` |
 
 ### 4.19 MySQL job queue
 
@@ -892,11 +896,11 @@ names of the tests in section 4.18 except where a row below names its own.
 
 | Id | Requirement | Test |
 |---|---|---|
-| MYQ-1 | It meets WRK-1 to WRK-13, WRK-15 to WRK-24, WRK-26, WRK-28 to WRK-41, and WRK-43 to WRK-45, each by the tests named there. | As named in section 4.18 |
+| MYQ-1 | It meets WRK-1 to WRK-13, WRK-15 to WRK-24, WRK-26, WRK-28 to WRK-41, and WRK-43 to WRK-46, each by the tests named there. | As named in section 4.18 |
 | MYQ-2 | `connect_existing` fails on a missing or out-of-date `axa_queue` or `axa_schedule`, or a missing `axa_job_acts` or one of its two triggers, and changes no schema. `connect` makes them all, one process at a time under a named lock. | `connecting_to_tables_missing_or_out_of_date_fails_and_changes_nothing`, `a_missing_acts_trigger_stops_the_queue` |
 | MYQ-3 | An act locks its job, changes it, and keeps the act, all in the caller's transaction, so they and the service's own audit row commit or roll back together (P-9). There is no form that takes a pool. | `an_act_commits_with_its_change_and_the_callers_audit` |
 | MYQ-4 | `UPDATE` and `DELETE` on `axa_job_acts` are refused by the database, whoever sends them. MySQL has no trigger for `TRUNCATE`, which needs the `DROP` privilege, so a service's role is given no `DROP` on it. | `the_acts_table_refuses_every_change` |
-| MYQ-5 | Names are compared byte for byte (`utf8mb4_0900_bin`, `NO PAD`), and every time is UTC on the database's clock, whatever the session's `time_zone`. A time crosses to and from Rust as microseconds since the Unix epoch, by `TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', ...)` and `CAST('1970-01-01' AS DATETIME(6)) + INTERVAL ? MICROSECOND`, which no `time_zone` changes, so the crate depends on no `chrono`; `jiff-sqlx` has no MySQL support. The queue's own transactions run at `READ COMMITTED`, so a claim holds no gap locks. | `two_processes_run_each_job_once`, `a_delayed_job_is_not_claimed_before_its_time`, `a_jobs_due_time_is_the_same_in_two_session_time_zones` |
+| MYQ-5 | Names are compared byte for byte (`utf8mb4_0900_bin`, `NO PAD`), and every time is UTC on the database's clock, whatever the session's `time_zone`. A time crosses to and from Rust as microseconds since the Unix epoch, by `TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', ...)` and `CAST('1970-01-01' AS DATETIME(6)) + INTERVAL ? MICROSECOND`, which no `time_zone` changes, so the crate depends on no `chrono`; `jiff-sqlx` has no MySQL support. The queue's own transactions run at `READ COMMITTED`, so a claim holds no gap locks. Tables made by 0.5.0 or earlier are on `utf8mb4_bin`, which pads with spaces, so unique keys `invoice` and `invoice ` named one job: `UPGRADE_COLLATION`, one of `SETUP_STATEMENTS` and safe to repeat, converts every text column of the three tables, the generated `unique_slot` and its index included, and `check`, so `connect_existing`, refuses a text column on any other collation. | `two_processes_run_each_job_once`, `a_delayed_job_is_not_claimed_before_its_time`, `a_jobs_due_time_is_the_same_in_two_session_time_zones`, `an_upgraded_installation_compares_keys_byte_for_byte_after_its_migration` |
 | MYQ-7 | MySQL has no partial index and no `RETURNING`. A virtual `unique_slot`, the tenant and key while the job is queued or running and `NULL` otherwise, carries a unique index with the name, and setup adds the columns and the index each where `information_schema` shows none. So `enqueue_on` takes a connection, `&mut transaction` or a pool's, and runs a unique job's insert and its locking read of the id in a transaction of its own, or a savepoint in the caller's. | `a_key_holds_against_a_job_in_a_transaction_not_yet_committed`, `a_key_that_is_not_a_code_is_refused` |
 | MYQ-6 | MySQL has no `ADD COLUMN IF NOT EXISTS`, so setup adds the `tenant` column only where `information_schema` shows none, in one string run on one connection, and is safe to repeat on a table made by 0.1.0. | `a_job_carries_its_tenant_to_a_handler_that_takes_one`, on the table setup makes first and then adds the column to |
 
@@ -910,8 +914,8 @@ in section 4.18 except where a row below names its own.
 
 | Id | Requirement | Test |
 |---|---|---|
-| SQJ-1 | It meets WRK-1 to WRK-13, WRK-15 to WRK-24, WRK-26, WRK-28 to WRK-41, and WRK-43 to WRK-45, each by the tests named there. | As named in section 4.18 |
-| SQJ-2 | `connect_existing` fails on a missing or out-of-date `axa_queue` or `axa_schedule`, or a missing `axa_job_acts` or one of its two triggers, and changes no schema. `connect` makes them all, in one `BEGIN IMMEDIATE` transaction, and adds `safe_to_repeat` / `ended_at` where missing, which `SETUP_STATEMENTS` cannot: a migration runs `ADD_SAFE_TO_REPEAT` or `ADD_SCHEDULE_ENDED` once. | `connecting_to_tables_missing_or_out_of_date_fails_and_changes_nothing`, `a_missing_acts_trigger_stops_the_queue`, `an_exhausted_cron_schedule_commits_its_final_job_ends_and_can_reactivate` |
+| SQJ-1 | It meets WRK-1 to WRK-13, WRK-15 to WRK-24, WRK-26, WRK-28 to WRK-41, and WRK-43 to WRK-46, each by the tests named there. | As named in section 4.18 |
+| SQJ-2 | `connect_existing` fails on a missing or out-of-date `axa_queue` or `axa_schedule`, or a missing `axa_job_acts` or one of its two triggers, and changes no schema. `connect` makes them all, in one `BEGIN IMMEDIATE` transaction, and adds `safe_to_repeat` / `ended_at` where missing, which `SETUP_STATEMENTS` cannot: a migration runs `ADD_SAFE_TO_REPEAT` or `ADD_SCHEDULE_ENDED` once. Tables made by 0.3.0 or earlier lack the checks that refuse a NUL character in a tenant id, a unique key, and an act's `by` and `reason`, and `check`, so `connect_existing`, refuses them. `connect` rebuilds `axa_queue` and `axa_job_acts` in its transaction, and a migration runs `ADD_NUL_CHECKS` once, in one transaction: both keep their rows, the acts their ids with the next id above every earlier one, and the indexes and append-only triggers are made again. A row already holding a NUL character fails the rebuild, which then changes nothing. | `connecting_to_tables_missing_or_out_of_date_fails_and_changes_nothing`, `a_missing_acts_trigger_stops_the_queue`, `an_exhausted_cron_schedule_commits_its_final_job_ends_and_can_reactivate`, `an_upgraded_file_gains_the_nul_checks_and_keeps_its_rows_acts_and_triggers`, `connect_upgrades_a_file_of_the_former_schema_in_its_setup` |
 | SQJ-3 | An act changes its job and keeps the act in the caller's transaction, so they and the service's own audit row commit or roll back together (P-9). There is no form that takes a pool. | `an_act_commits_with_its_change_and_the_callers_audit` |
 | SQJ-4 | `UPDATE` and `DELETE` on `axa_job_acts` are refused by the database, whoever sends them. | `the_acts_table_refuses_every_change` |
 | SQJ-5 | A claim is one statement, and a schedule's tick and setup run in `BEGIN IMMEDIATE` transactions, so processes on one file take turns and each job and due time goes out once. | `two_processes_run_each_job_once`, `replicas_ticking_together_queue_each_due_time_once` |
@@ -1231,7 +1235,12 @@ AXA_TEST_DB_URL=postgres://... AXA_TEST_REDIS_URL=redis://... cargo test -p axa-
 A job of its own builds and tests the examples and the service template, which are
 standalone packages the workspace does not hold. The template builds against this
 repository's `axa`, not the published one. The multi-tenant test runs as a role that is
-not a superuser, so that row-level security applies to it:
+not a superuser, so that row-level security applies to it. Every Rust listing in the
+[quick start](../docs/quickstart/index.md) is a run of lines from `examples/basic-service`,
+which `quickstart_listings_are_copied_from_the_basic_service_example` checks, so what a
+newcomer types first is what this job builds and tests. Each requirement that
+[Axa in regulated services](../help/regulated-services/index.md) cites is a row here,
+which `the_regulated_services_guide_cites_only_requirements_the_spec_has` checks:
 
 ```sh
 cargo clippy --all-targets -- -D warnings && cargo test    # in each of examples/*
@@ -1247,7 +1256,13 @@ cargo audit
 cargo deny --all-features check advisories bans licenses sources
 zizmor --offline .github
 gitleaks detect --source . --redact --no-banner
+bin/sbom
 ```
+
+`bin/sbom` writes a CycloneDX bill of materials for `axa` with every feature on, from
+`Cargo.lock`, and fails if it names fewer than 100 packages. CI keeps it with the run,
+and `.github/workflows/release.yml` attaches the one for a version tag to a GitHub
+release of that name.
 
 
 Subcrates publish before `axa`, because it depends on them by version.
@@ -1280,12 +1295,24 @@ The checks and their acceptance criteria are in
 A version breaks when a public struct gains a field, because services build these
 by hand. Publish only from a commit where everything above has passed.
 
+[`bin/publish`](../bin/publish) is the release, so that the steps which made a published
+crate can be read beside its source. Given the commit CI passed on, it refuses to run
+unless `main` is clean, equal to `origin/main`, and contains that commit. It publishes
+`axa-problem`, then every other subcrate, then `axa`, then `axa-test`, skipping what is
+already published, and tags the commit `v` and `axa`'s version. `bin/publish --list`
+prints the order and publishes nothing. The owner runs it, by hand. Where Cargo holds
+back versions newer than a minimum age, `--allow-publish-age` lifts that for `axa` and
+`axa-test` alone, which depend on crates published minutes earlier, and for no subcrate.
+The pushed tag starts the workflow that attaches the bill of materials.
+
 ## 6. Decided, not yet built
 
 None.
 
 ## 7. Open questions
 
+- **Regulated services.** Whether to publish from CI with signed tags, serve the API viewer without a CDN, and document a
+  FIPS build. See the [review](regulated-services/index.md#open-and-why-each-waits).
 - **Multi-tenancy.** TN-1 to TN-11 shipped in 0.13 and 0.14 (T-43 to T-53).
   Two questions remain about consuming Keycloak organization claims and detecting
   statement-mode pooling. See the [tenancy study](tenancy/index.md#open-questions).

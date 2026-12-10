@@ -5,7 +5,7 @@ version: '3.8'
 
 services:
   postgres:
-    image: postgres:18-alpine
+    image: postgres:19-alpine
     container_name: service-template-postgres
     environment:
       POSTGRES_USER: service
@@ -14,8 +14,11 @@ services:
     ports:
       - "5432:5432"
     volumes:
-      # Postgres 18 keeps its data in a versioned directory under this one.
-      - postgres_data:/var/lib/postgresql
+      # Postgres 18 and later keep their data in a versioned directory under this one.
+      # The image refuses to start on another major version's data, so each major
+      # version has its own volume: the Postgres 18 volume, `postgres_data`, is left as
+      # it was, to move with `pg_upgrade` or delete with `podman volume rm`.
+      - postgres_19_data:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U service -d service_dev"]
       interval: 5s
@@ -59,6 +62,6 @@ services:
   #   restart: unless-stopped
 
 volumes:
-  postgres_data:
+  postgres_19_data:
   redis_data:
   # mysql_data:

@@ -1,4 +1,11 @@
 //! Named command-line tasks.
+//!
+//! # The database type
+//!
+//! [`Task::run`], [`Tasks::run`], and [`Tasks::run_or_list`] take an [`AppContext`] with
+//! the default database type, [`crate::context::Db`], not an `AppContext<D>` with an
+//! explicitly named pool. A service whose context names another type runs its tasks
+//! from its own command with that context.
 
 use std::{collections::BTreeMap, sync::Arc};
 

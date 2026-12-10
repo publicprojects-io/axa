@@ -385,6 +385,83 @@ fn strip_inline_code(line: &str) -> String {
     out
 }
 
+/// The quick start is what a newcomer types first, so each of its Rust listings is a
+/// run of lines from an example that CI builds, lints, and tests. A listing marked
+/// `rust,ignore` is a fragment, and is not checked.
+#[test]
+fn quickstart_listings_are_copied_from_the_basic_service_example() {
+    let root = repo_root();
+    let guide = std::fs::read_to_string(root.join("docs/quickstart/index.md")).unwrap();
+    let example = std::fs::read_to_string(root.join("examples/basic-service/src/main.rs")).unwrap();
+
+    let mut listings = Vec::new();
+    let mut listing: Option<String> = None;
+    for line in guide.lines() {
+        match listing.as_mut() {
+            Some(text) if line == "```" => {
+                listings.push(std::mem::take(text));
+                listing = None;
+            }
+            Some(text) => {
+                text.push_str(line);
+                text.push('\n');
+            }
+            None if line == "```rust" => listing = Some(String::new()),
+            None => {}
+        }
+    }
+
+    assert!(
+        listings.len() >= 6,
+        "the quick start has {} checked Rust listings, and should have its imports, \
+         handlers, routes, settings, main, and tests",
+        listings.len()
+    );
+    for text in &listings {
+        assert!(
+            example.contains(text.as_str()),
+            "this quick start listing is not in examples/basic-service/src/main.rs:\n{text}"
+        );
+    }
+    let all = listings.concat();
+    for needed in ["async fn main()", "fn routes()", "#[tokio::test]"] {
+        assert!(all.contains(needed), "the quick start lost {needed}");
+    }
+}
+
+/// The guide for regulated services tells an assessor which requirement to read for
+/// each control, so every id it cites is a row or a principle in the specification.
+#[test]
+fn the_regulated_services_guide_cites_only_requirements_the_spec_has() {
+    let root = repo_root();
+    let guide = std::fs::read_to_string(root.join("help/regulated-services/index.md")).unwrap();
+    let mut spec = String::new();
+    for page in ["spec/index.md", "spec/health/index.md"] {
+        spec.push_str(&std::fs::read_to_string(root.join(page)).unwrap());
+    }
+
+    let mut cited = BTreeSet::new();
+    for word in guide.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
+        let word = word.trim_matches('-');
+        if is_requirement_id(word) {
+            cited.insert(word.to_string());
+        }
+    }
+    assert!(
+        cited.len() >= 25,
+        "the guide cites only {} requirements, so the id scan has probably broken",
+        cited.len()
+    );
+    let missing: Vec<&String> = cited
+        .iter()
+        .filter(|id| !spec.contains(&format!("| {id} |")))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "help/regulated-services cites requirements the specification does not have: {missing:?}"
+    );
+}
+
 #[test]
 fn relative_markdown_links_resolve() {
     let root = repo_root();

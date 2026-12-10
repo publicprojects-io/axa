@@ -1,20 +1,26 @@
 # Feature Selection Guide
 
-This guide helps you choose which axa features and crates to use for your project.
+This guide lists each axa feature, what it adds, and what it costs. It matches the
+`[features]` table of axa 0.26.1.
 
 ---
 
 ## Understanding axa's Structure
 
-axa follows a **modular design**: the main `axa` crate provides core functionality, while optional features add specific capabilities through separate crates.
+The `axa` crate holds the core: routes, middleware, configuration, errors, health
+routes, logging, and the server. Each optional feature adds one capability, most of
+them by re-exporting a separate crate under `axa::`. No feature is on by default.
 
-Each feature is named for its database and library:
+Each database feature is named for its database and library:
 
 | | sqlx | SeaORM | Diesel | Toasty |
 |---|---|---|---|---|
 | Postgres | `postgres-sqlx` | `postgres-seaorm` | `postgres-diesel` | `postgres-toasty` |
 | MySQL | `mysql-sqlx` | `mysql-seaorm` | `mysql-diesel` | `mysql-toasty` |
 | SQLite | `sqlite-sqlx` | `sqlite-seaorm` | `sqlite-diesel` | |
+
+The text diagram below shows the core crate at the top, with three of its optional
+features, a database, the job queue, and sessions, hanging from it.
 
 ```
 ┌─────────────────────────────────────────┐
@@ -27,8 +33,8 @@ Each feature is named for its database and library:
     ┌─────────────┼─────────────┐
     ▼             ▼             ▼
 ┌─────────┐   ┌─────────┐   ┌─────────┐
-│ postgres|   │  queue  │   │ session │
-│ (DB)    │   │ (Jobs)  │   │ (Auth)  │
+│ postgres│   │  queue  │   │ session │
+│ (DB)    │   │ (Jobs)  │   │ (Web)   │
 └─────────┘   └─────────┘   └─────────┘
     ...         ...         ...
 ```
@@ -42,18 +48,18 @@ Each feature is named for its database and library:
 **Do you need a database?**
 
 - **No database needed** → Use core `axa` only
-- **PostgreSQL with sqlx (RECOMMENDED)** → Add `axa = { version = "0.26.0", features = ["postgres-sqlx"] }`
-- **PostgreSQL with SeaORM** → Add `axa = { version = "0.26.0", features = ["postgres-seaorm"] }`
-- **PostgreSQL with Diesel (no native libpq)** → Add `axa = { version = "0.26.0", features = ["postgres-diesel"] }`
-- **PostgreSQL with Toasty** → Add `axa = { version = "0.26.0", features = ["postgres-toasty"] }`
-- **MySQL with sqlx** → Add `axa = { version = "0.26.0", features = ["mysql-sqlx"] }`
-- **MySQL with SeaORM** → Add `axa = { version = "0.26.0", features = ["mysql-seaorm"] }`
-- **MySQL with Diesel (no native libmysqlclient)** → Add `axa = { version = "0.26.0", features = ["mysql-diesel"] }`
-- **MySQL with Toasty** → Add `axa = { version = "0.26.0", features = ["mysql-toasty"] }`
-- **SQLite with sqlx** → Add `axa = { version = "0.26.0", features = ["sqlite-sqlx"] }`
-- **SQLite with SeaORM** → Add `axa = { version = "0.26.0", features = ["sqlite-seaorm"] }`
-- **SQLite with Diesel** → Add `axa = { version = "0.26.0", features = ["sqlite-diesel"] }`
-- **SQL Server** → Add `axa = { version = "0.26.0", features = ["mssql"] }` for `axa::mssql` (`axa-mssql`): a pool, migrations, and test resets over the `mssql` driver, beside any database feature above or none. It is not `AppContext::db`.
+- **PostgreSQL with sqlx (RECOMMENDED)** → Add `axa = { version = "0.26.1", features = ["postgres-sqlx"] }`
+- **PostgreSQL with SeaORM** → Add `axa = { version = "0.26.1", features = ["postgres-seaorm"] }`
+- **PostgreSQL with Diesel (no native libpq)** → Add `axa = { version = "0.26.1", features = ["postgres-diesel"] }`
+- **PostgreSQL with Toasty** → Add `axa = { version = "0.26.1", features = ["postgres-toasty"] }`
+- **MySQL with sqlx** → Add `axa = { version = "0.26.1", features = ["mysql-sqlx"] }`
+- **MySQL with SeaORM** → Add `axa = { version = "0.26.1", features = ["mysql-seaorm"] }`
+- **MySQL with Diesel (no native libmysqlclient)** → Add `axa = { version = "0.26.1", features = ["mysql-diesel"] }`
+- **MySQL with Toasty** → Add `axa = { version = "0.26.1", features = ["mysql-toasty"] }`
+- **SQLite with sqlx** → Add `axa = { version = "0.26.1", features = ["sqlite-sqlx"] }`
+- **SQLite with SeaORM** → Add `axa = { version = "0.26.1", features = ["sqlite-seaorm"] }`
+- **SQLite with Diesel** → Add `axa = { version = "0.26.1", features = ["sqlite-diesel"] }`
+- **SQL Server** → Add `axa = { version = "0.26.1", features = ["mssql"] }` for `axa::mssql` (`axa-mssql`): a pool, migrations, and test resets over the `mssql` driver, beside any database feature above or none. It is not `AppContext::db`.
 
 **Recommendation**: Use `postgres-sqlx` unless you have existing code in another library. SeaORM adds models and schema helpers. Diesel needs no C database client library. Toasty is before 1.0, and its migrations go forward only. For SQLite, sqlx, SeaORM, and Diesel are all published on crates.io (there is no SQLite Toasty crate).
 
@@ -64,18 +70,21 @@ Each feature is named for its database and library:
 **Do you need to run background jobs?**
 
 - **No** → Skip
-- **Yes, with Postgres queue** → Add `axa = { version = "0.26.0", features = ["queue"] }`
+- **Yes, with Postgres queue** → Add `axa = { version = "0.26.1", features = ["queue"] }`
 - **Yes, with MySQL queue** → Add `axa-mysql-job-queue` crate (not a feature)
 - **Yes, with SQLite queue** → Add `axa-sqlite-job-queue` crate (not a feature)
 - **Yes, with in-process execution** → Use `BackgroundAsync` worker mode (built into core)
 
 The `queue` feature (for Postgres) provides:
-- Job persistence in Postgres
-- Worker pool management
-- Retry with exponential backoff
-- Scheduled jobs with `Queue::every()`
+- Jobs kept in one Postgres table, `axa_queue`, with no broker
+- A worker pool, in the same process or one of its own
+- Retries, off unless a job asks for them, each waiting about twice as long as the last
+- Recurring jobs with `Schedule::every` and cron schedules
+- A lost job held for a person to review, unless it was queued as safe to repeat
 
-The MySQL and SQLite job queues are separate crates with the same API.
+The MySQL and SQLite job queues are separate crates with the same API. `axa::queue`,
+`WORKER_MODE=BackgroundQueue`, and `server::run` use the Postgres one. See
+[Background jobs and schedules](../../help/background-jobs/index.md).
 
 ---
 
@@ -84,16 +93,17 @@ The MySQL and SQLite job queues are separate crates with the same API.
 **Do you need reliable event publishing?**
 
 - **No** → Skip
-- **Yes, basic outbox** → Add `axa = { version = "0.26.0", features = ["outbox"] }`
-- **Yes, with encrypted payloads** → Add `axa = { version = "0.26.0", features = ["outbox-encryption"] }`
+- **Yes, basic outbox** → Add `axa = { version = "0.26.1", features = ["outbox"] }`
+- **Yes, with encrypted payloads** → Add `axa = { version = "0.26.1", features = ["outbox-encryption"] }`
 
 The outbox feature provides:
-- Transactional event storage
-- At-least-once delivery guarantees
-- Relay process that publishes to your broker
-- Complete audit trail of deliveries and failures
+- An event written in the same transaction as the change it reports
+- At-least-once delivery, so a consumer must deduplicate on the event id
+- A relay that decides, publishes, and records each event
+- A record of every delivery, refusal, and failure that is only ever added to
 
-**Note**: You must provide your own broker client. Works with Postgres only.
+**Note**: You must provide your own broker client. Works with Postgres only, and turns
+on `queue`. See [The transactional outbox](../../help/transactional-outbox/index.md).
 
 ---
 
@@ -102,16 +112,21 @@ The outbox feature provides:
 **What authentication method do you need?**
 
 - **None / Custom** → Skip
-- **PASETO tokens (RECOMMENDED for new projects)** → Add `axa = { version = "0.26.0", features = ["paseto"] }`
-- **Keycloak OAuth2 / OIDC** → Add `axa = { version = "0.26.0", features = ["keycloak"] }`
+- **PASETO tokens (RECOMMENDED for new projects)** → Add `axa = { version = "0.26.1", features = ["paseto"] }`
+- **Keycloak OAuth2 / OIDC** → Add `axa = { version = "0.26.1", features = ["keycloak"] }`
 - **Both PASETO and Keycloak** → Add both features
 
 **Comparison**:
 
 | Feature | Pros | Cons | Best For |
 |---------|------|------|----------|
-| `paseto` | Simple, no external dependencies, supports ABAC | Manual token issuance | Microservices, internal APIs |
-| `keycloak` | Full OAuth2/OIDC, external identity provider | Requires Keycloak instance | User-facing applications, SSO |
+| `paseto` | Verifies tokens with a public key set and no call to another service, supports ABAC | Another service must issue the tokens | Services behind an authentication service of your own |
+| `keycloak` | Verifies tokens from a Keycloak realm, supports ABAC | Requires a Keycloak instance | Organisations that already sign in through Keycloak |
+
+Both refuse every request without a valid token unless a path is listed as public, and
+both answer a refusal as an RFC 9457 problem that says nothing about the cause. For
+tokens a service issues itself, to scripts and integrations, see `api-tokens` in
+[Step 17](#step-17-api-tokens).
 
 ---
 
@@ -120,13 +135,13 @@ The outbox feature provides:
 **Do you need browser-based sessions?**
 
 - **No (API only)** → Skip
-- **Yes, with cookies** → Add `axa = { version = "0.26.0", features = ["session"] }`
+- **Yes, with cookies** → Add `axa = { version = "0.26.1", features = ["session"] }`
 
 The `session` feature provides:
-- Secure, encrypted sessions
-- Form token protection (CSRF)
-- Session renewal
-- Anonymous visitor support (no storage until sign-in)
+- Signed cookies, and session data encrypted in the database, with both keys required in production
+- Form tokens against cross-site request forgery, with `csrf_token` and `csrf_verify`
+- A session that ends a fixed time after sign-in, however busy
+- Nothing stored for an anonymous visitor until `sign_in`
 
 ---
 
@@ -135,12 +150,12 @@ The `session` feature provides:
 **Do you need API versioning?**
 
 - **No** → Skip
-- **Yes, header-based** → Add `axa = { version = "0.26.0", features = ["versioning"] }`
+- **Yes, header-based** → Add `axa = { version = "0.26.1", features = ["versioning"] }`
 
 The `versioning` feature provides:
-- `Accepts-Version` header negotiation
-- Graceful version deprecation
-- Automatic 406 responses for unsupported versions
+- `Accepts-version` header negotiation, with no version in the URL
+- The current version for a request that names none
+- A `406` problem, naming what is supported, for a version that is not
 
 ---
 
@@ -149,13 +164,13 @@ The `versioning` feature provides:
 **Do you need caching?**
 
 - **No** → Skip
-- **Yes, Redis cache** → Add `axa = { version = "0.26.0", features = ["redis"] }`
+- **Yes, Redis cache** → Add `axa = { version = "0.26.1", features = ["redis"] }`
 
 The `redis` feature provides:
-- Mandatory TTL on all entries
-- Request-scoped cache loading
-- Graceful degradation during outages
-- Memory-backed alternative for testing
+- An expiry on every entry
+- `get_or_load`, which falls back to the loader on a miss, and also when Redis is down
+- A time limit on every call, so an outage slows a service rather than breaking it
+- `Cache::memory`, the same behaviour inside one process, for tests and development
 
 ---
 
@@ -164,7 +179,9 @@ The `redis` feature provides:
 **Do you need request rate limiting?**
 
 - **No** → Skip
-- **Yes, in-process** → Add `axa = { version = "0.26.0", features = ["ratelimit"] }`
+- **Yes, in-process** → Add `axa = { version = "0.26.1", features = ["ratelimit"] }`
+- **Yes, shared across replicas, counted in Postgres** → Add `axa = { version = "0.26.1", features = ["ratelimit-postgres"] }`
+- **Yes, shared across replicas, counted in Redis** → Add `axa = { version = "0.26.1", features = ["ratelimit-redis"] }`
 
 The `ratelimit` feature provides:
 - Per-client limits
@@ -173,6 +190,10 @@ The `ratelimit` feature provides:
 - IPv6 /64 subnet grouping
 - Bounded memory usage
 
+An in-process limit counts in each replica by itself, so three replicas allow three
+times the limit. `ratelimit-postgres` and `ratelimit-redis` add `shared::SharedLimiter`,
+one count for all of them.
+
 ---
 
 ### Step 9: Pagination
@@ -180,15 +201,15 @@ The `ratelimit` feature provides:
 **Do you need to paginate collections?**
 
 - **No** → Skip
-- **Yes, cursor-based** → Add `axa = { version = "0.26.0", features = ["cursor-pagination"] }`
+- **Yes, cursor-based** → Add `axa = { version = "0.26.1", features = ["cursor-pagination"] }`
 
 The `cursor-pagination` feature provides:
 - Opaque, signed cursors
-- No total counts (security feature)
+- No total, because a total would count rows the caller may not see
 - `Link: rel="next"` headers
 - LIKE wildcard escaping
 
-**Note**: axa does NOT provide offset pagination due to security concerns (total counts can leak information).
+**Note**: axa provides no page-number pagination with a total, for that reason.
 
 ---
 
@@ -197,9 +218,9 @@ The `cursor-pagination` feature provides:
 **Do you need HTML templates?**
 
 - **No** → Skip
-- **Yes, Tera templates** → Add `axa = { version = "0.26.0", features = ["tera"] }`
-- **Yes, Maud templates** → Add `axa = { version = "0.26.0", features = ["maud"] }`
-- **Yes, MiniJinja (Jinja2) templates** → Add `axa = { version = "0.26.0", features = ["minijinja"] }`
+- **Yes, Tera templates** → Add `axa = { version = "0.26.1", features = ["tera"] }`
+- **Yes, Maud templates** → Add `axa = { version = "0.26.1", features = ["maud"] }`
+- **Yes, MiniJinja (Jinja2) templates** → Add `axa = { version = "0.26.1", features = ["minijinja"] }`
 
 The `tera` feature provides:
 - Safe HTML escaping by default
@@ -225,15 +246,20 @@ The `minijinja` feature provides:
 **Do you need observability?**
 
 - **No** → Skip
-- **Yes, Prometheus metrics** → Add `axa = { version = "0.26.0", features = ["prometheus"] }`
-- **Yes, OpenTelemetry tracing** → Add `axa = { version = "0.26.0", features = ["opentelemetry"] }`
-- **Yes, advanced tracing** → Add `axa = { version = "0.26.0", features = ["tracing"] }`
+- **Yes, Prometheus metrics** → Add `axa = { version = "0.26.1", features = ["prometheus"] }`
+- **Yes, with Tokio runtime and task metrics** → Add `axa = { version = "0.26.1", features = ["prometheus-tokio"] }`
+- **Yes, OpenTelemetry tracing** → Add `axa = { version = "0.26.1", features = ["opentelemetry"] }`
+- **Yes, redaction and diagnostics** → Add `axa = { version = "0.26.1", features = ["tracing"] }`
 
 | Feature | Purpose |
 |---------|---------|
-| `prometheus` | Metrics exposition (`/metrics`) |
-| `opentelemetry` | OTLP export (traces + metrics) |
-| `tracing` | Request tracking, diagnostics, redaction |
+| `prometheus` | Metrics in Prometheus text form, at `/metrics.prom` |
+| `prometheus-tokio` | `prometheus`, with Tokio runtime and task metrics |
+| `opentelemetry` | OTLP export of traces and request metrics, off until `OTLP_ENDPOINT` is set |
+| `tracing` | Redaction of secrets in log fields, the request id deep in the code, slow spans |
+
+Logging itself needs no feature: the core logs one line for each request with its
+request id. Metric names and labels must never carry personal data.
 
 ---
 
@@ -242,12 +268,14 @@ The `minijinja` feature provides:
 **Do you need API documentation?**
 
 - **No** → Skip
-- **Yes, OpenAPI docs** → Add `axa = { version = "0.26.0", features = ["openapi"] }`
+- **Yes, OpenAPI docs** → Add `axa = { version = "0.26.1", features = ["openapi"] }`
 
 The `openapi` feature provides:
-- OpenAPI document serving
-- Swagger UI (pinned version)
-- Drift detection between routes and spec
+- Serving an OpenAPI document, generated by `utoipa` or written by hand
+- Swagger UI, at a pinned version
+- A check that the document and the mounted routes agree
+
+It does not generate the document from the routes.
 
 ---
 
@@ -256,15 +284,15 @@ The `openapi` feature provides:
 **Do you need idempotent writes?**
 
 - **No** → Skip
-- **Yes, idempotency keys** → Add `axa = { version = "0.26.0", features = ["idempotency"] }`
+- **Yes, idempotency keys** → Add `axa = { version = "0.26.1", features = ["idempotency"] }`
 
 The `idempotency` feature provides:
 - `Idempotency-Key` header handling
-- 24-hour TTL by default
-- At-most-once semantics
-- Sweeper for expired keys
+- A retry answered with the first answer, marked `Idempotent-Replayed: true`
+- Keys and answers kept for 24 hours by default
+- `Idempotency::sweep`, which deletes expired keys, and which the service must call on a schedule
 
-**Note**: Works with Postgres only.
+**Note**: Works with Postgres only. See [Idempotency keys](../../help/idempotency-keys/index.md).
 
 ---
 
@@ -273,7 +301,7 @@ The `idempotency` feature provides:
 **Do you take files from callers?**
 
 - **No** → Skip
-- **Yes, multipart uploads** → Add `axa = { version = "0.26.0", features = ["upload"] }`
+- **Yes, multipart uploads** → Add `axa = { version = "0.26.1", features = ["upload"] }`
 
 The `upload` feature provides:
 - `upload::read`, holding a multipart body to `Limits` as the bytes arrive
@@ -291,7 +319,7 @@ Sending a file back needs no feature: `format::download` sets a safe
 **Do you send or receive webhooks?**
 
 - **No** → Skip
-- **Yes, Standard Webhooks** → Add `axa = { version = "0.26.0", features = ["webhooks"] }`
+- **Yes, Standard Webhooks** → Add `axa = { version = "0.26.1", features = ["webhooks"] }`
 
 The `webhooks` feature provides:
 - `Signer`, signing with HMAC-SHA256 or Ed25519 keys, several while one rotates
@@ -307,7 +335,7 @@ The `webhooks` feature provides:
 or link previews?
 
 - **No** → Skip
-- **Yes** → Add `axa = { version = "0.26.0", features = ["http-client"] }`
+- **Yes** → Add `axa = { version = "0.26.1", features = ["http-client"] }`
 
 The `http-client` feature provides:
 - `Client`, which refuses private, loopback, link-local, and cloud metadata addresses, in the URL, after its own DNS lookup, and on every redirect
@@ -318,16 +346,70 @@ See [`examples/webhooks`](../../examples/webhooks), which uses both.
 
 ---
 
+### Step 17: API Tokens
+
+**Do you issue tokens to scripts or integrations?**
+
+- **No** → Skip
+- **Yes** → Add `axa = { version = "0.26.1", features = ["api-tokens"] }`
+
+The `api-tokens` feature provides:
+- Opaque tokens with a prefix that names the service, so a secret scanner can find a leaked one
+- The secret shown once and kept only as its SHA-256 hash
+- Scopes, an expiry, revocation, and the time of last use
+
+The service keeps the token records in its own table.
+
+---
+
+### Step 18: Mail
+
+**Do you send mail?**
+
+- **No** → Skip
+- **Yes** → Add `axa = { version = "0.26.1", features = ["mail"] }`
+
+The `mail` feature provides:
+- An SMTP, file, or memory transport, chosen by a URL
+- Production refusing SMTP that does not use TLS
+
+---
+
+### Step 19: Object Storage
+
+**Do you keep files outside the database?**
+
+- **No** → Skip
+- **Yes** → Add `axa = { version = "0.26.1", features = ["storage"] }`
+
+The `storage` feature provides:
+- A store on local disk, in memory, or on S3, chosen by a URL
+- Keys that cannot climb out of the store
+- Reads up to a limit, and presigned URLs on S3
+
+---
+
+### Other Features
+
+| Feature | What it does |
+|---------|--------------|
+| `post-quantum-cryptography` | TLS key exchange prefers the hybrid `X25519MLKEM768`. See [the guide](../../help/post-quantum-cryptography/index.md) |
+| `zstd` | Zstd for response compression and request decompression. It builds the C zstd library, so it needs a C compiler |
+| `model` | Model errors and validation, as `axa::model` and `axa::validation`. Every database feature turns it on |
+| `problem` | Nothing. RFC 9457 problems are always `axa::problem`; the name stays so that a service naming it still builds |
+
+---
+
 ## Common Feature Combinations
 
 ### REST API with PostgreSQL
 
 ```toml
 [dependencies]
-axa = { version = "0.26.0", features = ["postgres-sqlx", "cursor-pagination", "ratelimit"] }
+axa = { version = "0.26.1", features = ["postgres-sqlx", "cursor-pagination", "ratelimit"] }
 ```
 
-Perfect for: JSON APIs, microservices, internal tools
+Suits: JSON APIs, microservices, internal tools
 
 ---
 
@@ -336,7 +418,7 @@ Perfect for: JSON APIs, microservices, internal tools
 ```toml
 [dependencies]
 axa = { 
-    version = "0.26.0", 
+    version = "0.26.1", 
     features = [
         "postgres-sqlx",
         "session", 
@@ -348,7 +430,7 @@ axa = {
 }
 ```
 
-Perfect for: User-facing applications, admin panels
+Suits: User-facing applications, admin panels
 
 ---
 
@@ -357,21 +439,21 @@ Perfect for: User-facing applications, admin panels
 ```toml
 [dependencies]
 axa = { 
-    version = "0.26.0", 
+    version = "0.26.1", 
     features = ["postgres-sqlx", "queue", "outbox"] 
 }
 ```
 
-Perfect for: CQRS, event sourcing, reliable messaging
+Suits: services that publish events other services rely on
 
 ---
 
-### High-Security API
+### API Holding Regulated Records
 
 ```toml
 [dependencies]
 axa = { 
-    version = "0.26.0", 
+    version = "0.26.1", 
     features = [
         "postgres-sqlx",
         "paseto",
@@ -382,47 +464,63 @@ axa = {
 }
 ```
 
-Perfect for: Financial services, healthcare, government
+Suits: clinical, financial, and government services. The features do not make a service
+compliant by themselves: work through the
+[security checklist](../../help/security-checklist/index.md) as well.
 
 ---
 
 ## Feature Comparison Matrix
 
+Each row is a feature, and "Yes" marks the areas it covers.
+
 | Feature | DB | Jobs | Auth | Sessions | Cache | Rate Limit | Versioning | Docs | Templates | Tracing | Metrics | Outbox |
 |---------|----|------|------|----------|-------|------------|-----------|------|----------|---------|---------|--------|
-| `postgres-sqlx` | ✅ | | | | | | | | | | | |
-| `postgres-seaorm` | ✅ | | | | | | | | | | | |
-| `postgres-diesel` | ✅ | | | | | | | | | | | |
-| `postgres-toasty` | ✅ | | | | | | | | | | | |
-| `mysql-sqlx` | ✅ | | | | | | | | | | | |
-| `mysql-seaorm` | ✅ | | | | | | | | | | | |
-| `mysql-diesel` | ✅ | | | | | | | | | | | |
-| `mysql-toasty` | ✅ | | | | | | | | | | | |
-| `sqlite-sqlx` | ✅ | | | | | | | | | | | |
-| `sqlite-seaorm` | ✅ | | | | | | | | | | | |
-| `sqlite-diesel` | ✅ | | | | | | | | | | | |
-| `queue` | ✅ | ✅ | | | | | | | | | | |
-| `outbox` | ✅ | ✅ | | | | | | | | | | ✅ |
-| `outbox-encryption` | ✅ | ✅ | | | | | | | | | | ✅ |
-| `paseto` | | | ✅ | | | | | | | | | |
-| `keycloak` | | | ✅ | | | | | | | | | |
-| `session` | | | | ✅ | | | | | | | | |
-| `redis` | | | | | ✅ | | | | | | | |
-| `ratelimit` | | | | | | ✅ | | | | | | |
-| `versioning` | | | | | | | ✅ | | | | | |
-| `openapi` | | | | | | | | ✅ | | | | |
-| `tera` | | | | | | | | | ✅ | | | |
-| `maud` | | | | | | | | | ✅ | | | |
-| `minijinja` | | | | | | | | | ✅ | | | |
-| `tracing` | | | | | | | | | | ✅ | | |
-| `prometheus` | | | | | | | | | | | ✅ | |
-| `opentelemetry` | | | | | | | | | | ✅ | ✅ | |
-| `idempotency` | ✅ | | | | | | | | | | | |
+| `postgres-sqlx` | Yes | | | | | | | | | | | |
+| `postgres-seaorm` | Yes | | | | | | | | | | | |
+| `postgres-diesel` | Yes | | | | | | | | | | | |
+| `postgres-toasty` | Yes | | | | | | | | | | | |
+| `mysql-sqlx` | Yes | | | | | | | | | | | |
+| `mysql-seaorm` | Yes | | | | | | | | | | | |
+| `mysql-diesel` | Yes | | | | | | | | | | | |
+| `mysql-toasty` | Yes | | | | | | | | | | | |
+| `sqlite-sqlx` | Yes | | | | | | | | | | | |
+| `sqlite-seaorm` | Yes | | | | | | | | | | | |
+| `sqlite-diesel` | Yes | | | | | | | | | | | |
+| `queue` | Yes | Yes | | | | | | | | | | |
+| `outbox` | Yes | Yes | | | | | | | | | | Yes |
+| `outbox-encryption` | Yes | Yes | | | | | | | | | | Yes |
+| `paseto` | | | Yes | | | | | | | | | |
+| `keycloak` | | | Yes | | | | | | | | | |
+| `session` | | | | Yes | | | | | | | | |
+| `redis` | | | | | Yes | | | | | | | |
+| `ratelimit` | | | | | | Yes | | | | | | |
+| `versioning` | | | | | | | Yes | | | | | |
+| `openapi` | | | | | | | | Yes | | | | |
+| `tera` | | | | | | | | | Yes | | | |
+| `maud` | | | | | | | | | Yes | | | |
+| `minijinja` | | | | | | | | | Yes | | | |
+| `tracing` | | | | | | | | | | Yes | | |
+| `prometheus` | | | | | | | | | | | Yes | |
+| `opentelemetry` | | | | | | | | | | Yes | Yes | |
+| `idempotency` | Yes | | | | | | | | | | | |
 | `cursor-pagination` | | | | | | | | | | | | |
 | `upload` | | | | | | | | | | | | |
 | `zstd` | | | | | | | | | | | | |
-| `webhooks` | | | ✅ | | | | | | | | | |
-| `http-client` | | | ✅ | | | | | | | | | |
+| `webhooks` | | | Yes | | | | | | | | | |
+| `http-client` | | | | | | | | | | | | |
+| `mssql` | Yes | | | | | | | | | | | |
+| `api-tokens` | | | Yes | | | | | | | | | |
+| `ratelimit-postgres` | Yes | | | | | Yes | | | | | | |
+| `ratelimit-redis` | | | | | | Yes | | | | | | |
+| `prometheus-tokio` | | | | | | | | | | | Yes | |
+| `mail` | | | | | | | | | | | | |
+| `storage` | | | | | | | | | | | | |
+
+A row with no "Yes" adds something the columns do not name: pagination, uploads,
+compression, outbound requests, mail, or object storage. In the DB column, `queue`,
+`outbox`, `idempotency`, and `ratelimit-postgres` mean that the feature needs Postgres,
+not that it provides `AppContext::db`.
 
 ---
 
@@ -444,43 +542,57 @@ Each feature adds dependencies. Here's the impact of each:
 | `sqlite-seaorm` | sea-orm, axa-sqlite-seaorm | SQLite with SeaORM |
 | `sqlite-diesel` | diesel, axa-sqlite-diesel | SQLite with Diesel |
 | `queue` | axa-postgres-job-queue | Requires PostgreSQL |
-| `outbox` | axa-transactional-outbox | Requires PostgreSQL |
-| `paseto` | axa-paseto-auth | Minimal dependencies |
-| `keycloak` | axa-keycloak-auth | Minimal dependencies |
-| `session` | axa-web-session, axum-session | |
-| `redis` | axa-redis-cache | |
+| `mssql` | axa-mssql, mssql | SQL Server. Not `AppContext::db` |
+| `model` | validator | Turned on by every database feature |
+| `outbox` | axa-transactional-outbox, and `queue` | Requires PostgreSQL |
+| `outbox-encryption` | chacha20poly1305, through axa-transactional-outbox | Payloads sealed at rest |
+| `paseto` | axa-paseto-auth, authentication-verifier | |
+| `keycloak` | axa-keycloak-auth, axum-keycloak-auth, reqwest | Fetches the realm's published keys |
+| `api-tokens` | axa-api-tokens, sha2 | |
+| `session` | axa-web-session, axum_session, sqlx | Sessions kept in Postgres |
+| `redis` | axa-redis-cache, redis | |
 | `ratelimit` | axa-request-rate-limit | |
+| `ratelimit-postgres` | sqlx, through axa-request-rate-limit | A limit shared across replicas |
+| `ratelimit-redis` | redis, through axa-request-rate-limit | A limit shared across replicas |
+| `mail` | axa-mail, lettre | |
+| `storage` | axa-storage-with-apache-arrow-and-aws, object_store | S3 support builds an HTTP client |
 | `versioning` | axa-accepts-version-negotiation | |
 | `upload` | tempfile | Bounded multipart uploads, files in temporary files |
 | `post-quantum-cryptography` | none beyond `rustls` | TLS key exchange that prefers the hybrid. Not for SQL Server below `Encrypt=strict` |
 | `zstd` | zstd, zstd-sys | Zstd compression and decompression; builds the C zstd library, so needs a C compiler |
 | `webhooks` | axa-webhooks, hmac, ed25519-dalek | Standard Webhooks signing and verifying |
 | `http-client` | axa-http-client, reqwest | Outbound requests that cannot reach private addresses |
-| `openapi` | axa-openapi-docs | |
-| `tera` | axa-tera-templates | |
+| `openapi` | axa-openapi-docs, utoipa | |
+| `tera` | axa-tera-templates, tera | |
 | `maud` | axa-maud-templates, maud | Compile-time templates |
 | `minijinja` | axa-minijinja-templates, minijinja | Jinja2 templates |
 | `tracing` | axa-tracing | |
-| `prometheus` | axa-prometheus-metrics | |
-| `opentelemetry` | axa-opentelemetry | |
+| `prometheus` | axa-prometheus-metrics, prometheus | |
+| `prometheus-tokio` | tokio-metrics, through axa-prometheus-metrics | |
+| `opentelemetry` | axa-opentelemetry, opentelemetry, opentelemetry-otlp | |
 | `idempotency` | axa-idempotency-key | Requires PostgreSQL |
 | `cursor-pagination` | axa-cursor-pagination | |
 
-**Recommendation**: Only enable features you actually need. Each adds to compile time, binary size, and audit surface.
+**Recommendation**: Only enable features you actually need. Each adds to compile time,
+binary size, and audit surface. `cargo tree -e features` shows what a build pulls in.
+The second column names the main crates, not every transitive one.
 
 ---
 
 ## Migration Notes
 
-### Upgrading from axa 0.9 or earlier
+### Upgrading from an earlier axa
 
-See [Upgrading to Axa 0.12](../../help/upgrading-to-0.12/index.md) for details.
+Each release has an upgrade guide, from one release to the next, so a service several
+releases behind reads each in turn. The newest is
+[Upgrading to Axa 0.26](../../help/upgrading-to-0.26/index.md).
 
-**Key changes**:
-- The `testing` feature is now the `axa-test` crate
-- Thirteen crates were renamed to include their database: `axa-sqlx` → `axa-postgres-sqlx`, `axa-seaorm` → `axa-postgres-seaorm`, etc.
-- MySQL and SQLite support was added
-- The health routes changed: `/_health/live`, `/_health/ready`, `/_health/startup`
+Two changes rename what this guide lists:
+- [0.11](../../help/upgrading-to-0.11/index.md) moved the health routes to
+  `/_health/live`, `/_health/ready`, and `/_health/startup`
+- [0.12](../../help/upgrading-to-0.12/index.md) named the database features and crates
+  for their database and library, so `sqlx` became `postgres-sqlx` and `axa-sqlx`
+  became `axa-postgres-sqlx`, and added MySQL and SQLite
 
 ### From Loco
 
@@ -500,7 +612,8 @@ See [Converting a project from Loco to Axa](../../help/from-loco-into-axa/index.
 
 ## See Also
 
-- [Quick Start](../quickstart/index.md) - Get started in 5 minutes
+- [Quick Start](../quickstart/index.md) - A first service, step by step
+- [Choosing Features](../choosing-features/index.md) - From what the service does to its features
 - [Configuration](../configuration/index.md) - All environment variables
 - [Examples](../examples/index.md) - Real-world patterns
-- [Full API Docs](../README.md) - Complete reference
+- [Documentation index](../README.md) - Every guide

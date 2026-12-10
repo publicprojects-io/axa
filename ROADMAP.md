@@ -5,11 +5,19 @@ This document outlines the planned development path for axa. See
 
 ---
 
-## Current Version: 0.26.0
+## Current Version: 0.26.1
 
 ---
 
 ## Recently Completed
+
+### Version 0.26.1
+- Codex audit fixes (`T-112` to `T-118`): queues and the outbox relay stop when their
+  shutdown sender is dropped (`WRK-46`, `OBX-17`), `Queue::limit` is clamped (`WRK-2`),
+  upgraded MySQL and SQLite queue schemas migrate (`MYQ-5`, `SQJ-2`), and health
+  configurations keep their own cached answers (`HLT-12`)
+- CC-BY-SA-4.0 replaces CC-BY-NC-SA-4.0 in every crate's licence; Postgres 19 in CI and
+  compose
 
 ### Version 0.26.0
 - First crates.io releases of `axa-sqlite-sqlx`, `axa-sqlite-seaorm`, and
@@ -226,7 +234,8 @@ This says what happens today, so that a service can decide whether to stay on a 
 - **Fixes go into the newest minor.** Security fixes and bug fixes are released as a new
   version of the newest minor, or in the next one. No earlier minor has had a backport.
   A service on an earlier minor gets a fix by upgrading, and the upgrading guides are
-  how.
+  how. The owner decided on 10 December 2026 to keep it so before 1.0, with no support
+  window for an earlier minor (T-134), and to look again when 1.0 is near.
 - **Releases are frequent.** In November 2026 a new minor came every day or two. A service
   with a minimum publish age, such as Cargo's `global-min-publish-age`, can stay on the
   previous minor until the new one is old enough. That minor keeps working, and gets no

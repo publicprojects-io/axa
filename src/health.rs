@@ -107,7 +107,10 @@ type Last = Arc<Mutex<Option<(Instant, Answer)>>>;
 /// and startup routes. A named check is for something the service owns, never a
 /// third party: see [the module](self).
 ///
-/// Clones share the last answers, so a clone in each request reuses them.
+/// Clones share the last answers, so a clone in each request reuses them. A builder
+/// method that changes what a probe asks gives that probe fresh answers, so two
+/// configurations built from one base never share an answer that only one of them
+/// asked for (HLT-12): finish a configuration before it serves.
 #[derive(Clone)]
 pub struct Checks {
     named: Vec<Check>,
@@ -164,6 +167,8 @@ impl Checks {
         E: fmt::Display,
     {
         self.named.push(Check::new(name, check));
+        // Only readiness asks the named checks.
+        self.last = Last::default();
         self
     }
 
@@ -203,6 +208,9 @@ impl Checks {
                 }
             }
         }));
+        // Both probes ask for migrations.
+        self.last = Last::default();
+        self.startup = Last::default();
         self
     }
 
@@ -244,6 +252,9 @@ impl Checks {
     #[must_use]
     pub fn time_limit(mut self, time_limit: Duration) -> Self {
         self.time_limit = time_limit;
+        // A different limit can give either probe a different answer.
+        self.last = Last::default();
+        self.startup = Last::default();
         self
     }
 
@@ -601,6 +612,67 @@ mod tests {
         assert!(body.contains(r#""code":"not_started""#), "{body}");
         assert!(body.contains(r#""failed":["migrations"]"#), "{body}");
         assert_eq!(status_of(pending(), LIVE).await, StatusCode::OK);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_configuration_built_from_another_answers_for_itself() {
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = done.clone();
+        let base = Checks::new().reuse_for(Duration::from_secs(5));
+        // Both are built before either serves, as a service builds its routers.
+        let gated = base.clone().migrations(move || {
+            let done = flag.load(Ordering::SeqCst);
+            async move {
+                Ok::<_, String>(if done {
+                    Vec::new()
+                } else {
+                    vec!["0002".to_string()]
+                })
+            }
+        });
+        let (base, gated) = (with_checks(base), with_checks(gated));
+        let status = |router: &axum::Router, path: &'static str| {
+            let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+            let response = router.clone().oneshot(request);
+            async move { response.await.unwrap().status() }
+        };
+        // Prime the base: its readiness is reused, and its startup kept for good.
+        for path in [READY, STARTUP] {
+            assert_eq!(status(&base, path).await, StatusCode::OK, "{path}");
+        }
+        for path in [READY, STARTUP] {
+            assert_eq!(
+                status(&gated, path).await,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{path}"
+            );
+        }
+        done.store(true, Ordering::SeqCst);
+        tokio::time::advance(Duration::from_secs(6)).await;
+        for path in [READY, STARTUP] {
+            assert_eq!(status(&gated, path).await, StatusCode::OK, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn changing_a_configuration_gives_fresh_answers_and_clones_still_share() {
+        let base = Checks::new();
+        let added = base.clone().add("search", passes);
+        let migrated = base.clone().migrations(none_pending);
+        let limited = base.clone().time_limit(Duration::from_secs(1));
+        let reused = base.clone().reuse_for(Duration::from_secs(1));
+        assert!(!Arc::ptr_eq(&base.last, &added.last));
+        assert!(Arc::ptr_eq(&base.startup, &added.startup));
+        for changed in [&migrated, &limited] {
+            assert!(!Arc::ptr_eq(&base.last, &changed.last));
+            assert!(!Arc::ptr_eq(&base.startup, &changed.startup));
+        }
+        // Reusing an answer longer asks nothing different.
+        assert!(Arc::ptr_eq(&base.last, &reused.last));
+        // A request-time clone of a finished configuration shares both.
+        let clone = added.clone();
+        assert!(Arc::ptr_eq(&added.last, &clone.last));
+        assert!(Arc::ptr_eq(&added.startup, &clone.startup));
     }
 
     #[tokio::test]
@@ -1036,5 +1108,45 @@ mod queue_health_tests {
 
         let startup = ctx.health_checks.startup_answer(built_in(&ctx, true)).await;
         assert!(startup.ok, "{startup:?}");
+    }
+}
+
+// The builder methods, under every feature set: the tests in `tests` need
+// `axa_db = "none"`, and the mutation run in CI uses `--all-features`.
+#[cfg(test)]
+mod builder_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn migrated_waits_while_a_migration_is_pending() {
+        let pending =
+            Checks::new().migrations(|| async { Ok::<_, String>(vec!["0002_add".to_string()]) });
+        let waited = tokio::time::timeout(Duration::from_secs(60), pending.migrated()).await;
+        assert!(
+            waited.is_err(),
+            "migrated() returned with a migration pending"
+        );
+        let done = Checks::new().migrations(|| async { Ok::<_, String>(Vec::new()) });
+        tokio::time::timeout(Duration::from_secs(1), done.migrated())
+            .await
+            .expect("migrated() waits with none pending");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_check_slower_than_its_time_limit_fails() {
+        let checks = Checks::new()
+            .add("slow", || async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Ok::<_, String>(())
+            })
+            .time_limit(Duration::from_millis(50));
+        assert_eq!(checks.answer(Vec::new()).await.failed, ["slow"]);
+        // Under the default limit of two seconds the same check passes.
+        let unlimited = Checks::new().add("slow", || async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok::<_, String>(())
+        });
+        let answer = unlimited.answer(Vec::new()).await;
+        assert!(answer.ok, "{answer:?}");
     }
 }

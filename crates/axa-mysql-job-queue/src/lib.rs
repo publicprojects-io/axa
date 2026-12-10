@@ -7,7 +7,10 @@
 //!
 //! It needs MySQL 8.4 or later. MariaDB is not supported. Every time is UTC on the
 //! database's clock, whatever the session's `time_zone`. Job names are at most 255
-//! characters, and compared byte for byte.
+//! characters, and compared byte for byte. Tables made by 0.5.0 or earlier compare
+//! with `utf8mb4_bin`, which pads with spaces, until [`UPGRADE_COLLATION`], one of
+//! [`SETUP_STATEMENTS`], moves them, and [`Queue::connect_existing`] refuses them
+//! until then.
 //!
 //! Setup creates two triggers. With binary logging on, as it is by default, MySQL
 //! lets only a role with `SUPER` create one, unless `log_bin_trust_function_creators`
@@ -409,6 +412,53 @@ const SETUP_ACTS: &str = "CREATE TABLE IF NOT EXISTS axa_job_acts (
     CONSTRAINT axa_job_acts_reason CHECK (
         CHAR_LENGTH(reason) BETWEEN 1 AND 200 AND NOT REGEXP_LIKE(reason, '[[:cntrl:]]'))
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_bin";
+/// Converts one table, and its text columns, to `utf8mb4_0900_bin` where
+/// `information_schema` shows it or any of them on another collation, and does nothing
+/// otherwise.
+macro_rules! to_0900_bin {
+    ($table:literal) => {
+        concat!(
+            "SET @axa_queue_collation = IF(
+    (SELECT COUNT(*) FROM information_schema.columns
+        WHERE table_schema = DATABASE() AND table_name = '",
+            $table,
+            "'
+          AND collation_name IS NOT NULL AND collation_name <> 'utf8mb4_0900_bin')
+    + (SELECT COUNT(*) FROM information_schema.tables
+        WHERE table_schema = DATABASE() AND table_name = '",
+            $table,
+            "'
+          AND table_collation <> 'utf8mb4_0900_bin') = 0,
+    'DO 0',
+    'ALTER TABLE ",
+            $table,
+            " CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin');
+PREPARE axa_queue_collation FROM @axa_queue_collation;
+EXECUTE axa_queue_collation;
+DEALLOCATE PREPARE axa_queue_collation"
+        )
+    };
+}
+
+/// Moves tables made by `axa-mysql-job-queue` 0.5.0 or earlier from `utf8mb4_bin` to
+/// `utf8mb4_0900_bin`. `utf8mb4_bin` pads with spaces, so on those tables the unique
+/// keys `invoice` and `invoice ` named one job, and so did two such schedule names.
+/// This converts every text column of `axa_queue`, `axa_schedule`, and
+/// `axa_job_acts`, the generated `unique_slot` included, and so rebuilds their indexes:
+/// a copy of each table, which takes time on a long one. No two rows that were apart
+/// come together, as `utf8mb4_0900_bin` tells more strings apart, never fewer.
+///
+/// It is the eleventh of [`SETUP_STATEMENTS`], so [`Queue::connect`] runs it, and a
+/// migration that runs [`SETUP_STATEMENTS`] again runs it. It is safe to repeat: a
+/// table already converted is left alone. [`Queue::check`], and so
+/// [`Queue::connect_existing`], refuse a table that has not been.
+pub const UPGRADE_COLLATION: &str = concat!(
+    to_0900_bin!("axa_queue"),
+    ";\n",
+    to_0900_bin!("axa_schedule"),
+    ";\n",
+    to_0900_bin!("axa_job_acts")
+);
 /// Refuses an `UPDATE`, whoever sends it.
 const SETUP_ACTS_UPDATE: &str = "CREATE TRIGGER IF NOT EXISTS axa_job_acts_refuse_update
     BEFORE UPDATE ON axa_job_acts FOR EACH ROW
@@ -666,7 +716,7 @@ const READ_COMMITTED: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
 /// [`Queue::connect_existing`]. They need MySQL 8.4 or later, and a role that may
 /// create triggers. Run them as plain SQL, such as with [`sqlx::raw_sql`]: MySQL does
 /// not prepare `CREATE TRIGGER`.
-pub const SETUP_STATEMENTS: [&str; 10] = [
+pub const SETUP_STATEMENTS: [&str; 11] = [
     SETUP,
     SETUP_TENANT,
     SETUP_SAFE_TO_REPEAT,
@@ -675,6 +725,7 @@ pub const SETUP_STATEMENTS: [&str; 10] = [
     SETUP_SCHEDULE,
     SETUP_SCHEDULE_CRON,
     SETUP_ACTS,
+    UPGRADE_COLLATION,
     SETUP_ACTS_UPDATE,
     SETUP_ACTS_DELETE,
 ];
@@ -1804,9 +1855,10 @@ impl Queue {
     /// # Errors
     ///
     /// Fails when the database cannot be reached, a table is missing or out of date,
-    /// or a trigger of `axa_job_acts` is missing or not set to fire always, so a
-    /// service finds out at boot rather than at its first job. There is no way to run
-    /// without the triggers.
+    /// including a text column not yet moved to `utf8mb4_0900_bin` by
+    /// [`UPGRADE_COLLATION`], or a trigger of `axa_job_acts` is missing or not set to
+    /// fire always, so a service finds out at boot rather than at its first job. There
+    /// is no way to run without the triggers.
     pub async fn connect_existing(uri: &str, options: QueueOptions) -> Result<Self> {
         let queue = Self::open(uri, options).await?;
         queue.check().await?;
@@ -1883,6 +1935,23 @@ impl Queue {
         if !unique_index {
             missing.push("axa_queue_unique");
         }
+        // A column left on `utf8mb4_bin` pads with spaces, so two keys would be one.
+        let padded: Vec<String> = sqlx::query_scalar(
+            "SELECT CONCAT(table_name, '.', column_name) FROM information_schema.columns
+            WHERE table_schema = DATABASE()
+              AND table_name IN ('axa_queue', 'axa_schedule', 'axa_job_acts')
+              AND collation_name IS NOT NULL AND collation_name <> 'utf8mb4_0900_bin'
+            ORDER BY table_name, ordinal_position",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let collation = (!padded.is_empty()).then(|| {
+            format!(
+                "utf8mb4_0900_bin on {} (UPGRADE_COLLATION)",
+                padded.join(", ")
+            )
+        });
+        missing.extend(collation.as_deref());
         if missing.is_empty() {
             Ok(())
         } else {
@@ -1953,10 +2022,14 @@ impl Queue {
     }
 
     /// Run at most `jobs` jobs named `name` at once in this process, and at least
-    /// one. Other jobs keep the remaining loops busy.
+    /// one. Other jobs keep the remaining loops busy. A limit above
+    /// [`Semaphore::MAX_PERMITS`], such as `usize::MAX`, is held to it, which no process
+    /// reaches, rather than panicking.
     pub fn limit(&mut self, name: impl Into<String>, jobs: usize) {
-        self.limits
-            .insert(name.into(), Arc::new(Semaphore::new(jobs.max(1))));
+        self.limits.insert(
+            name.into(),
+            Arc::new(Semaphore::new(jobs.clamp(1, Semaphore::MAX_PERMITS))),
+        );
     }
 
     /// Queue a job on every due time of `schedule`.
@@ -2677,11 +2750,12 @@ impl Queue {
         Ok(true)
     }
 
-    /// Run job loops, housekeeping, and schedules until `shutdown` changes to
-    /// `true`. Jobs in progress finish first, so a caller that must stop by a
-    /// time limit drops this future at it, which aborts those jobs and leaves them
-    /// for stale recovery. Housekeeping runs straight away, to recover anything a
-    /// previous process left behind, and then on a timer.
+    /// Run job loops, housekeeping, and schedules until `shutdown` changes to `true`, or
+    /// until every sender of it is dropped, as nothing could then stop them. Neither takes
+    /// a new job, and either ends a wait between rounds. Jobs in progress finish first, so
+    /// a caller that must stop by a time limit drops this future at it, which aborts those
+    /// jobs and leaves them for stale recovery. Housekeeping runs straight away, to recover
+    /// anything a previous process left behind, and then on a timer.
     pub async fn run(self: Arc<Self>, shutdown: watch::Receiver<bool>) {
         let mut loops = Vec::new();
         loops.push(AbortOnDrop(tokio::spawn(every_until(
@@ -2714,7 +2788,7 @@ impl Queue {
             let queue = self.clone();
             let mut shutdown = shutdown.clone();
             loops.push(AbortOnDrop(tokio::spawn(async move {
-                while !*shutdown.borrow() {
+                while !stopping(&shutdown) {
                     let worked = queue.run_one().await.unwrap_or_else(|error| {
                         tracing::error!(%error, "job queue error");
                         false
@@ -2748,13 +2822,19 @@ async fn run_setup(connection: &mut MySqlConnection) -> Result<()> {
     Ok(())
 }
 
-/// Run `round` now and then every `gap`, until `shutdown` is `true`.
+/// Whether a loop should stop: `shutdown` is `true`, or every sender of it is gone, so
+/// nothing can stop the queue any more and `changed` would answer at once on every round.
+fn stopping(shutdown: &watch::Receiver<bool>) -> bool {
+    *shutdown.borrow() || shutdown.has_changed().is_err()
+}
+
+/// Run `round` now and then every `gap`, until `stopping` says to stop.
 async fn every_until<F, Fut>(mut shutdown: watch::Receiver<bool>, gap: Duration, round: F)
 where
     F: Fn() -> Fut,
     Fut: Future<Output = ()>,
 {
-    while !*shutdown.borrow() {
+    while !stopping(&shutdown) {
         round().await;
         tokio::select! {
             () = tokio::time::sleep(gap) => {},
@@ -3305,5 +3385,55 @@ mod tests {
             "{shown}"
         );
         assert!(!shown.contains("secret-password"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn a_limit_is_held_between_one_and_the_most_a_semaphore_allows() {
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .connect_lazy("mysql://axa@127.0.0.1:1/axa")
+            .unwrap();
+        let mut queue = Queue::from_pool(pool, QueueOptions::default()).unwrap();
+        let most = Semaphore::MAX_PERMITS;
+        for (jobs, held) in [
+            (0, 1),
+            (1, 1),
+            (most, most),
+            (most.checked_add(1).unwrap(), most),
+            (usize::MAX, most),
+        ] {
+            queue.limit("A", jobs);
+            assert_eq!(queue.limits["A"].available_permits(), held, "limit {jobs}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_maintenance_loop_stops_when_its_sender_is_gone() {
+        let rounds = std::sync::atomic::AtomicUsize::new(0);
+        let round = || async {
+            rounds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        };
+        // Gone before the loop starts: it takes no round at all.
+        let (stop, shutdown) = watch::channel(false);
+        drop(stop);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            every_until(shutdown, Duration::from_hours(1), round),
+        )
+        .await
+        .expect("the loop stopped before its first round");
+        assert_eq!(rounds.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Gone while the loop waits between rounds, the value still `false`.
+        let (stop, shutdown) = watch::channel(false);
+        let waiting = every_until(shutdown, Duration::from_hours(1), round);
+        tokio::pin!(waiting);
+        let early = tokio::time::timeout(Duration::from_millis(100), waiting.as_mut()).await;
+        assert!(early.is_err(), "the loop waits while its sender lives");
+        assert_eq!(rounds.load(std::sync::atomic::Ordering::SeqCst), 1);
+        drop(stop);
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("the loop stopped instead of waiting out its gap");
+        assert_eq!(rounds.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

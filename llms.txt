@@ -2,7 +2,7 @@
 
 > Accessories library for Axum websites, databases, microservices, and more. A library, not a framework: `main.rs` stays ordinary Axum and
 > calls into this crate, with no lifecycle hooks, route macros, or generated code. sqlx is
-> the preferred way to reach a database. Version 0.26.0, Rust 1.98 or newer.
+> the preferred way to reach a database. Version 0.26.1, Rust 1.98 or newer.
 
 ## Docs
 
@@ -25,7 +25,7 @@
 ### Documentation Hub
 
 - [docs/README](docs/README.md): Documentation index
-- [docs/quickstart/](docs/quickstart/index.md): Hands-on 5-minute tutorial
+- [docs/quickstart/](docs/quickstart/index.md): Hands-on tutorial: build, run, and test a small JSON service, with every listing copied from examples/basic-service
 - [docs/choosing-features/](docs/choosing-features/index.md): Feature selection decision tree
 - [docs/features/](docs/features/index.md): Feature selection guide with decision tree
 - [docs/configuration/](docs/configuration/index.md): Complete configuration reference
@@ -103,6 +103,7 @@
 - [Background jobs and schedules](help/background-jobs/index.md)
 - [Deployment security checklist](help/security-checklist/index.md)
 - [Rotating keys and credentials](help/key-rotation/index.md)
+- [Axa in regulated services](help/regulated-services/index.md): for clinical, hospital, and government services: the controls Axa gives, the requirement ids and tests behind each, hazards for a hazard log, and what stays with the service
 - [Health checks](spec/health/index.md)
 
 ## Modules

@@ -1,70 +1,52 @@
-# Quick Start Guide
+# Quick start
 
-**Axa** is a shared library for web services built with Axum. It provides route tables, middleware, health checks, configuration, logging, and more — all while keeping your `main.rs` as ordinary Rust.
+Axa is a library of accessories for services built with [Axum](https://docs.rs/axum):
+routes, the standard middleware, health probes, settings, logging, and errors. Your
+`main.rs` stays ordinary Axum and calls into it.
 
-This guide gets you from zero to a working Axa service in 5 minutes.
+This guide builds a small JSON service, runs it, and tests it. It takes about ten
+minutes, most of it the first compile. Every Rust listing here is copied from
+[`examples/basic-service`](../../examples/basic-service/README.md), which is built and
+tested on every change, and a test fails if the two differ. If you would rather read
+than type, run that example.
 
----
+## Before you start
 
-## Prerequisites
+- Rust 1.98 or newer. `rustc --version` says which you have, and `rustup update`
+  gets the newest.
+- Some Axum helps, but is not needed to follow along.
 
-- Rust 1.98 or newer (edition 2024)
-- Basic familiarity with Axum
+## 1. Make a project
 
-Check your Rust version:
-```bash
-rustc --version
-```
-
-If you need to update:
-```bash
-rustup update
-```
-
----
-
-## Step 1: Create a New Project
-
-```bash
-cargo new hello-axa --edition 2024
+```sh
+cargo new hello-axa
 cd hello-axa
 ```
 
----
-
-## Step 2: Add Axa to Your Dependencies
-
-Edit `Cargo.toml`:
+Put this in `Cargo.toml`, under the `[package]` table that `cargo new` wrote:
 
 ```toml
-[package]
-name = "hello-axa"
-version = "0.1.0"
-edition = "2024"
-
 [dependencies]
-axa = "0.26.0"
+axa = "0.26.1"
 axum = "0.8"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
 ```
 
-For a service with a PostgreSQL database using sqlx, add the `postgres-sqlx` feature:
-```toml
-[dependencies]
-axa = { version = "0.26.0", features = ["postgres-sqlx"] }
-```
+`tower` is for the test in step 5.
 
-For other databases, use `postgres-seaorm`, `postgres-diesel`, `postgres-toasty`, `mysql-sqlx`, `mysql-seaorm`, `mysql-diesel`, `mysql-toasty`, `sqlite-sqlx`, `sqlite-seaorm`, or `sqlite-diesel`.
+## 2. Write the service
 
----
+Replace `src/main.rs` with the five listings in this step, in order.
 
-## Step 3: Write Your First Handler
-
-Edit `src/main.rs`:
+The imports. `axa::prelude` brings in the route tables, `get` and `post`, `Response`,
+and `format`:
 
 ```rust
+use axa::extract::Path;
 use axa::{
     Environment, Result,
     config::{Config, Defaults},
@@ -72,215 +54,259 @@ use axa::{
     prelude::*,
     server,
 };
+use serde::Serialize;
+```
 
-async fn hello() -> Result<Response> {
-    format::json(serde_json::json!({
-        "message": "Hello from Axa!",
-        "timestamp": chrono::Utc::now().to_rfc3339()
-    }))
+Two handlers. Each returns `axa::Result<Response>`, so a failure becomes a problem
+response with no further code:
+
+```rust
+/// A greeting.
+#[derive(Serialize)]
+struct Greeting {
+    message: String,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    // 1. Load environment and configuration
-    let environment = Environment::from_env();
-    let defaults = Defaults {
-        database: "", // No database for this example
-        ..Defaults::default()
-    };
-    let config = Config::from_env(&environment, &defaults)?;
-    
-    // 2. Initialize logging
-    logger::init("hello_axa", &config.logger);
+async fn hello() -> Result<Response> {
+    format::json(Greeting {
+        message: "Hello from basic-service".to_string(),
+    })
+}
 
-    // 3. Create application context
-    let ctx = AppContext::new(environment, (), config);
-
-    // 4. Define your routes
-    let router = AppRoutes::with_default_routes()
-        .add_route(Routes::new()
-            .prefix("/api")
-            .add("/hello", get(hello)))
-        .into_app(ctx)?;
-
-    // 5. Start the server
-    server::serve(router, &config.server).await
+async fn greet(Path(name): Path<String>) -> Result<Response> {
+    if name.chars().count() > 100 {
+        return axa::error::bad_request("name is too long");
+    }
+    format::json(Greeting {
+        message: format!("Hello, {name}!"),
+    })
 }
 ```
 
----
+The routes. `with_default_routes` adds the three health probes:
 
-## Step 4: Run Your Service
+```rust
+/// The service's routes, with the health routes Axa adds.
+fn routes() -> AppRoutes {
+    AppRoutes::with_default_routes().add_route(
+        Routes::new()
+            .prefix("/api")
+            .add("/hello", get(hello))
+            .add("/greet/{name}", get(greet)),
+    )
+}
+```
 
-```bash
+The settings. They come from the environment, and `Defaults` holds what the service
+chooses when a variable is unset:
+
+```rust
+/// The settings for `environment`. An empty database name means no database.
+fn config(environment: &Environment) -> Result<Config> {
+    let defaults = Defaults {
+        database: "",
+        ..Defaults::default()
+    };
+    Config::from_env(environment, &defaults)
+}
+```
+
+And `main`, which reads the settings, starts the logger, builds the router, and
+serves it. `into_app` puts the standard middleware around the routes:
+
+```rust
+#[tokio::main]
+async fn main() -> Result<()> {
+    let environment = Environment::from_env();
+    let config = config(&environment)?;
+    logger::init("basic_service", &config.logger);
+
+    let server_config = config.server.clone();
+    let ctx = AppContext::new(environment, (), config);
+    let router = routes().into_app(ctx)?;
+    server::serve(router, &server_config).await
+}
+```
+
+`AppContext::new` takes the settings by value, which is why `main` clones the server
+settings first. The `()` is where a database pool goes, in step 7.
+
+## 3. Run it
+
+```sh
 cargo run
 ```
 
-Your service will start on port 1241 (a=1, x=24, a=1).
+The service listens on port 1241, on the loopback address. In another terminal:
 
----
-
-## Step 5: Test It
-
-Open another terminal and test your endpoints:
-
-```bash
-# Your custom route
-curl http://localhost:1241/api/hello
-
-# Built-in health checks
-curl http://localhost:1241/_health/live
-curl http://localhost:1241/_health/ready
-curl http://localhost:1241/_health/startup
+```sh
+curl -i localhost:1241/api/greet/World
 ```
 
-You should see:
+```text
+HTTP/1.1 200 OK
+content-type: application/json
+x-content-type-options: nosniff
+x-frame-options: DENY
+referrer-policy: no-referrer
+x-request-id: 044c989a-610b-410c-a41e-aadec4c5de19
+
+{"message":"Hello, World!"}
+```
+
+The listing leaves out some headers. The security headers and the request id come
+from the standard middleware, and the same id is on every log line for the request.
+
+The health probes are there too. An orchestrator such as Kubernetes asks them whether
+to restart the service or send it traffic:
+
+```sh
+curl localhost:1241/_health/live      # {"ok":true}
+curl localhost:1241/_health/ready     # {"ok":true}
+```
+
+Stop the service with Ctrl-C. It finishes the requests it has before it exits.
+
+## 4. See an error
+
+Ask for a name longer than the handler allows, and for a path that is not mounted:
+
+```sh
+curl localhost:1241/api/greet/$(printf 'a%.0s' $(seq 1 101))
+curl localhost:1241/nope
+```
+
 ```json
-{"message":"Hello from Axa!","timestamp":"2026-11-09T10:00:00Z"}
+{"type":"about:blank","title":"Bad Request","status":400,"detail":"name is too long","code":"bad_request"}
+{"type":"about:blank","title":"Not Found","status":404,"detail":"Resource was not found","code":"not_found"}
 ```
 
----
+Every error is an [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem with a
+stable `code`. The text of a `400` is the text the handler gave. A failure inside the
+service, such as a database error, answers `500` with a generic body, and its detail
+goes to the log only, so an error never shows a caller a query, a path, or a record.
 
-## Step 6: Add Configuration (Optional)
+## 5. Test it without a server
 
-Axa reads configuration from environment variables. Try these:
-
-```bash
-# Change the port
-PORT=8080 cargo run
-
-# Enable compression in development
-HTTP_COMPRESSION=true cargo run
-
-# Set a custom binding address
-BINDING=0.0.0.0 cargo run
-```
-
-See [Configuration](../configuration/index.md) for all available options.
-
----
-
-## Step 7: Add a Database (Optional)
-
-If you added a database feature (e.g., `postgres-sqlx`), you can connect to PostgreSQL:
+Add this to the end of `src/main.rs`. It builds the same router as `main` and sends it
+a request in memory, so the test needs no port and runs in milliseconds:
 
 ```rust
-use axa::db;
-
-#[tokio::main]
-async fn main() -> Result<()> {
-    let environment = Environment::from_env();
-    let defaults = Defaults {
-        database: "hello_axa", // Service name
-        ..Defaults::default()
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
     };
-    let config = Config::from_env(&environment, &defaults)?;
-    logger::init("hello_axa", &config.logger);
+    use tower::ServiceExt;
 
-    // Connect to the database
-    let pool = db::connect(&config.database).await?;
-    
-    // Create context with the pool
-    let ctx = AppContext::new(environment, pool, config);
-
-    // ... rest of your code
-}
-```
-
-In development, Axa will automatically connect to `postgres://postgres:postgres@localhost:5432/hello_axa_development`.
-
----
-
-## Step 8: Add More Routes
-
-```rust
-async fn get_user(Path(user_id): Path<u64>) -> Result<Response> {
-    format::json(serde_json::json!({
-        "user_id": user_id,
-        "name": "Alice"
-    }))
-}
-
-async fn create_user() -> Result<Response> {
-    format::json(serde_json::json!({
-        "id": 1,
-        "name": "New User"
-    }))
-}
-
-// In your router setup:
-let router = AppRoutes::with_default_routes()
-    .add_route(Routes::new()
-        .prefix("/api")
-        .add("/hello", get(hello))
-        .add("/users", get(list_users))
-        .add("/users/{id}", get(get_user))
-        .add("/users", post(create_user)))
-    .into_app(ctx)?;
-```
-
----
-
-## Step 9: Use Error Handling
-
-Axa provides convenient error helpers:
-
-```rust
-use axa::{not_found, bad_request};
-
-async fn get_user(Path(user_id): Path<u64>) -> Result<Response> {
-    if user_id == 0 {
-        return bad_request("User ID cannot be zero");
+    fn app() -> axum::Router {
+        let config = config(&Environment::Test).unwrap();
+        routes()
+            .into_app(AppContext::new(Environment::Test, (), config))
+            .unwrap()
     }
-    
-    if user_id > 100 {
-        return not_found();
+
+    async fn get_path(path: &str) -> (StatusCode, String) {
+        let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let response = app().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
     }
-    
-    format::json(serde_json::json!({"id": user_id, "name": "Alice"}))
-}
+
+    #[tokio::test]
+    async fn greet_says_hello_by_name() {
+        let (status, body) = get_path("/api/greet/World").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, r#"{"message":"Hello, World!"}"#);
+    }
+
+    #[tokio::test]
+    async fn a_name_that_is_too_long_is_a_problem() {
+        let (status, body) = get_path(&format!("/api/greet/{}", "a".repeat(101))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("name is too long"));
+    }
 ```
 
-All errors automatically return RFC 9457 problem details with appropriate HTTP status codes.
+Close the module with a `}` on a line of its own, and run the tests:
 
----
-
-## Step 10: Add Middleware
-
-Axa applies a standard middleware stack automatically. You can customize it:
-
-```rust
-use axa::middleware;
-use axum::Router;
-use tower_http::compression::CompressionLayer;
-
-let router = AppRoutes::with_default_routes()
-    .add_route(Routes::new().prefix("/api").add("/hello", get(hello)))
-    .into_router(ctx.clone())?;
-
-// Add custom middleware before the standard stack
-let router = router.layer(CompressionLayer::new());
-
-// Apply the standard stack last
-let app = middleware::apply(router, &ctx.config.http)?;
+```sh
+cargo test
 ```
 
----
+[`axa-test`](../../crates/axa-test/README.md) has helpers for larger services: a
+database per test, captured logs and mail, and tokens for a test tenant.
 
-## Next Steps
+## 6. Change a setting
 
-You now have a working Axa service! Here's what to explore next:
+Settings are environment variables, so the same build runs everywhere:
 
-- [Choosing Features](../features/index.md) - Which crates to use for your use case
-- [Configuration Guide](../configuration/index.md) - All environment variables and defaults
-- [Examples](../examples/index.md) - Real-world patterns and recipes
-- [Example services](../../examples/README.md) - Standalone services to run: a todo API, a multi-tenant API, webhooks, and file uploads
-- [Full Documentation](../README.md) - Complete feature reference
+```sh
+PORT=8080 cargo run
+LOG_FORMAT=json LOG_LEVEL=info cargo run
+```
 
----
+Now start it as production would:
 
-## Need Help?
+```sh
+APP_ENV=production cargo run
+```
 
-- Check the [specification](../../spec/index.md) for exact behavior
-- Review the [upgrade guide](../../help/upgrading-to-0.20/index.md) if migrating from an older version
-- See [Converting a project from Loco to Axa](../../help/from-loco-into-axa/index.md) if converting from Loco
+Production turns on what development leaves off, such as HSTS and compression, and
+refuses to start with a setting that is unsafe or invalid, such as `*` as a CORS
+origin or a database URL that could cross a network without TLS. The message names
+the setting. [Configuration](../configuration/index.md) lists every variable.
+
+## 7. Add a database
+
+Turn on one database feature, name the database in `Defaults`, and pass the pool
+where `main` passes `()`:
+
+```toml
+axa = { version = "0.26.1", features = ["postgres-sqlx"] }
+```
+
+```rust,ignore
+let defaults = Defaults { database: "hello_axa", ..Defaults::default() };
+// ...
+let pool = axa::db::connect(&config.database).await?;
+let ctx = AppContext::new(environment, pool, config);
+```
+
+`/_health/ready` then asks the database too. In development the URL defaults to
+`postgres://postgres:postgres@localhost:5432/hello_axa_development`, and `DB_URL`
+overrides it. [`examples/todo-api`](../../examples/todo-api/README.md) is a whole
+service with migrations, SQL, and a database test, and
+[Choosing a database and library](../../help/choosing-a-database/index.md) compares
+Postgres, MySQL, SQLite, and SQL Server with sqlx, SeaORM, Diesel, and Toasty.
+
+## Where to go next
+
+- **Start a real service** from the
+  [service template](../../templates/service-template/README.md), which adds CI, a
+  dependency policy, and a dev container.
+- **Run the other examples**: [a todo API](../../examples/todo-api/README.md),
+  [a service many tenants share](../../examples/multi-tenant/README.md),
+  [webhooks](../../examples/webhooks/README.md), and
+  [file uploads](../../examples/file-drop/README.md).
+- **Pick features** with [Choosing features](../choosing-features/index.md), and copy
+  patterns from [Examples and recipes](../examples/index.md).
+- **Before real traffic**, work through the
+  [deployment security checklist](../../help/security-checklist/index.md). A service in
+  a hospital, a clinic, or a public body should also read
+  [Axa in regulated services](../../help/regulated-services/index.md), which says
+  which controls Axa gives you and which stay yours.
+- **Coming from another framework?** There are guides for
+  [Loco](../../help/axa-for-loco-users/index.md),
+  [actix-web](../../help/axa-for-actix-users/index.md),
+  [Rocket](../../help/axa-for-rocket-users/index.md),
+  [Poem](../../help/axa-for-poem-users/index.md), and
+  [Topcoat](../../help/axa-for-topcoat-users/index.md).
+
+The [specification](../../spec/index.md) says exactly what each part does, and
+[docs.rs](https://docs.rs/axa) has the API.

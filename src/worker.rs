@@ -1,4 +1,15 @@
 //! Background jobs.
+//!
+//! # The database type
+//!
+//! [`BackgroundWorker::build`], `perform_later`, `perform_in`, and `perform_later_for`
+//! take an [`AppContext`] with the default database type, [`crate::context::Db`], not an
+//! `AppContext<D>` with an explicitly named pool. A service whose context names another
+//! type can still run jobs: it builds the worker itself and hands it to
+//! `Queue::register`, and enqueues with `Queue::enqueue_job`, `queue::enqueue_on`, or
+//! `queue::job`, none of which take a context. `build` is a required method, so the
+//! worker still implements it against the default type. `queue::warn_if_unserved_for`
+//! takes an `AppContext<D>`.
 
 use std::time::Duration;
 

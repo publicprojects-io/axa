@@ -1778,10 +1778,14 @@ impl Queue {
     }
 
     /// Run at most `jobs` jobs named `name` at once in this process, and at least
-    /// one. Other jobs keep the remaining loops busy.
+    /// one. Other jobs keep the remaining loops busy. A limit above
+    /// [`Semaphore::MAX_PERMITS`], such as `usize::MAX`, is held to it, which no process
+    /// reaches, rather than panicking.
     pub fn limit(&mut self, name: impl Into<String>, jobs: usize) {
-        self.limits
-            .insert(name.into(), Arc::new(Semaphore::new(jobs.max(1))));
+        self.limits.insert(
+            name.into(),
+            Arc::new(Semaphore::new(jobs.clamp(1, Semaphore::MAX_PERMITS))),
+        );
     }
 
     /// Queue a job on every due time of `schedule`.
@@ -2443,11 +2447,12 @@ impl Queue {
         Ok(true)
     }
 
-    /// Run job loops, housekeeping, and schedules until `shutdown` changes to
-    /// `true`. Jobs in progress finish first, so a caller that must stop by a
-    /// time limit drops this future at it, which aborts those jobs and leaves them
-    /// for stale recovery. Housekeeping runs straight away, to recover anything a
-    /// previous process left behind, and then on a timer.
+    /// Run job loops, housekeeping, and schedules until `shutdown` changes to `true`, or
+    /// until every sender of it is dropped, as nothing could then stop them. Neither takes
+    /// a new job, and either ends a wait between rounds. Jobs in progress finish first, so
+    /// a caller that must stop by a time limit drops this future at it, which aborts those
+    /// jobs and leaves them for stale recovery. Housekeeping runs straight away, to recover
+    /// anything a previous process left behind, and then on a timer.
     pub async fn run(self: Arc<Self>, shutdown: watch::Receiver<bool>) {
         let mut loops = Vec::new();
         loops.push(AbortOnDrop(tokio::spawn(every_until(
@@ -2488,7 +2493,7 @@ impl Queue {
             let wake = wake.clone();
             let mut shutdown = shutdown.clone();
             loops.push(AbortOnDrop(tokio::spawn(async move {
-                while !*shutdown.borrow() {
+                while !stopping(&shutdown) {
                     let round = async {
                         queue.run_one().await.unwrap_or_else(|error| {
                             tracing::error!(%error, "job queue error");
@@ -2540,7 +2545,7 @@ async fn listen(
     gap: Duration,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    while !*shutdown.borrow() {
+    while !stopping(&shutdown) {
         match sqlx::postgres::PgListener::connect_with(&pool).await {
             Ok(mut listener) => match listener.listen(NOTIFY_CHANNEL).await {
                 Ok(()) => loop {
@@ -2568,13 +2573,19 @@ async fn listen(
     }
 }
 
-/// Run `round` now and then every `gap`, until `shutdown` is `true`.
+/// Whether a loop should stop: `shutdown` is `true`, or every sender of it is gone, so
+/// nothing can stop the queue any more and `changed` would answer at once on every round.
+fn stopping(shutdown: &watch::Receiver<bool>) -> bool {
+    *shutdown.borrow() || shutdown.has_changed().is_err()
+}
+
+/// Run `round` now and then every `gap`, until `stopping` says to stop.
 async fn every_until<F, Fut>(mut shutdown: watch::Receiver<bool>, gap: Duration, round: F)
 where
     F: Fn() -> Fut,
     Fut: Future<Output = ()>,
 {
-    while !*shutdown.borrow() {
+    while !stopping(&shutdown) {
         round().await;
         tokio::select! {
             () = tokio::time::sleep(gap) => {},
@@ -2597,6 +2608,7 @@ impl<T> Drop for AbortOnDrop<T> {
 #[expect(clippy::string_slice, reason = "RCA-SCOPE-4: tests may slice strings")]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
     #[test]
     fn the_time_to_give_up_is_two_heartbeats_before_the_stale_time() {
@@ -2924,6 +2936,56 @@ mod tests {
         assert!(error.to_string().contains("1 to 200 characters"), "{error}");
     }
 
+    /// WRK-12 on a paused clock: a run whose every heartbeat fails is given up two
+    /// heartbeats before `stale_minutes`, not sooner, and the job is stopped unfinished.
+    /// `a_heartbeat_that_hangs_stops_the_job_before_another_worker_may_take_it` checks
+    /// the same against a real row lock and the real clock.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_that_cannot_report_in_is_given_up_two_heartbeats_before_stale() {
+        // Nothing listens here, so every heartbeat fails or times out.
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://u@127.0.0.1:1/none")
+            .unwrap();
+        let every = Duration::from_secs(1);
+        let options = QueueOptions {
+            heartbeat_interval: every,
+            stale_minutes: 1,
+            ..QueueOptions::default()
+        };
+        let queue = Queue::from_pool(pool, options).unwrap();
+        let claim = Claimed {
+            id: Uuid::nil(),
+            name: "J".to_string(),
+            args: serde_json::Value::Null,
+            attempts: 1,
+            limit: 1,
+            timeout: None,
+            tenant: None,
+        };
+        let finished = Arc::new(AtomicBool::new(false));
+        let job: JobFuture = {
+            let finished = finished.clone();
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(90)).await;
+                finished.store(true, AtomicOrdering::SeqCst);
+                Ok(())
+            })
+        };
+        let started = tokio::time::Instant::now();
+        let outcome = queue.supervise(job, &claim).await;
+        let waited = started.elapsed();
+        let give_up = Duration::from_secs(58);
+        assert!(
+            waited >= give_up && waited <= give_up + every,
+            "given up after {waited:?}"
+        );
+        assert!(
+            matches!(&outcome, Outcome::Lost(why) if why.contains("could not report in for 58s")),
+            "the run was not given up as unheard"
+        );
+        assert!(!finished.load(AtomicOrdering::SeqCst), "the job ran on");
+    }
+
     /// A run whose time cannot be worked out is stopped and given up on, not left to run
     /// with no limit. `check` refuses such options, so the queue is built without it.
     #[tokio::test]
@@ -3145,5 +3207,55 @@ mod tests {
             "{shown}"
         );
         assert!(!shown.contains("secret-password"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn a_limit_is_held_between_one_and_the_most_a_semaphore_allows() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://axa@127.0.0.1:1/axa")
+            .unwrap();
+        let mut queue = Queue::from_pool(pool, QueueOptions::default()).unwrap();
+        let most = Semaphore::MAX_PERMITS;
+        for (jobs, held) in [
+            (0, 1),
+            (1, 1),
+            (most, most),
+            (most.checked_add(1).unwrap(), most),
+            (usize::MAX, most),
+        ] {
+            queue.limit("A", jobs);
+            assert_eq!(queue.limits["A"].available_permits(), held, "limit {jobs}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_maintenance_loop_stops_when_its_sender_is_gone() {
+        let rounds = std::sync::atomic::AtomicUsize::new(0);
+        let round = || async {
+            rounds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        };
+        // Gone before the loop starts: it takes no round at all.
+        let (stop, shutdown) = watch::channel(false);
+        drop(stop);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            every_until(shutdown, Duration::from_hours(1), round),
+        )
+        .await
+        .expect("the loop stopped before its first round");
+        assert_eq!(rounds.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Gone while the loop waits between rounds, the value still `false`.
+        let (stop, shutdown) = watch::channel(false);
+        let waiting = every_until(shutdown, Duration::from_hours(1), round);
+        tokio::pin!(waiting);
+        let early = tokio::time::timeout(Duration::from_millis(100), waiting.as_mut()).await;
+        assert!(early.is_err(), "the loop waits while its sender lives");
+        assert_eq!(rounds.load(std::sync::atomic::Ordering::SeqCst), 1);
+        drop(stop);
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("the loop stopped instead of waiting out its gap");
+        assert_eq!(rounds.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

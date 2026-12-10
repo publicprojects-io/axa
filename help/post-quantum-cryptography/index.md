@@ -67,7 +67,7 @@ openssl s_client -connect example.com:443 -tls1_3 -groups X25519MLKEM768 </dev/n
 This says what the server accepts, not what your client sends. Check clients in the
 server's or proxy's logs.
 
-PostgreSQL 18 does not offer the hybrid until told to. With OpenSSL 3.5 or later:
+PostgreSQL 18 and 19 do not offer the hybrid until told to. With OpenSSL 3.5 or later:
 
 ```
 ssl_groups = 'X25519MLKEM768:X25519:prime256v1'

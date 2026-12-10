@@ -23,8 +23,14 @@ unless you ask us not to. Advisories for published crates go to the
 ## Supported versions
 
 Axa is before 1.0, so fixes go into the newest minor release of each crate, such as
-`axa` 0.24, and are not backported to older ones. Upgrade with the guides in
+`axa` 0.26, and are not backported to older ones. Upgrade with the guides in
 [`help/`](help/).
+
+This is a decision, made on 10 December 2026, and not an oversight: no earlier minor has
+a support window. A service that cannot take a breaking minor at short notice, such as
+one under change control, should plan for that: pin a version, read each release's
+changelog for a `Security` section, and keep an upgrade rehearsed. The question is open
+again when 1.0 is near.
 
 ## Scope
 

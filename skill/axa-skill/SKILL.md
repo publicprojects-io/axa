@@ -30,18 +30,8 @@ Read these rather than guessing at an API:
 | Exact behaviour, and the test proving it | [Specification](https://github.com/publicprojects-io/axa/blob/main/spec/index.md) |
 | What changed between versions | [Changelog](https://github.com/publicprojects-io/axa/blob/main/CHANGELOG.md) |
 | Upgrading to 0.26 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.26/index.md) |
-| Upgrading to 0.25 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.25/index.md) |
-| Upgrading to 0.23 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.23/index.md) |
+| Upgrading from an older version | One guide per version, `help/upgrading-to-0.N/index.md`, in [help](https://github.com/publicprojects-io/axa/tree/main/help) |
 | A service with its own store, not one of Axa's databases | [Guide](https://github.com/publicprojects-io/axa/blob/main/help/a-service-with-its-own-store/index.md) |
-| Upgrading to 0.22 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.22/index.md) |
-| Upgrading to 0.21 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.21/index.md) |
-| Upgrading to 0.20 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.20/index.md) |
-| Upgrading to 0.19 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.19/index.md) |
-| Upgrading to 0.15 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.15/index.md) |
-| Upgrading to 0.14 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.14/index.md) |
-| Upgrading to 0.12 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.12/index.md) |
-| Upgrading to 0.11 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.11/index.md) |
-| Upgrading to 0.3 and later | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.3/index.md) |
 | Leaving Loco | [From Loco into Axa](https://github.com/publicprojects-io/axa/blob/main/help/from-loco-into-axa/index.md) |
 | Leaving Loco but keeping SeaORM | [From Loco SeaORM into axa-postgres-seaorm](https://github.com/publicprojects-io/axa/blob/main/help/from-loco-seaorm-into-axa-seaorm/index.md) |
 | Where the idempotency layer goes | [Guide](https://github.com/publicprojects-io/axa/blob/main/help/idempotency-keys/index.md) |

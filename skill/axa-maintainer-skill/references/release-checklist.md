@@ -53,6 +53,11 @@ cargo publish --dry-run -p axa-environment -p axa-postgres-sqlx -p axa -p ...
 
 ## 4. Publish
 
+[`bin/publish`](../../../bin/publish) does this section and the tag in section 5, and the
+owner runs it by hand: `bin/publish --list` shows the order, and
+`bin/publish --allow-publish-age <commit>` publishes from the commit CI passed on. The
+rest of this section is what it does and why, and how to recover when it stops.
+
 Subcrates publish before `axa`, because it depends on them by version. `axa-postgres-job-queue` is
 one of them, as the `queue` feature needs it. `axa-problem` goes before `axa-idempotency-key`, `axa-paseto-auth`, `axa-request-rate-limit`, and `axa-accepts-version-negotiation`, which
 depend on it. No other subcrate depends on another, so the rest can go in any order.
@@ -95,6 +100,8 @@ git tag -a vX.Y.Z -m "axa X.Y.Z" <commit>
 git push origin vX.Y.Z
 ```
 
+- The pushed tag starts `.github/workflows/release.yml`, which attaches the bill of
+  materials from `bin/sbom` to a GitHub release of that name. Check that it ran.
 - Build a fresh project against the published crates, with `axa = "=X.Y.Z"` and the
   features you changed, and run `cargo check`.
 - Start a new `## [Unreleased]` section in `CHANGELOG.md`.
