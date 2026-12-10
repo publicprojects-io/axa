@@ -1110,3 +1110,43 @@ mod queue_health_tests {
         assert!(startup.ok, "{startup:?}");
     }
 }
+
+// The builder methods, under every feature set: the tests in `tests` need
+// `axa_db = "none"`, and the mutation run in CI uses `--all-features`.
+#[cfg(test)]
+mod builder_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn migrated_waits_while_a_migration_is_pending() {
+        let pending =
+            Checks::new().migrations(|| async { Ok::<_, String>(vec!["0002_add".to_string()]) });
+        let waited = tokio::time::timeout(Duration::from_secs(60), pending.migrated()).await;
+        assert!(
+            waited.is_err(),
+            "migrated() returned with a migration pending"
+        );
+        let done = Checks::new().migrations(|| async { Ok::<_, String>(Vec::new()) });
+        tokio::time::timeout(Duration::from_secs(1), done.migrated())
+            .await
+            .expect("migrated() waits with none pending");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_check_slower_than_its_time_limit_fails() {
+        let checks = Checks::new()
+            .add("slow", || async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Ok::<_, String>(())
+            })
+            .time_limit(Duration::from_millis(50));
+        assert_eq!(checks.answer(Vec::new()).await.failed, ["slow"]);
+        // Under the default limit of two seconds the same check passes.
+        let unlimited = Checks::new().add("slow", || async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok::<_, String>(())
+        });
+        let answer = unlimited.answer(Vec::new()).await;
+        assert!(answer.ok, "{answer:?}");
+    }
+}
