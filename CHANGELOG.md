@@ -18,6 +18,11 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   before the next event of a batch as well as between rounds. With a backlog it finishes
   the publish in progress, gives the rest of the batch back charged nothing, and claims
   no more, where before it published the rest and kept claiming (OBX-17, T-114).
+- `axa::health`: `Checks::add`, `Checks::migrations`, and `Checks::time_limit` now give
+  the probes they affect fresh cached answers, so a configuration built from a shared base
+  no longer reuses the base's readiness or startup success. A router whose migrations are
+  pending answers `503` until its own callback succeeds. Request-time clones of a finished
+  configuration still share their answers (HLT-12, T-117).
 
 ## [0.26.0] - 2026-12-08
 
