@@ -1,7 +1,7 @@
 # Makefile for axa development
 # Provides common commands for building, testing, and development
 
-.PHONY: test-ignored test-databases test-coverage test-benchmarks semver test-fast all build test lint doc clean fmt check ci-minimum-supported-rust-version fuzz bench coverage mutants mutants-diff
+.PHONY: test-ignored test-databases test-coverage test-benchmarks semver sbom test-fast all build test lint doc clean fmt check ci-minimum-supported-rust-version fuzz bench coverage mutants mutants-diff
 
 # Default target
 all: check
@@ -57,6 +57,11 @@ test-databases:
 # `bin/semver BASE` for the same. It cannot see a changed return type.
 semver:
 	bin/semver
+
+# A CycloneDX bill of materials for axa with every feature, in target/sbom
+# (cargo install cargo-cyclonedx --locked). CI makes the same on every change.
+sbom:
+	bin/sbom
 
 # Lint and format
 lint:

@@ -1,0 +1,45 @@
+name: Release
+
+# A version tag is pushed by bin/publish once the crates are on crates.io. This attaches
+# the bill of materials for that commit to a GitHub release of the same name, so that
+# what the published `axa` can bring is on record beside its source.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  sbom:
+    name: bill of materials for the release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      # To create the release and attach the document to it.
+      contents: write
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-cyclonedx
+      - name: Write the bill of materials
+        env:
+          TAG: ${{ github.ref_name }}
+        run: bin/sbom "target/sbom/axa-${TAG#v}.cdx.json"
+      - name: Attach it to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          file="target/sbom/axa-${TAG#v}.cdx.json"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$file" --clobber
+          else
+            gh release create "$TAG" "$file" --verify-tag --title "axa ${TAG#v}" \
+              --notes "The changes are in CHANGELOG.md. The attached file is a CycloneDX bill of materials for axa with every feature on."
+          fi

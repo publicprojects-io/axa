@@ -1,0 +1,125 @@
+#!/bin/sh
+# Publish a release to crates.io: every subcrate, then `axa`, then `axa-test`, and tag
+# it. A published version is there for good: crates.io lets you yank it, not remove it.
+# So this is run by the owner, by hand, after the release pull request is merged and CI
+# has passed on main.
+#
+# What it does, in order:
+#   1. Refuses to run unless the tree is clean, HEAD is main and equal to origin/main,
+#      and HEAD contains RELEASE, the commit CI passed on.
+#   2. Publishes axa-problem, which four subcrates depend on, then every other subcrate
+#      under crates/ by name, one at a time, with --locked. One already on crates.io at
+#      its version is skipped, so the script can be run again after a failure. Any other
+#      error stops it.
+#   3. Dry-runs `axa` and stops if that fails, then publishes `axa`, then `axa-test`,
+#      which waits for the index to have `axa`.
+#   4. Tags RELEASE as v<axa's version>, annotated, and pushes the tag. The tag starts
+#      .github/workflows/release.yml, which attaches the bill of materials.
+#   5. Restores Cargo.lock from git on any exit.
+#
+# The publish age. `axa` depends on subcrates published minutes before it, and
+# `axa-test` on that `axa`. Where Cargo is set to refuse a version newer than a minimum
+# age (global-min-publish-age), those two steps fail with "version is too new". With
+# --allow-publish-age the script sets CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow for
+# those two steps alone, never for a subcrate. Without it, it sets nothing. No subcrate
+# may raise its floor on another subcrate in the same release, or it would need the same.
+#
+# Usage: bin/publish [--list] [--allow-publish-age] RELEASE
+#   --list                print the order and the tag, and publish nothing
+#   --allow-publish-age   let axa and axa-test take dependencies published just now
+#   RELEASE               the full commit id that CI passed on
+set -eu
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P) && cd "$ROOT"
+
+list=0
+allow_age=0
+release=""
+for arg in "$@"; do
+  case "$arg" in
+    --list) list=1 ;;
+    --allow-publish-age) allow_age=1 ;;
+    -*) echo "unknown option: $arg" >&2; exit 2 ;;
+    *) release=$arg ;;
+  esac
+done
+
+# Every directory under crates/ is a crate of that name. axa-test goes last.
+subcrates=$(find crates -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | grep -v -x -e axa-problem -e axa-test | sort)
+order="axa-problem $subcrates"
+version=$(cargo pkgid -p axa | sed 's/.*[#@]//')
+tag="v$version"
+
+if [ "$list" = 1 ]; then
+  for crate in $order axa axa-test; do echo "$crate"; done
+  echo "tag: $tag"
+  exit 0
+fi
+
+if [ -z "$release" ]; then
+  echo "usage: bin/publish [--list] [--allow-publish-age] RELEASE" >&2
+  exit 2
+fi
+release=$(git rev-parse --verify "$release^{commit}")
+
+git fetch -q origin main
+if [ "$(git rev-parse --abbrev-ref HEAD)" != main ] || [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
+  echo "check out main at origin/main first: git checkout main && git pull --ff-only" >&2
+  exit 1
+fi
+if ! git merge-base --is-ancestor "$release" HEAD; then
+  echo "main does not contain the release commit $release: merge the release first" >&2
+  exit 1
+fi
+if [ -n "$(git status --porcelain)" ]; then
+  echo "the working tree is not clean" >&2
+  exit 1
+fi
+if git rev-parse -q --verify "refs/tags/$tag" >/dev/null && [ "$(git rev-parse "$tag^{commit}")" != "$release" ]; then
+  echo "$tag already names another commit: is the version in Cargo.toml the new one?" >&2
+  exit 1
+fi
+
+trap 'git checkout -- Cargo.lock; echo "restored Cargo.lock"' EXIT
+
+# A compiler cache between cargo and rustc can stall a long run of package builds.
+export RUSTC_WRAPPER=""
+
+for crate in $order; do
+  echo "== publish: $crate"
+  if out=$(cargo publish -p "$crate" --locked 2>&1); then
+    echo "$out" | tail -2
+  elif echo "$out" | grep -q 'already exists'; then
+    echo "$crate is already published; skipping"
+  else
+    echo "$out" | tail -20 >&2
+    echo "$crate did not publish; stopping" >&2
+    exit 1
+  fi
+done
+
+if [ "$allow_age" = 1 ]; then
+  export CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow
+fi
+
+echo "== dry run: axa"
+cargo publish --dry-run -p axa
+echo "== publish: axa"
+if ! out=$(cargo publish -p axa 2>&1); then
+  echo "$out" | grep -q 'already exists' || { echo "$out" | tail -20 >&2; exit 1; }
+  echo "axa is already published; skipping"
+fi
+
+echo "== publish: axa-test"
+for try in 1 2 3 4 5 6 7 8 9 10; do
+  if out=$(cargo publish -p axa-test 2>&1) || echo "$out" | grep -q 'already exists'; then
+    git rev-parse -q --verify "refs/tags/$tag" >/dev/null || git tag -a "$tag" -m "axa $version" "$release"
+    git push origin "$tag"
+    echo "== done: axa $version is published and tagged $tag. Check each crate on crates.io."
+    exit 0
+  fi
+  echo "$out" | tail -5
+  echo "axa-test did not go out (attempt $try); the index may not have axa yet; waiting 30 s"
+  sleep 30
+done
+echo "axa-test did not publish after 10 attempts" >&2
+exit 1

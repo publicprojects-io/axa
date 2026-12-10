@@ -29,8 +29,8 @@ building the listings under `docs/` in CI (T-141), so that they cannot go stale 
 1. **A support window** (T-134). A validated system cannot take a breaking minor to get a
    security fix. This is the owner's decision, and a standing cost.
 2. **A bill of materials and a traceable release** (T-132, T-133). Procurement asks for
-   both. The first needs a tool approved, and the second moves the publish script into
-   the repository.
+   both, and both are done: `bin/sbom` with a release workflow, and `bin/publish` in the
+   repository. Publishing from CI and signing tags remain the owner's decisions.
 3. **Capabilities that wait for a consumer** (T-135 to T-138): the API viewer without a
    CDN, a FIPS build, a boot refusal an operator can read, and assurance documents in the
    template.

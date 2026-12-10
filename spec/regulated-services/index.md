@@ -88,12 +88,20 @@ landmark and nothing for a reader whose browser runs no scripts. OAP-10 adds bot
 guides, and none of the security checklist, key rotation, or post-quantum pages. It is
 now ordered as try, learn, adopt, run, upgrade (T-131).
 
+### No bill of materials, and a release script outside the repository
+
+Procurement in health and government increasingly asks for a bill of materials in a
+standard format, and an assessor asks how a published crate relates to the source that
+was reviewed. The owner approved `cargo-cyclonedx` on 10 December 2026. `bin/sbom` writes
+a CycloneDX document for `axa` with every feature, CI makes it on every change, and a
+workflow attaches it to a release when a version tag is pushed (T-132). The publish
+script, which was in the maintainer's own files, is `bin/publish` (T-133).
+
 ## Open, and why each waits
 
 | Gap | Why it matters here | Why it is not done | Task |
 |---|---|---|---|
-| No software bill of materials with a release | Procurement in health and government increasingly asks for one in a standard format | It needs a new tool in CI and a place to publish, which is raised first (P-6) | T-132 |
-| The release is run from a script outside the repository | An assessor asks how a published crate relates to the reviewed source. The steps are in `tasks.md`, and the script that runs them is on the maintainer's machine | Moving it in, and whether crates.io trusted publishing replaces a login, is the owner's decision | T-133 |
+| A release is published from the owner's machine with a login, and its tag is not signed | An assessor asks who could have published a crate, and whether the tag is the owner's | Whether crates.io trusted publishing from CI replaces the login, and whether tags are signed, are the owner's decisions | T-133 |
 | Fixes go into the newest minor only | A validated system cannot take a breaking minor to get a security fix. This is the largest barrier to adoption the review found | A support window is a standing cost, and the owner's to promise | T-134 |
 | The API documentation page loads its viewer from a public CDN | Clinical networks often block it, and a third-party script on a service's origin needs a justification | Serving the viewer from the service means vendoring its files or a new dependency | T-135 |
 | No FIPS 140 build is documented or tested | Some government buyers require a validated module | No consumer has asked, so it waits under P-2 | T-136 |

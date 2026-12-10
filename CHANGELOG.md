@@ -15,6 +15,11 @@ This covers `axa` 0.26.1 and every subcrate, each released for the licence chang
   hospital, or government service: the controls Axa gives with the requirement ids to
   cite, what stays with the service, hazards for a hazard log, and what Axa does not do.
   It claims no compliance (T-127).
+- A CycloneDX bill of materials for `axa` with every feature: `bin/sbom` writes it, CI
+  makes it on every change, and a release carries it from this version on. The service
+  template's CI makes one for the service (T-132).
+- `bin/publish` is the release script, in the repository: subcrates, then `axa`, then
+  `axa-test`, then the tag, from the commit CI passed on (T-133).
 - `axa-openapi-docs`: the Swagger UI page holds the viewer in a `main` landmark, and
   tells a reader whose browser runs no scripts where the OpenAPI document is (OAP-10,
   T-130).

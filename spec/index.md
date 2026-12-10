@@ -1256,7 +1256,13 @@ cargo audit
 cargo deny --all-features check advisories bans licenses sources
 zizmor --offline .github
 gitleaks detect --source . --redact --no-banner
+bin/sbom
 ```
+
+`bin/sbom` writes a CycloneDX bill of materials for `axa` with every feature on, from
+`Cargo.lock`, and fails if it names fewer than 100 packages. CI keeps it with the run,
+and `.github/workflows/release.yml` attaches the one for a version tag to a GitHub
+release of that name.
 
 
 Subcrates publish before `axa`, because it depends on them by version.
@@ -1289,15 +1295,25 @@ The checks and their acceptance criteria are in
 A version breaks when a public struct gains a field, because services build these
 by hand. Publish only from a commit where everything above has passed.
 
+[`bin/publish`](../bin/publish) is the release, so that the steps which made a published
+crate can be read beside its source. Given the commit CI passed on, it refuses to run
+unless `main` is clean, equal to `origin/main`, and contains that commit. It publishes
+`axa-problem`, then every other subcrate, then `axa`, then `axa-test`, skipping what is
+already published, and tags the commit `v` and `axa`'s version. `bin/publish --list`
+prints the order and publishes nothing. The owner runs it, by hand. Where Cargo holds
+back versions newer than a minimum age, `--allow-publish-age` lifts that for `axa` and
+`axa-test` alone, which depend on crates published minutes earlier, and for no subcrate.
+The pushed tag starts the workflow that attaches the bill of materials.
+
 ## 6. Decided, not yet built
 
 None.
 
 ## 7. Open questions
 
-- **Regulated services.** Whether to publish a bill of materials, promise a support
-  window for an earlier minor, serve the API viewer without a CDN, and document a FIPS
-  build. See the [review](regulated-services/index.md#open-and-why-each-waits).
+- **Regulated services.** Whether to promise a support window for an earlier minor,
+  publish from CI with signed tags, serve the API viewer without a CDN, and document a
+  FIPS build. See the [review](regulated-services/index.md#open-and-why-each-waits).
 - **Multi-tenancy.** TN-1 to TN-11 shipped in 0.13 and 0.14 (T-43 to T-53).
   Two questions remain about consuming Keycloak organization claims and detecting
   statement-mode pooling. See the [tenancy study](tenancy/index.md#open-questions).

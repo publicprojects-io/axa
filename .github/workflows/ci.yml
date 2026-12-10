@@ -770,9 +770,18 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
-          tool: cargo-audit,cargo-deny
+          tool: cargo-audit,cargo-deny,cargo-cyclonedx
       - run: cargo audit
       - run: cargo deny --all-features check advisories bans licenses sources
+      # The same document that .github/workflows/release.yml attaches to a release, so
+      # that a change which stops it being made fails here and not on the tag.
+      - name: Bill of materials
+        run: bin/sbom
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: axa-sbom
+          path: target/sbom/axa.cdx.json
+          if-no-files-found: error
 
   workflows:
     name: workflow audit (zizmor)

@@ -1,0 +1,42 @@
+#!/bin/sh
+# Write a software bill of materials for `axa` with every feature on: each crate a
+# service could come to depend on through it, with its version, licence, and checksum,
+# as a CycloneDX 1.5 JSON document read from Cargo.lock.
+#
+# It covers the host target and leaves out dev-dependencies. A service's own bill of
+# materials, made the same way in the service, is the one that says what it ships: this
+# one says what `axa` can bring.
+#
+# Usage: bin/sbom [OUTPUT]
+#   OUTPUT   where to write it; target/sbom/axa.cdx.json by default
+#
+# Needs cargo-cyclonedx: cargo install cargo-cyclonedx --locked
+set -euf
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P) && cd "$ROOT"
+
+out=${1:-target/sbom/axa.cdx.json}
+name=axa-sbom-$$
+
+# cargo-cyclonedx writes beside each manifest of the workspace, so the root's document
+# is moved to where it was asked for and the subcrates' own are removed.
+cleanup() {
+  rm -f "$ROOT/$name.json"
+  find "$ROOT/crates" -maxdepth 2 -name "$name.json" -exec rm -f {} +
+}
+trap cleanup EXIT
+
+cargo cyclonedx --format json --spec-version 1.5 --all-features --override-filename "$name" --quiet
+
+if [ ! -s "$name.json" ]; then
+  echo "cargo cyclonedx wrote no document for axa" >&2
+  exit 1
+fi
+# A document with no components would pass for one, so count them.
+count=$(grep -c '"purl"' "$name.json" || true)
+if [ "$count" -lt 100 ]; then
+  echo "the document names only $count packages, so it is not axa with every feature" >&2
+  exit 1
+fi
+mkdir -p "$(dirname -- "$out")"
+mv "$name.json" "$out"
+echo "$out: $count packages"
