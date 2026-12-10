@@ -305,7 +305,7 @@ jobs:
       RUSTUP_TOOLCHAIN: "1.98"
     services:
       postgres:
-        image: postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5
+        image: postgres:19-alpine@sha256:5486f5ec5895b1865a92723024e364ed90d09f3def5380251a0523df50608baa
         env:
           POSTGRES_USER: axa
           POSTGRES_PASSWORD: axa
@@ -343,7 +343,7 @@ jobs:
       RUSTUP_TOOLCHAIN: "1.98"
     services:
       postgres:
-        image: postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5
+        image: postgres:19-alpine@sha256:5486f5ec5895b1865a92723024e364ed90d09f3def5380251a0523df50608baa
         env:
           POSTGRES_USER: axa
           POSTGRES_PASSWORD: axa
@@ -381,7 +381,7 @@ jobs:
       RUSTUP_TOOLCHAIN: "1.98"
     services:
       postgres:
-        image: postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5
+        image: postgres:19-alpine@sha256:5486f5ec5895b1865a92723024e364ed90d09f3def5380251a0523df50608baa
         env:
           POSTGRES_USER: axa
           POSTGRES_PASSWORD: axa
@@ -652,7 +652,7 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target-examples
     services:
       postgres:
-        image: postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5
+        image: postgres:19-alpine@sha256:5486f5ec5895b1865a92723024e364ed90d09f3def5380251a0523df50608baa
         env:
           POSTGRES_USER: axa
           POSTGRES_PASSWORD: axa
