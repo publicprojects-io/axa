@@ -5,6 +5,18 @@ change carries the spec edit, the code edit, and the test. **Effort** is S, M, o
 dependency** names a crate to raise first (P-6). **Sources** are the studies in
 [`spec/compare/`](spec/compare/index.md) that point to it.
 
+## Release 0.26.1, 10 December 2026
+
+PR #61 (branch `update-2026-12-10`) holds the 0.26.1 release: fixes T-112 to T-118, T-119 and T-120, the CC-BY-SA-4.0 licence, Postgres 19, and every crate's version. It includes PR #58. On its last run, 20 CI jobs passed. Only `supply chain`, and the `check` gate after it, failed, on the `lettre` advisories in T-121. The owner chose to wait for the 2-day minimum publish age rather than take an exception. Do the tasks in order.
+
+| Id | Status | Priority | Effort | Work and acceptance criteria |
+|---|---|---|---|---|
+| T-121 | Open, from about 14:10 UTC 11 December 2026 | Release blocker | S | **Take `lettre` 0.11.26** (published 9 December at 14:09 UTC) for RUSTSEC-2026-0665 to 0669: path traversal in `FileTransport::read`, SMTP command injection, header-name injection, quadratic line-ending conversion, and predictable MIME boundaries on wasm. `axa-mail` uses `AsyncFileTransport` and re-exports `lettre`'s message types, so its users are exposed. Raise [`axa-mail`](crates/axa-mail/Cargo.toml) to `lettre = "0.11.26"`, run `cargo update -p lettre`, and add a `### Security` entry to the 0.26.1 changelog. `cargo audit` and `cargo deny --all-features check advisories bans licenses sources` must pass. |
+| T-122 | Open, from about 22:30 UTC 10 December 2026 | High | S | **Leave the yanked `serde` 1.0.229.** Once 1.0.230 (published 8 December at 22:29 UTC) passes the publish age, run a full `cargo update`, which also unblocks `axum_session`'s `serde ^1.0.229`. Then `make test-fast` must pass, and `cargo audit` must report no yanked crate. In the same step, consider `mssql` 4 and `authentication-verifier` 0.10, both too new on 10 December. They are major versions, so each needs its own change and its own test run (`SUITE=sqlserver` for `mssql`). |
+| T-123 | Open, after T-121 and T-122 | Release blocker | S | **Finish PR #61.** Push T-121 and T-122, and wait for every CI job to pass. Then set `RELEASE` in `publish-axa-0.26.1.sh` (in the maintainer's Claude memory `scripts/`) to the new head. The owner merges #61 (`gh pr merge 61 --merge --delete-branch`), which also lands #58. |
+| T-124 | Open, after T-123 | Release blocker | S | **Publish.** The owner runs `publish-axa-0.26.1.sh` from an up-to-date `main`. It publishes `axa-problem`, then the other 37 subcrates, then `axa` 0.26.1 and `axa-test` 0.17.1, and tags `v0.26.1`. Only the `axa` and `axa-test` steps use the publish-age override, which the owner approved on 6 December. If a crates.io login is missing or fails, stop and report. Afterwards, check each version on crates.io. From about two days later, run a fresh-project check against `axa = "=0.26.1"` and move the local service-template lock. |
+| T-125 | Open | Low | S | **Old local Postgres 18 data.** `podman-compose.yml` now mounts `postgres_19_data`. The volume `postgres_data` still holds the Postgres 18 cluster: move it with `pg_upgrade`, or delete it with `podman volume rm` once nothing in it is needed. |
+
 ## Post-quantum cryptography, 4 December 2026
 
 From [the guidance](spec/post-quantum-cryptography/index.md). T-95 shipped in 0.25.0. What it covers is in [the guide](help/post-quantum-cryptography/index.md).
@@ -41,7 +53,7 @@ From `docs/audits/codex-2026-12-03.md`, which this section replaces. The review 
 
 Follow-up fixes from the Codex audit of 0.25.0 (`docs/audits/codex/2026-12-07.md`, at `244d8d1`), its test-speed study (`docs/audits/codex/testing.md`), and the 0.25.0 verification pass. Both files were removed on 10 December 2026: the audit's six findings are T-102 to T-105, T-107 and T-109, and the study's semver shards, SQLite barrier rounds and summary-only coverage are done. Its two unshipped suggestions are T-119 and T-120.
 
-**Pending merge (10 December 2026).** Post-release PR #58 (branch `post-release-0.26.0`, `9cc2d1c`) passed every CI job (run `48405918715`). It enables [`bin/semver`](bin/semver) for `axa-sqlite-sqlx`, `axa-sqlite-seaorm`, `axa-sqlite-diesel` 0.1.0 and `axa`'s `sqlite-*` features. The owner merges it: `gh pr merge 58 --merge --delete-branch`.
+**PR #58 (10 December 2026).** Post-release PR #58 (`9cc2d1c`, which enables [`bin/semver`](bin/semver) for the SQLite crates) passed CI. PR #61 includes it, so merging #61 lands both: see T-123.
 
 **Shipped in `v0.26.0` (`9c8831d`, 9 December 2026).** Code, [`spec/index.md`](spec/index.md), unit, integration, doctest, and coverage baseline updates for T-60, T-81, T-91, T-92, and T-102 to T-111 (plus Dependabot updates for `croner` 5, `jsonschema` 0.63, and `taiki-e/install-action` v2.90.11, raising `serde_json = "1.0.157"` and `sqlx = "0.9.1"`) are merged, tagged `v0.26.0`, and published to crates.io across all 25 updated crates (including the initial `0.1.0` releases of `axa-sqlite-sqlx`, `axa-sqlite-seaorm`, and `axa-sqlite-diesel`, plus `axa`'s `sqlite-*` features, now checked by [`bin/semver`](bin/semver)). Remaining open work: T-98 (real external server hybrid TLS checks), T-99 (yearly post-quantum review), retiring `RUSTSEC-2026-0620` once upstream `ed25519-dalek` / `curve25519-dalek` releases land, and P-2 consumer-gated items (`deployment id`, `security.txt`, sweep `run_once`, fan-out outbox sink, `jiff` timestamps for `sqlx`, `ring` backend for `jsonwebtoken` 10, and tamper-evident audit log).
 
