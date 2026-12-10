@@ -19,7 +19,7 @@ redis = ["dep:redis", "dep:rustls", "dep:thiserror", "dep:hmac", "dep:sha2"]
 post-quantum-cryptography = ["rustls?/prefer-post-quantum"]
 
 [dependencies]
-axa-problem = { version = "0.2.2", path = "../axa-problem" }
+axa-problem = { version = "0.2.1", path = "../axa-problem" }
 axum = "0.8"
 serde_json = "1.0.157"
 tracing = "0.1"

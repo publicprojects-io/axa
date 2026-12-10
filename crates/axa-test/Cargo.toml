@@ -53,7 +53,7 @@ serde_json = "1.0.157"
 sha2 = { version = "0.11", optional = true }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json"] }
-axa-postgres-sqlx = { version = "0.2.3", path = "../axa-postgres-sqlx", optional = true }
+axa-postgres-sqlx = { version = "0.2.2", path = "../axa-postgres-sqlx", optional = true }
 tokio = { version = "1", features = ["rt"], optional = true }
 
 [dev-dependencies]
