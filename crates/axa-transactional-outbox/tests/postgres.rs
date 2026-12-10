@@ -3495,6 +3495,62 @@ async fn a_relay_stops_while_waiting_for_work() {
     relay.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_relay_with_a_backlog_stops_when_its_sender_goes() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(OutboxOptions {
+        poll_interval: Duration::from_hours(1),
+        ..quick()
+    })
+    .await;
+    let mut events = Vec::new();
+    for number in 0_i32..5_i32 {
+        events.push(add(&pool, &number.to_string()).await);
+    }
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let published = Arc::new(AtomicUsize::new(0));
+    let (told, held, counted) = (started.clone(), release.clone(), published.clone());
+    let (stop, stopped) = watch::channel(false);
+    let task = tokio::spawn(outbox.clone().run(
+        decide::deliver_all,
+        move |_| {
+            let (told, held, counted) = (told.clone(), held.clone(), counted.clone());
+            async move {
+                if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                    told.notify_one();
+                    held.notified().await;
+                }
+                Ok(())
+            }
+        },
+        record::nothing,
+        stopped,
+    ));
+    tokio::time::timeout(DEADLINE, started.notified())
+        .await
+        .expect("the first publish never started");
+    drop(stop);
+    release.notify_one();
+    tokio::time::timeout(DEADLINE, task)
+        .await
+        .expect("relaying on with no sender")
+        .unwrap();
+    assert_eq!(published.load(Ordering::SeqCst), 1);
+    assert_eq!(outcomes(&pool, &events[0]).await, ["claimed", "delivered"]);
+    for event in &events[1..] {
+        // Given back uncharged, and never claimed again.
+        assert_eq!(outcomes(&pool, event).await, ["claimed", "returned"]);
+        assert_eq!(
+            latest(&pool, event).await,
+            Some(("returned".to_string(), None))
+        );
+    }
+    assert_eq!(outbox.stats().await.unwrap().pending, 4);
+    assert_eq!(count(&pool, "axa_outbox_leases").await, 0);
+}
+
 #[tokio::test]
 #[ignore = "needs AXA_TEST_DB_URL"]
 async fn a_relay_nobody_can_stop_stops() {

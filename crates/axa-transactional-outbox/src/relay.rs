@@ -227,6 +227,12 @@ fn pause(base: Duration, pauses: &mut i32) -> Option<Duration> {
 
 /// The instant of a relay's first heartbeat, `every` from `now`. `None` when that does
 /// not fit an `Instant`, which cannot be waited for (ARI-6).
+/// Whether a relay should stop: it was told to, or no sender is left to tell it (OBX-17).
+/// With no sender, nothing could ever stop it, so it stops rather than relay on alone.
+fn stopping(shutdown: &watch::Receiver<bool>) -> bool {
+    *shutdown.borrow() || shutdown.has_changed().is_err()
+}
+
 fn first_beat(now: Instant, every: Duration) -> Option<Instant> {
     now.checked_add(every)
 }
@@ -1036,7 +1042,9 @@ impl Outbox {
     /// recovered, and the rest of the batch goes back.
     ///
     /// On shutdown a publish in progress finishes, within
-    /// [`OutboxOptions::publish_timeout`], and the rest of the batch goes back. Run
+    /// [`OutboxOptions::publish_timeout`], and the rest of the batch goes back. Dropping
+    /// every sender of `shutdown` counts as shutdown, before each event as well as
+    /// between rounds. Run
     /// more than one by connecting more than once, or from more than one process.
     ///
     /// The decision and the record are required, as there is no form of `run` without
@@ -1067,7 +1075,7 @@ impl Outbox {
     {
         let publish = Arc::new(publish);
         let mut pauses: i32 = 0;
-        while !*shutdown.borrow() {
+        while !stopping(&shutdown) {
             let wait = match self.round(&decide, &publish, &record, &shutdown).await {
                 Ok(Round::Worked) => {
                     pauses = 0_i32;
@@ -1152,7 +1160,7 @@ impl Outbox {
             let Some((_, rest)) = held.split_first() else {
                 break;
             };
-            if *shutdown.borrow() {
+            if stopping(shutdown) {
                 self.hand_back(held, None, Duration::ZERO).await?;
                 break;
             }

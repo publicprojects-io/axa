@@ -14,6 +14,10 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `axa-postgres-job-queue`, `axa-mysql-job-queue`, `axa-sqlite-job-queue`: `Queue::limit`
   holds a limit to between one and `Semaphore::MAX_PERMITS`, so `usize::MAX` no longer
   panics at registration (WRK-2, T-118).
+- `axa-transactional-outbox`: a relay whose every shutdown sender is dropped now stops
+  before the next event of a batch as well as between rounds. With a backlog it finishes
+  the publish in progress, gives the rest of the batch back charged nothing, and claims
+  no more, where before it published the rest and kept claiming (OBX-17, T-114).
 
 ## [0.26.0] - 2026-12-08
 
