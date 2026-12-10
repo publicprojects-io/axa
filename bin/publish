@@ -7,26 +7,31 @@
 # What it does, in order:
 #   1. Refuses to run unless the tree is clean, HEAD is main and equal to origin/main,
 #      and HEAD contains RELEASE, the commit CI passed on.
-#   2. Publishes axa-problem, which four subcrates depend on, then every other subcrate
+#   2. Publishes axa-problem, which five subcrates depend on, then every other subcrate
 #      under crates/ by name, one at a time, with --locked. One already on crates.io at
-#      its version is skipped, so the script can be run again after a failure. Any other
-#      error stops it.
+#      its version is skipped, so the script can be run again after a failure. When
+#      crates.io answers 429 (it limits how many versions of existing crates an account
+#      publishes in a row, and a release of every crate passes that), the script waits
+#      and tries that crate again. Any other error stops it.
 #   3. Dry-runs `axa` and stops if that fails, then publishes `axa`, then `axa-test`,
 #      which waits for the index to have `axa`.
 #   4. Tags RELEASE as v<axa's version>, annotated, and pushes the tag. The tag starts
 #      .github/workflows/release.yml, which attaches the bill of materials.
 #   5. Restores Cargo.lock from git on any exit.
 #
-# The publish age. `axa` depends on subcrates published minutes before it, and
-# `axa-test` on that `axa`. Where Cargo is set to refuse a version newer than a minimum
-# age (global-min-publish-age), those two steps fail with "version is too new". With
+# The publish age. `axa` depends on subcrates published minutes before it, `axa-test`
+# on that `axa`, and five subcrates on axa-problem. Where Cargo is set to refuse a
+# version newer than a minimum age (global-min-publish-age), those steps fail with
+# "version is too new" whenever the sibling they ask for is younger than that age. With
 # --allow-publish-age the script sets CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow for
-# those two steps alone, never for a subcrate. Without it, it sets nothing. No subcrate
-# may raise its floor on another subcrate in the same release, or it would need the same.
+# the whole run. Without it, it sets nothing. The subcrates are published with --locked,
+# so Cargo.lock still decides every third-party version. (In the 0.26.1 release the
+# override covered axa and axa-test alone, and the run stopped at the second subcrate:
+# the axa-problem version it asked for was 33 hours old.)
 #
 # Usage: bin/publish [--list] [--allow-publish-age] RELEASE
 #   --list                print the order and the tag, and publish nothing
-#   --allow-publish-age   let axa and axa-test take dependencies published just now
+#   --allow-publish-age   let a crate take a sibling crate published under the minimum age
 #   RELEASE               the full commit id that CI passed on
 set -eu
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P) && cd "$ROOT"
@@ -84,22 +89,31 @@ trap 'git checkout -- Cargo.lock; echo "restored Cargo.lock"' EXIT
 # A compiler cache between cargo and rustc can stall a long run of package builds.
 export RUSTC_WRAPPER=""
 
-for crate in $order; do
-  echo "== publish: $crate"
-  if out=$(cargo publish -p "$crate" --locked 2>&1); then
-    echo "$out" | tail -2
-  elif echo "$out" | grep -q 'already exists'; then
-    echo "$crate is already published; skipping"
-  else
-    echo "$out" | tail -20 >&2
-    echo "$crate did not publish; stopping" >&2
-    exit 1
-  fi
-done
-
 if [ "$allow_age" = 1 ]; then
   export CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow
 fi
+
+for crate in $order; do
+  echo "== publish: $crate"
+  try=1
+  while :; do
+    if out=$(cargo publish -p "$crate" --locked 2>&1); then
+      echo "$out" | tail -2
+      break
+    elif echo "$out" | grep -q 'already exists'; then
+      echo "$crate is already published; skipping"
+      break
+    elif echo "$out" | grep -q '429 Too Many Requests' && [ "$try" -lt 10 ]; then
+      echo "crates.io asked for a pause (attempt $try); waiting 70 s"
+      try=$((try + 1))
+      sleep 70
+    else
+      echo "$out" | tail -20 >&2
+      echo "$crate did not publish; stopping" >&2
+      exit 1
+    fi
+  done
+done
 
 echo "== dry run: axa"
 cargo publish --dry-run -p axa
