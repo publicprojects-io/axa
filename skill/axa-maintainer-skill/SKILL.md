@@ -154,7 +154,7 @@ reach a copy, so check both ways, including `axa-paseto-auth`, which shares its 
 ## Make targets, workspace and roadmap
 
 The repository is a Cargo workspace (`members = ["crates/*"]`, 39 `axa-*` crates plus the
-root `axa` crate; current version 0.26.0). `make check` runs fmt, lint, test and doc;
+root `axa` crate; current version 0.26.1). `make check` runs fmt, lint, test and doc;
 `make test-fast` uses nextest; `make test-ignored` (via [`bin/test-ignored`](../../bin/test-ignored),
 taking `SUITE=<name>`) and `make test-databases` run the `#[ignore]` suites against
 podman-composed services (`podman-compose.yml`, never Docker Desktop); `make semver` (via

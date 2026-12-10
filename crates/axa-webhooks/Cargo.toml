@@ -1,6 +1,6 @@
 [package]
 name = "axa-webhooks"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 rust-version.workspace = true
 authors = ["Joel Parker Henderson <joel@joelparkerhenderson.com>"]
@@ -12,7 +12,7 @@ keywords = ["axum", "webhooks", "hmac", "ed25519", "signature"]
 categories = ["web-programming::http-server", "cryptography"]
 
 [dependencies]
-axa-problem = { version = "0.2.1", path = "../axa-problem" }
+axa-problem = { version = "0.2.2", path = "../axa-problem" }
 axum = "0.8"
 base64 = "0.23"
 ed25519-dalek = "3.0"

@@ -5,11 +5,19 @@ This document outlines the planned development path for axa. See
 
 ---
 
-## Current Version: 0.26.0
+## Current Version: 0.26.1
 
 ---
 
 ## Recently Completed
+
+### Version 0.26.1
+- Codex audit fixes (`T-112` to `T-118`): queues and the outbox relay stop when their
+  shutdown sender is dropped (`WRK-46`, `OBX-17`), `Queue::limit` is clamped (`WRK-2`),
+  upgraded MySQL and SQLite queue schemas migrate (`MYQ-5`, `SQJ-2`), and health
+  configurations keep their own cached answers (`HLT-12`)
+- CC-BY-SA-4.0 replaces CC-BY-NC-SA-4.0 in every crate's licence; Postgres 19 in CI and
+  compose
 
 ### Version 0.26.0
 - First crates.io releases of `axa-sqlite-sqlx`, `axa-sqlite-seaorm`, and
