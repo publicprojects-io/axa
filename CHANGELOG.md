@@ -43,7 +43,8 @@ This covers `axa` 0.26.1 and every subcrate, each released for the licence chang
   mounts a new `postgres_19_data` volume and leaves `postgres_data` for `pg_upgrade` or
   removal. Postgres 19.0 still defaults `ssl_groups` to `X25519:prime256v1`, so it
   offers the hybrid key exchange only once set (SRV-23).
-- Dependencies: `axa-test` takes `jsonschema` 0.65.
+- Dependencies: `axa-test` takes `jsonschema` 0.65. The lockfile takes `serde` 1.0.230
+  in place of 1.0.229, which was yanked (T-122).
 
 - Docs: the rustdoc of `axa::boot`, `axa::worker`, `axa::task`, and `axa-test`, and the
   [Choosing a database](help/choosing-a-database/index.md) guide, now say which APIs take
