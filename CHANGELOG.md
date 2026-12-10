@@ -5,6 +5,13 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- Docs: the rustdoc of `axa::boot`, `axa::worker`, `axa::task`, and `axa-test`, and the
+  [Choosing a database](help/choosing-a-database/index.md) guide, now say which APIs take
+  an explicitly named `AppContext<D>` and which take only the default database type,
+  with a workaround for each. No signature changed (T-115).
+
 ### Fixed
 
 - `axa-postgres-job-queue`, `axa-mysql-job-queue`, `axa-sqlite-job-queue`: a queue whose

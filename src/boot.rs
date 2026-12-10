@@ -1,4 +1,16 @@
 //! What a service exposes so tests can boot it.
+//!
+//! # The database type
+//!
+//! [`BootResult<D>`](BootResult) can carry an [`AppContext<D>`] with an explicitly named
+//! pool type `D`, but [`TestApp::boot_test`] and [`TestApp::boot_test_with`] return
+//! `BootResult` with the default type, [`crate::context::Db`], and so do `axa-test`'s
+//! `boot_test`, `boot_test_with`, `request`, and `request_with`. With more than one
+//! database feature on, that default is the first in Postgres, MySQL, SQLite order, so a
+//! service whose pool is not the default cannot boot through [`TestApp`]. It builds its
+//! own `AppContext<D>`, its router with `AppRoutes::<D>::with_default_routes_for`, and an
+//! `axum_test::TestServer` for it. The help guide "Choosing a database and library" lists
+//! which APIs take an explicit type.
 
 use std::future::Future;
 
