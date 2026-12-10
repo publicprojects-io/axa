@@ -2,7 +2,9 @@
 
 What to check before a service built on Axa takes real traffic. Axa refuses some
 mistakes in production; the rest are the service's to get right. This list is not a
-claim that a service passing it is secure.
+claim that a service passing it is secure. A service that an assessor will read, in a
+hospital or a public body, should read [Axa in regulated services](../regulated-services/index.md)
+too.
 
 ## What production refuses by itself
 

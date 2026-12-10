@@ -8,6 +8,8 @@ Each requirement below has an id and names the test that proves it. A
 requirement with no test is marked **unverified**, and that is a gap to close.
 
 The licence options and the SPDX expression are in [Licenses](licenses/index.md).
+What a service in a hospital, a clinic, or a public body needs from Axa, and what is
+still open, is in [Regulated services](regulated-services/index.md).
 
 ## 1. Purpose
 
@@ -521,6 +523,7 @@ still on Axa 0.8 or earlier, and are not published again. `axa` 0.9 has no
 | OAP-7 | `axa-openapi-docs` | A path kept out on purpose, and a path item's other members, are not reported. | `a_path_kept_out_on_purpose_is_not_reported`, `a_path_items_other_members_are_not_operations` |
 | OAP-8 | `axa-openapi-docs` | `dangling_refs` reports a local `$ref` to nothing, and leaves references to other files alone. | `a_reference_that_resolves_is_not_reported`, `a_reference_to_nothing_is_reported_wherever_it_is`, `a_reference_to_another_file_is_left_alone` |
 | OAP-9 | `axa-openapi-docs` | The Swagger UI page sets its own `content-security-policy`, so the production default does not blank it. | `the_page_sets_a_policy_that_lets_it_load` |
+| OAP-10 | `axa-openapi-docs` | The page names its language and its title, holds the viewer in a `main` landmark, and tells a reader whose browser runs no scripts where the document is. That is a link only for a path on this host or an `http` or `https` URL, and escaped text otherwise. | `the_page_has_a_language_a_landmark_and_a_way_in_without_scripts`, `only_a_path_or_a_web_url_becomes_a_link` |
 | SOR-1 | `axa-postgres-seaorm` | Pool settings reach `SeaORM`. | `pool_settings_reach_the_options` |
 | SOR-2 | `axa-postgres-seaorm` | `query::condition()` builds the same conditions as Loco's, all of which must hold. | `eq_and_ne_compare_values`, `several_conditions_must_all_hold` |
 | SOR-3 | `axa` | With `sea-orm`, validation failures become a `DbErr` with Loco's compact JSON text, so snapshots do not change. | `the_database_error_is_compact_json` |
@@ -1232,7 +1235,12 @@ AXA_TEST_DB_URL=postgres://... AXA_TEST_REDIS_URL=redis://... cargo test -p axa-
 A job of its own builds and tests the examples and the service template, which are
 standalone packages the workspace does not hold. The template builds against this
 repository's `axa`, not the published one. The multi-tenant test runs as a role that is
-not a superuser, so that row-level security applies to it:
+not a superuser, so that row-level security applies to it. Every Rust listing in the
+[quick start](../docs/quickstart/index.md) is a run of lines from `examples/basic-service`,
+which `quickstart_listings_are_copied_from_the_basic_service_example` checks, so what a
+newcomer types first is what this job builds and tests. Each requirement that
+[Axa in regulated services](../help/regulated-services/index.md) cites is a row here,
+which `the_regulated_services_guide_cites_only_requirements_the_spec_has` checks:
 
 ```sh
 cargo clippy --all-targets -- -D warnings && cargo test    # in each of examples/*
@@ -1287,6 +1295,9 @@ None.
 
 ## 7. Open questions
 
+- **Regulated services.** Whether to publish a bill of materials, promise a support
+  window for an earlier minor, serve the API viewer without a CDN, and document a FIPS
+  build. See the [review](regulated-services/index.md#open-and-why-each-waits).
 - **Multi-tenancy.** TN-1 to TN-11 shipped in 0.13 and 0.14 (T-43 to T-53).
   Two questions remain about consuming Keycloak organization claims and detecting
   statement-mode pooling. See the [tenancy study](tenancy/index.md#open-questions).

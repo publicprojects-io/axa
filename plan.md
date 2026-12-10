@@ -2,7 +2,43 @@
 
 This plan comes from studying twelve open-source Rust web projects from their source, eight
 services on Axum and four other frameworks. Each study is in [`spec/compare/`](spec/compare/index.md),
-and the work is in [`tasks.md`](tasks.md). It was written on 10 November 2026.
+and the work is in [`tasks.md`](tasks.md). It was written on 10 November 2026. The
+newest section is first.
+
+## Regulated production readiness, 10 December 2026
+
+A [review](spec/regulated-services/index.md) asked what a service in a hospital, a clinic,
+or a public body needs from Axa before an assessor lets it go live, and what a newcomer in
+such a team meets first. Axa's controls were already specified and tested. What was missing
+was the way in, and the evidence gathered where an assessor looks.
+
+The review's main finding was not about a control. The quick start did not compile, and
+nothing built it. So the first change makes the tutorial a view of an example that CI
+tests, with a test that fails when they differ. The other pages under `docs/` had the same
+fault, and worse: 3 of the 33 listings in `docs/examples` compiled. They are corrected
+against the code, once, by hand. The second is a guide,
+[Axa in regulated services](help/regulated-services/index.md), that lists each control
+with the requirement to cite and what stays with the service, gives hazards for a hazard
+log, and says what Axa does not do. It claims no compliance, and a test keeps its
+citations in the specification.
+
+What is done changes documentation, tests, and one HTML page, under the evidence case of
+P-2. What is open is ordered by what blocks adoption, after one task that needs no decision:
+building the listings under `docs/` in CI (T-141), so that they cannot go stale again.
+
+1. **A support window** (T-134). A validated system cannot take a breaking minor to get a
+   security fix. This is the owner's decision, and a standing cost.
+2. **A bill of materials and a traceable release** (T-132, T-133). Procurement asks for
+   both. The first needs a tool approved, and the second moves the publish script into
+   the repository.
+3. **Capabilities that wait for a consumer** (T-135 to T-138): the API viewer without a
+   CDN, a FIPS build, a boot refusal an operator can read, and assurance documents in the
+   template.
+4. **Reach and review** (T-139, T-140): Axa on the organisation's site, and the guide read
+   by someone who holds the standards' texts.
+
+The acceptance criteria are in
+[tasks T-126 to T-141](tasks.md#regulated-production-readiness-10-december-2026).
 
 ## Production readiness review, 18 November 2026
 

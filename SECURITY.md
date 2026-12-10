@@ -23,7 +23,7 @@ unless you ask us not to. Advisories for published crates go to the
 ## Supported versions
 
 Axa is before 1.0, so fixes go into the newest minor release of each crate, such as
-`axa` 0.24, and are not backported to older ones. Upgrade with the guides in
+`axa` 0.26, and are not backported to older ones. Upgrade with the guides in
 [`help/`](help/).
 
 ## Scope

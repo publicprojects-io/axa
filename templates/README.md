@@ -14,16 +14,16 @@ The **service-template** provides a complete foundation for building production-
 
 ### Features
 
-- ✅ axa integration with standard patterns
-- ✅ Health checks (liveness, readiness, startup)
-- ✅ Configuration management from environment variables
-- ✅ Error handling with RFC 9457 Problem Details
-- ✅ Structured logging with tracing
-- ✅ CI pipeline (GitHub Actions)
-- ✅ Pre-commit hooks
-- ✅ Dev container for VS Code
-- ✅ Podman Compose for local development
-- ✅ Documentation structure (architecture, API)
+- axa integration with standard patterns
+- Health checks (liveness, readiness, startup)
+- Configuration management from environment variables
+- Error handling with RFC 9457 Problem Details
+- Structured logging with tracing
+- CI pipeline (GitHub Actions)
+- Pre-commit hooks
+- Dev container for VS Code
+- Podman Compose for local development
+- Documentation structure (architecture, API)
 
 ### Quick Start
 

@@ -1,7 +1,8 @@
 # axa Visual Architecture Diagram
 
-This document provides visual representations of axa's architecture using Mermaid diagrams.
-These diagrams complement the textual descriptions in [architecture](../architecture/index.md).
+Mermaid diagrams of axa 0.26.1's structure. Each diagram follows a description in words
+that carries the same content, so nothing here depends on seeing the picture or its
+colours. [architecture](../architecture/index.md) has the detail.
 
 ---
 
@@ -11,7 +12,7 @@ These diagrams complement the textual descriptions in [architecture](../architec
 2. [Core Crate Structure](#core-crate-structure)
 3. [Optional Features Ecosystem](#optional-features-ecosystem)
 4. [Request Lifecycle Flow](#request-lifecycle-flow)
-5. [Middleware Stack](#middleware-stack)
+5. [Middleware Stack Order](#middleware-stack-order)
 6. [Database Integration](#database-integration)
 7. [Feature Categories](#feature-categories)
 
@@ -19,392 +20,362 @@ These diagrams complement the textual descriptions in [architecture](../architec
 
 ## High-Level Architecture
 
-This diagram shows how axa fits into the broader Axum ecosystem:
+A service's `main.rs` calls axa's functions to read its configuration, build its
+context, turn its routes into an Axum router, and serve it; axa runs on Axum, Axum on
+Tokio, and Tokio on the operating system.
 
 ```mermaid
 flowchart TB
-    subgraph UserService["Your Service (main.rs)"]
-        A[Your Handlers] -->|calls| B[axa Functions]
-        B --> C[Your Routes]
-        C --> D[Axum Router]
+    subgraph UserService["Your service: main.rs"]
+        A["Your handlers"] --> C["Your routes"]
+        C --> D["Axum router"]
     end
-    
-    subgraph axa["axa Library"]
+
+    subgraph axa["axa library"]
         direction TB
-        B2[routes.rs\n- Routes\n- Groups\n- Mounted]
-        C2[config.rs\n- Config\n- Defaults\n- Env]
-        D2[context.rs\n- AppContext\n- Shared State]
-        E2[middleware.rs\n- Stack\n- Layers]
-        F2[error.rs\n- Error\n- Result\n- Problem]
-        G2[server.rs\n- Connection Limits\n- Graceful Shutdown]
-        H2[health.rs\n- /_ping\n- /_health\n- /_ready]
-        I2[logger.rs\n- Init\n- Format]
-        J2[boot.rs\n- TestApp]
-        K2[prelude.rs\n- Re-exports]
+        B2["routes<br/>Routes, AppRoutes"]
+        C2["config<br/>Config, Defaults, Settings"]
+        D2["context<br/>AppContext"]
+        E2["middleware<br/>the standard stack"]
+        F2["error<br/>Error, Result, problems"]
+        G2["server<br/>connection limits, graceful shutdown"]
+        H2["health<br/>/_health/live, /_health/ready, /_health/startup"]
+        I2["logger<br/>level, format, filter"]
     end
-    
-    UserService -->|uses| axa
-    
+
+    UserService -->|calls| axa
     axa -->|runs on| Axum
     Axum -->|runs on| Tokio
-    Tokio -->|runs on| OS
+    Tokio -->|runs on| OS["Operating system"]
 ```
 
 ---
 
 ## Core Crate Structure
 
-The main `axa` crate consists of these core modules:
+The `axa` crate with no features on holds these modules: routes, config, context,
+middleware, error, server, health, logger, format, extract, conditional, client, cli,
+task, worker, store, db, operator, boot, and prelude.
 
 ```mermaid
 mindmap
   root((axa))
-    routes.rs
+    routes
       Routes
-      Groups
-      Mounted
-    config.rs
+      AppRoutes
+    config
       Config
       Defaults
-      Environment
-    context.rs
+      Settings
+    context
       AppContext
-      Shared State
+      Shared store
     middleware
-      Stack
-      Layers
-      Apply
-    error.rs
-      Error Type
-      Result Type
-      Problem Details (RFC 9457)
-    server.rs
-      Connection Limits
-      Graceful Shutdown
-      Signal Handling
-    health.rs
-      Ping Check
-      Health Check
-      Ready Check
-    logger.rs
-      Initialization
-      Formatting
-    prelude.rs
-      Re-exports
-    boot.rs
+      Standard stack
+      apply
+      Route body limit
+    error
+      Error
+      Result
+      RFC 9457 problems
+    server
+      Connection limits
+      Timeouts
+      Graceful shutdown
+    health
+      Live
+      Ready
+      Startup
+      Named checks
+    logger
+      Level
+      Format
+      Filter
+    format
+      JSON and text
+      Downloads
+    extract
+      Json
+      Path
+      Query
+      Form
+    cli
+      start
+      db
+      task
+      check
+      health
+    worker and task
+      Background workers
+      Named tasks
+    boot
       TestApp
-      Test Infrastructure
+    prelude
+      Handler imports
 ```
 
 ---
 
 ## Optional Features Ecosystem
 
-axa provides optional features as separate crates, organized by capability:
+axa has 43 optional features, none on by default, and most re-export one crate under
+`axa::`. The diagram groups them: eleven database features across Postgres, MySQL, and
+SQLite, plus SQL Server; jobs and events; authentication; requests coming in; requests
+going out and files; pages; caching; observability; and API documents.
 
 ```mermaid
-erDiagram
-    axa ||--o{ Database : "23 crates"
-    axa ||--o{ JobQueue : "2 crates"
-    axa ||--o{ Authentication : "2 crates"
-    axa ||--o{ Observability : "3 crates"
-    axa ||--o{ API_Docs : "2 crates"
-    axa ||--o{ Caching : "2 crates"
-    axa ||--o{ Web : "3 crates"
-    axa ||--o{ Outbox : "2 crates"
-    axa ||--o{ Security : "2 crates"
-    axa ||--o{ Versioning : "1 crate"
-    axa ||--o{ TestHelpers : "1 crate"
-    
-    Database ||--|> axa-postgres-sqlx : contains
-    Database ||--|> axa-postgres-seaorm : contains
-    Database ||--|> axa-postgres-diesel : contains
-    Database ||--|> axa-postgres-toasty : contains
-    Database ||--|> axa-mysql-sqlx : contains
-    Database ||--|> axa-mysql-seaorm : contains
-    Database ||--|> axa-mysql-diesel : contains
-    Database ||--|> axa-mysql-toasty : contains
-    Database ||--|> axa-sqlite-sqlx : contains
-    Database ||--|> axa-sqlite-seaorm : contains
-    Database ||--|> axa-sqlite-diesel : contains
-    
-    JobQueue ||--|> axa-queue : contains
-    JobQueue ||--|> axa-postgres-job-queue : contains
-    JobQueue ||--|> axa-mysql-job-queue : contains
-    
-    Authentication ||--|> axa-paseto : contains
-    Authentication ||--|> axa-keycloak : contains
-    
-    Observability ||--|> axa-tracing : contains
-    Observability ||--|> axa-opentelemetry : contains
-    Observability ||--|> axa-prometheus : contains
-    
-    API_Docs ||--|> axa-openapi : contains
-    API_Docs ||--|> axa-swagger-ui : contains
-    
-    Caching ||--|> axa-redis-cache : contains
-    Caching ||--|> axa-memory-cache : contains
-    
-    Web ||--|> axa-web-session : contains
-    Web ||--|> axa-tera : contains
-    Web ||--|> axa-cursor-pagination : contains
-    
-    Outbox ||--|> axa-transactional-outbox : contains
-    Outbox ||--|> axa-outbox-encryption : contains
-    
-    Security ||--|> axa-idempotency-key : contains
-    Security ||--|> axa-ratelimit : contains
-    
-    Versioning ||--|> axa-accepts-version : contains
-    
-    TestHelpers ||--|> axa-test : contains
+flowchart LR
+    axa(("axa"))
+
+    axa --> DB["Databases"]
+    DB --> DB1["postgres-sqlx, postgres-seaorm,<br/>postgres-diesel, postgres-toasty"]
+    DB --> DB2["mysql-sqlx, mysql-seaorm,<br/>mysql-diesel, mysql-toasty"]
+    DB --> DB3["sqlite-sqlx, sqlite-seaorm,<br/>sqlite-diesel"]
+    DB --> DB4["mssql"]
+
+    axa --> JOBS["Jobs and events"]
+    JOBS --> J1["queue, outbox,<br/>outbox-encryption"]
+
+    axa --> AUTH["Authentication"]
+    AUTH --> A1["paseto, keycloak,<br/>api-tokens, session"]
+
+    axa --> IN["Requests in"]
+    IN --> I1["upload, idempotency, versioning,<br/>cursor-pagination, ratelimit,<br/>ratelimit-postgres, ratelimit-redis"]
+
+    axa --> OUT["Requests out and files"]
+    OUT --> O1["http-client, webhooks,<br/>mail, storage"]
+
+    axa --> PAGES["Pages"]
+    PAGES --> P1["tera, maud, minijinja"]
+
+    axa --> CACHE["Caching"]
+    CACHE --> C1["redis"]
+
+    axa --> OBS["Observability"]
+    OBS --> OB1["tracing, opentelemetry,<br/>prometheus, prometheus-tokio"]
+
+    axa --> DOCS["API documents"]
+    DOCS --> D1["openapi"]
+
+    axa --> TLS["Transport"]
+    TLS --> T1["post-quantum-cryptography, zstd"]
 ```
+
+The features `model` and `problem` are not drawn: every database feature turns on
+`model`, and `problem` adds nothing. `axa-test` is a dev-dependency, not a feature.
 
 ---
 
 ## Request Lifecycle Flow
 
-A complete visualization of the request lifecycle:
+A request is accepted, has its headers read within a time limit, and is given a
+request id and a client address. It then passes through the standard middleware to the
+matched route's handler. The response returns through the same middleware, where an
+error becomes an RFC 9457 problem and the security headers, CORS headers, and request
+id are added, and it is sent to the client.
 
 ```mermaid
 flowchart TD
-    subgraph Incoming["Incoming Request"]
-        A[Client Sends\nHTTP Request] --> B[Connection Accepted]
-    end
-    
-    B --> C[Header Read\nHEADER_READ_TIMEOUT]
-    C --> D[Client IP Determined\nTRUSTED_PROXIES]
-    D --> E[Request ID Assigned\nx-request-id header or UUID]
-    
-    subgraph Middleware["Middleware Stack (Outside to Inside)"]
-        E --> F1[Custom Layers\n(if added)]
-        F1 --> F2[Request ID Layer\nSets x-request-id]
-        F2 --> F3[Tracing Layer\nLogs method, route template]
-        F3 --> F4[Security Headers\nHSTS, CSP, X-Frame-Options]
-        F4 --> F5[CORS Layer\n(if CORS_ALLOWED_ORIGINS set)]
-        F5 --> F6[Timeout Layer\nREQUEST_TIMEOUT_SECONDS]
-        F6 --> F7[Conditional Request\nETag, 304 Not Modified]
-        F7 --> F8[Compression\n(if enabled)]
-        F8 --> F9[Body Limit\nHTTP_REQUEST_BODY_LIMIT_BYTE_COUNT]
-        F9 --> F10[Panic Catch\n500 Internal Server Error]
-    end
-    
-    F10 --> G[Route Matching]
-    G --> H[Handler Execution\nYour Code]
-    
-    subgraph Response["Response Processing"]
-        H --> I1[Error Conversion\nTo RFC 9457 Problem]
-        I1 --> I2[Conditional Response\n304 if ETag matches]
-        I2 --> I3[Security Headers\nAdded if not set]
-        I3 --> I4[CORS Headers\nAdded if applicable]
-        I4 --> I5[Request ID Added\nTo response header]
-        I5 --> I6[Compression\nApplied if enabled]
-    end
-    
-    I6 --> J[Response Sent\nSEND_STALL_TIMEOUT]
-    J --> K[Connection\nReturned to pool or closed]
-    
-    style Incoming fill:#f9f,stroke:#333
-    style Middleware fill:#bbf,stroke:#333
-    style Response fill:#f96,stroke:#333
+    A["Client sends an HTTP request"] --> B["Connection accepted<br/>MAX_CONNECTIONS"]
+    B --> C["Headers read<br/>HTTP_REQUEST_HEADER_READ_TIMEOUT_SECONDS"]
+    C --> D["Request id assigned<br/>the caller's x-request-id, cleaned, or a new UUID"]
+    D --> E["Client address worked out<br/>TRUSTED_PROXIES"]
+    E --> F["Standard middleware, outermost first"]
+    F --> G["Your own layers"]
+    G --> H["Route matched"]
+    H --> I["Handler runs: your code"]
+    I --> J["An error becomes an RFC 9457 problem"]
+    J --> K["Response returns through the middleware<br/>security headers, CORS headers, request id"]
+    K --> L["Response sent<br/>SEND_STALL_TIMEOUT_SECONDS"]
 ```
 
 ---
 
 ## Middleware Stack Order
 
-The detailed middleware stack with data flow:
+`middleware::apply` adds the standard stack, which has sixteen parts. From the outermost
+to the innermost they are:
+sensitive headers, request id, client address, tracing, security headers, CORS, the
+cross-site guard, the timeout, not modified, compression, no store, refusal shaping,
+the body limit on the bytes sent, request decompression, the body limit on the decoded
+bytes, and panic catching. Your own layers and then your handlers sit inside them all.
+A request passes down this list, and its response back up it.
 
 ```mermaid
 flowchart TD
-    Request[Incoming\nRequest] -->|1| Custom[Your Custom Layers\nRun INSIDE standard stack\nGet request ID, security headers, CORS\nRefusals have full headers]
-    
-    Custom -->|2| ReqID[Request ID Layer\nKeeps caller's x-request-id (sanitized)\nMints UUID if none provided\nSets request header to match response]
-    
-    ReqID -->|3| Tracing[Tracing Layer\nLogs request start\nAdds request ID, method, route template\nNEVER logs path or query (PII)\nLogs response completion]
-    
-    Tracing -->|4| SecurityH[Security Headers Layer\nx-content-type-options: nosniff\nx-frame-options: DENY\nreferrer-policy: no-referrer\nstrict-transport-security (if HSTS)\ncontent-security-policy (if configured)\nHandler's own headers win over defaults]
-    
-    SecurityH -->|5| CORSL[CORS Layer\nOnly added if CORS_ALLOWED_ORIGINS is set\nProduction: no CORS unless origins listed\nDevelopment: allows all origins\nRefuses * in production]
-    
-    CORSL -->|6| TimeoutL[Timeout Layer\nREQUEST_TIMEOUT_SECONDS (default: 60s in prod)\nReturns 408 Request Timeout\nPer-route overrides possible]
-    
-    TimeoutL -->|7| ConditionalL[Conditional Request Layer\nETag matching\n304 Not Modified responses\nIf-None-Match header handling]
-    
-    ConditionalL -->|8| CompressL[Compression Layer\nGzip, deflate, brotli\nIf Accept-Encoding allows\nCompresses response body]
-    
-    CompressL -->|9| BodyLimitL[Body Limit Layer\nHTTP_REQUEST_BODY_LIMIT_BYTE_COUNT\nRejects requests exceeding limit\nReturns 413 Payload Too Large]
-    
-    BodyLimitL -->|10| PanicL[Panic Catch Layer\nTurns panics into 500 Internal Server Error\nLogs full panic information\nPrevents service crash]
-    
-    PanicL --> Handler[Handler\nYour code executes here]
-    
-    Handler --> PanicL2[Panic Catch Layer\nCatches panics from handler]
-    
-    PanicL2 --> BodyLimitL2[Body Limit Layer\nApplied to response]
-    BodyLimitL2 --> CompressL2[Compression Layer\nApplied to response]
-    CompressL2 --> ConditionalL2[Conditional Request Layer\n304 generation]
-    ConditionalL2 --> TimeoutL2[Timeout Layer\nStill applies]
-    TimeoutL2 --> CORSL2[CORS Layer\nHeaders added to response]
-    CORSL2 --> SecurityH2[Security Headers Layer\nHeaders added if not set]
-    SecurityH2 --> Tracing2[Tracing Layer\nLogs response completion]
-    Tracing2 --> ReqID2[Request ID Layer\nAdds x-request-id to response]
-    ReqID2 --> Custom2[Your Custom Layers\nCan modify response]
-    Custom2 --> Client[Response\nSent to Client]
-    
-    style Request fill:#0af,stroke:#333,color:#fff
-    style Client fill:#0af,stroke:#333,color:#fff
-    style Handler fill:#fa0,stroke:#333
+    Request["Incoming request"] --> L1["1. Sensitive headers<br/>authorization and cookies never reach a log"]
+    L1 --> L2["2. Request id<br/>keeps the caller's x-request-id once cleaned, or mints one"]
+    L2 --> L3["3. Client address<br/>believes X-Forwarded-For only from TRUSTED_PROXIES"]
+    L3 --> L4["4. Tracing<br/>one line per request: id, method, route template, never the path"]
+    L4 --> L5["5. Security headers<br/>nosniff, DENY, no-referrer, COOP, CORP, permissions-policy,<br/>CSP and HSTS when set; a handler's own value wins"]
+    L5 --> L6["6. CORS<br/>only for origins CORS_ALLOWED_ORIGINS lists"]
+    L6 --> L7["7. Cross-site guard<br/>403 for a cross-site unsafe method or WebSocket upgrade"]
+    L7 --> L8["8. Timeout<br/>408 after REQUEST_TIMEOUT_SECONDS, or a route's own"]
+    L8 --> L9["9. Not modified<br/>304 for a GET or HEAD holding its answer's ETag"]
+    L9 --> L10["10. Compression<br/>when on, never a no-store or cookie response"]
+    L10 --> L11["11. No store<br/>cache-control: no-store on a response that sets a cookie"]
+    L11 --> L12["12. Refusal shaping<br/>plain-text and bare errors become problems"]
+    L12 --> L13["13. Body limit on the bytes sent<br/>413 past HTTP_REQUEST_BODY_LIMIT_BYTE_COUNT"]
+    L13 --> L14["14. Request decompression<br/>415 for an encoding it cannot decode"]
+    L14 --> L15["15. Body limit on the decoded bytes<br/>413 past the same limit"]
+    L15 --> L16["16. Panic catching<br/>a handler's panic is a generic 500"]
+    L16 --> Own["Your own layers<br/>added with into_app_with"]
+    Own --> Handler["Your handler"]
+    Handler -->|"the response returns up the same layers"| Client["Response sent to the client"]
 ```
+
+A layer added to the router after `apply` sits outside all of them: its refusals get no
+request id, security headers, or CORS headers.
 
 ---
 
 ## Database Integration
 
-How database features integrate with the core axa crate:
+`Config` reads `DB_URL`, `axa::db::connect` opens a pool with the one database crate the
+feature chose, and that pool is `AppContext::db`. Each database crate sits on one
+library: sqlx, SeaORM, Diesel, or Toasty. The job queue is separate: the `queue` feature
+uses `axa-postgres-job-queue`, and `axa-mysql-job-queue` and `axa-sqlite-job-queue` are
+crates a service adds directly. SQL Server, with `axa-mssql`, is a pool of its own beside
+`AppContext::db`.
 
 ```mermaid
 flowchart TB
-    subgraph Core["axa (core)"]
-        A[AppContext] --> B[Configuration]
-        B --> C[Database URL\nfrom environment]
-        C --> D[Connection Pool\nManaged by feature]
+    subgraph Core["axa core"]
+        B["Config"] --> C["DB_URL, from the environment"]
+        C --> D["axa::db::connect"]
+        D --> A["AppContext::db, the pool"]
     end
-    
-    subgraph Features["Database Features"]
-        direction TB
-        
-        subgraph Postgres["Postgres"]
-            PG1[axa-postgres-sqlx\nSQLx ORM]
-            PG2[axa-postgres-seaorm\nSeaORM]
-            PG3[axa-postgres-diesel\nDiesel ORM]
-            PG4[axa-postgres-toasty\nToasty ORM]
-        end
-        
-        subgraph MySQL["MySQL"]
-            MY1[axa-mysql-sqlx\nSQLx ORM]
-            MY2[axa-mysql-seaorm\nSeaORM]
-            MY3[axa-mysql-diesel\nDiesel ORM]
-            MY4[axa-mysql-toasty\nToasty ORM]
-        end
-        
-        subgraph SQLite["SQLite"]
-            SQ1[axa-sqlite-sqlx\nSQLx ORM]
-            SQ2[axa-sqlite-seaorm\nSeaORM]
-            SQ3[axa-sqlite-diesel\nDiesel ORM]
-        end
-        
-        subgraph Jobs["Job Queue (Postgres/MySQL)"]
-            JQ1[axa-postgres-job-queue]
-            JQ2[axa-mysql-job-queue]
-        end
+
+    subgraph Postgres["Postgres"]
+        PG1["axa-postgres-sqlx"]
+        PG2["axa-postgres-seaorm"]
+        PG3["axa-postgres-diesel"]
+        PG4["axa-postgres-toasty"]
     end
-    
-    Core -->|uses one| Features
-    Core -->|optional| Jobs
-    
-    PG1 -->|depends on| SQLx
-    PG2 -->|depends on| SeaORM
-    PG3 -->|depends on| Diesel
-    PG4 -->|depends on| Toasty
-    
-    MY1 -->|depends on| SQLx
-    MY2 -->|depends on| SeaORM
-    MY3 -->|depends on| Diesel
-    MY4 -->|depends on| Toasty
-    
-    SQ1 -->|depends on| SQLx
-    SQ2 -->|depends on| SeaORM
-    SQ3 -->|depends on| Diesel
-    
-    JQ1 -->|depends on| PG1
-    JQ2 -->|depends on| MY1
-    
-    style Core fill:#f96,stroke:#333
-    style Postgres fill:#bbf,stroke:#333
-    style MySQL fill:#bbf,stroke:#333
-    style SQLite fill:#bbf,stroke:#333
-    style Jobs fill:#af6,stroke:#333
+
+    subgraph MySQL["MySQL"]
+        MY1["axa-mysql-sqlx"]
+        MY2["axa-mysql-seaorm"]
+        MY3["axa-mysql-diesel"]
+        MY4["axa-mysql-toasty"]
+    end
+
+    subgraph SQLite["SQLite"]
+        SQ1["axa-sqlite-sqlx"]
+        SQ2["axa-sqlite-seaorm"]
+        SQ3["axa-sqlite-diesel"]
+    end
+
+    subgraph Jobs["Job queues"]
+        JQ1["axa-postgres-job-queue<br/>the queue feature"]
+        JQ2["axa-mysql-job-queue<br/>added directly"]
+        JQ3["axa-sqlite-job-queue<br/>added directly"]
+    end
+
+    MS["axa-mssql<br/>the mssql feature, a pool of its own"]
+
+    D -->|"one of"| Postgres
+    D -->|"one of"| MySQL
+    D -->|"one of"| SQLite
+
+    PG1 --> SQLx["sqlx"]
+    MY1 --> SQLx
+    SQ1 --> SQLx
+    PG2 --> SeaORM
+    MY2 --> SeaORM
+    SQ2 --> SeaORM
+    PG3 --> Diesel
+    MY3 --> Diesel
+    SQ3 --> Diesel
+    PG4 --> Toasty
+    MY4 --> Toasty
 ```
 
 ---
 
 ## Feature Categories
 
-All axa features organized by category:
+The workspace has 39 crates beside `axa` itself. The diagram counts them by category:
+two that are always included, twelve database crates, three job queues, three for
+authentication, three for observability, one for API documents, one cache, ten for
+web requests and pages, one outbox, two for request safety, and one of test helpers.
 
 ```mermaid
 flowchart TB
-    subgraph Category1["🗄️ Database (12 crates)"]
-        PGSQL[Postgres\n4 ORMs]
-        MYSQL[MySQL\n4 ORMs]
-        SQLITE[SQLite\n4 ORMs]
+    axa(("axa core"))
+
+    subgraph Always["Always included: 2 crates"]
+        ENV["axa-environment"]
+        PROB["axa-problem"]
     end
-    
-    subgraph Category2["📋 Job Queue (3 crates)"]
-        QUEUE[axa-queue\nCore queue]
-        PGJQ[axa-postgres-job-queue\nPostgres-backed]
-        MYJQ[axa-mysql-job-queue\nMySQL-backed]
+
+    subgraph Database["Database: 12 crates"]
+        PGSQL["Postgres<br/>sqlx, SeaORM, Diesel, Toasty"]
+        MYSQL["MySQL<br/>sqlx, SeaORM, Diesel, Toasty"]
+        SQLITE["SQLite<br/>sqlx, SeaORM, Diesel"]
+        MSSQL["axa-mssql"]
     end
-    
-    subgraph Category3["🔐 Authentication (2 crates)"]
-        PASETO[axa-paseto\nPASETO tokens]
-        KEYCLOAK[axa-keycloak\nKeycloak integration]
+
+    subgraph JobQueue["Job queue: 3 crates"]
+        PGJQ["axa-postgres-job-queue"]
+        MYJQ["axa-mysql-job-queue"]
+        SQJQ["axa-sqlite-job-queue"]
     end
-    
-    subgraph Category4["🔍 Observability (3 crates)"]
-        TRACING[axa-tracing\nTracing support]
-        OTEL[axa-opentelemetry\nOpenTelemetry]
-        PROM[axa-prometheus\nPrometheus metrics]
+
+    subgraph Authentication["Authentication: 3 crates"]
+        PASETO["axa-paseto-auth"]
+        KEYCLOAK["axa-keycloak-auth"]
+        TOKENS["axa-api-tokens"]
     end
-    
-    subgraph Category5["📖 API Documentation (2 crates)"]
-        OPENAPI[axa-openapi\nOpenAPI spec]
-        SWAGGER[axa-swagger-ui\nSwagger UI]
+
+    subgraph Observability["Observability: 3 crates"]
+        TRACING["axa-tracing"]
+        OTEL["axa-opentelemetry"]
+        PROM["axa-prometheus-metrics"]
     end
-    
-    subgraph Category6["💾 Caching (2 crates)"]
-        REDIS[axa-redis-cache\nRedis cache]
-        MEMORY[axa-memory-cache\nIn-memory cache]
+
+    subgraph ApiDocs["API documents: 1 crate"]
+        OPENAPI["axa-openapi-docs<br/>OpenAPI document and Swagger UI"]
     end
-    
-    subgraph Category7["🌐 Web (3 crates)"]
-        SESSION[axa-web-session\nSession management]
-        TERA[axa-tera\nTemplate rendering]
-        CURSOR[axa-cursor-pagination\nCursor pagination]
+
+    subgraph Caching["Caching: 1 crate"]
+        REDIS["axa-redis-cache<br/>Redis, or memory in one process"]
     end
-    
-    subgraph Category8["📦 Outbox Pattern (2 crates)"]
-        OUTBOX[axa-transactional-outbox\nOutbox pattern]
-        ENCRYPT[axa-outbox-encryption\nEncryption for outbox]
+
+    subgraph Web["Web: 10 crates"]
+        SESSION["axa-web-session"]
+        TPL["axa-tera-templates, axa-maud-templates,<br/>axa-minijinja-templates"]
+        CURSOR["axa-cursor-pagination"]
+        HOOKS["axa-webhooks, axa-http-client"]
+        MAIL["axa-mail"]
+        STORE["axa-storage-with-apache-arrow-and-aws"]
+        VERSION["axa-accepts-version-negotiation"]
     end
-    
-    subgraph Category9["🔒 Security (2 crates)"]
-        IDEMP[axa-idempotency-key\nIdempotency keys]
-        RATELIMIT[axa-ratelimit\nRate limiting]
+
+    subgraph Outbox["Outbox: 1 crate"]
+        OUTBOX["axa-transactional-outbox<br/>encryption is a feature of it"]
     end
-    
-    subgraph Category10["📊 Versioning (1 crate)"]
-        ACCEPTS[axa-accepts-version\nAccepts-Version header]
+
+    subgraph Safety["Request safety: 2 crates"]
+        IDEMP["axa-idempotency-key"]
+        RATELIMIT["axa-request-rate-limit"]
     end
-    
-    subgraph Category11["🧪 Testing (1 crate)"]
-        TEST[axa-test\nTest helpers]
+
+    subgraph Testing["Testing: 1 crate"]
+        TEST["axa-test<br/>a dev-dependency"]
     end
-    
-    axa[("axa core")] --> Category1
-    axa --> Category2
-    axa --> Category3
-    axa --> Category4
-    axa --> Category5
-    axa --> Category6
-    axa --> Category7
-    axa --> Category8
-    axa --> Category9
-    axa --> Category10
-    axa --> Category11
-    
-    style axa fill:#fff,stroke:#333,stroke-width:3px
+
+    axa --> Always
+    axa --> Database
+    axa --> JobQueue
+    axa --> Authentication
+    axa --> Observability
+    axa --> ApiDocs
+    axa --> Caching
+    axa --> Web
+    axa --> Outbox
+    axa --> Safety
+    axa --> Testing
 ```
 
 ---
@@ -413,21 +384,12 @@ flowchart TB
 
 1. **In GitHub**: Mermaid diagrams render automatically in Markdown files
 2. **In VS Code**: Install the [Mermaid extension](https://marketplace.visualstudio.com/items?itemName=bierner.markdown-mermaid) for live preview
-3. **In documentation**: These diagrams will render when viewing on GitHub or in any Mermaid-compatible viewer
+3. **Without a renderer, or with a screen reader**: read the paragraph before each
+   diagram, which says what it shows
 4. **For editing**: Use the [Mermaid Live Editor](https://mermaid.live) to modify and test diagrams
 
----
-
-## Diagram Legend
-
-| Color | Meaning |
-|-------|---------|
-| ![#f9f](https://via.placeholder.com/15/f9f/000?text=+) Light Pink | Your Service / Input/Output |
-| ![#bbf](https://via.placeholder.com/15/bbf/000?text=+) Light Blue | axa Core Components |
-| ![#f96](https://via.placeholder.com/15/f96/000?text=+) Orange | Feature Crates |
-| ![#0af](https://via.placeholder.com/15/0af/000?text=+) Teal | Data Flow |
-| ![#fa0](https://via.placeholder.com/15/fa0/000?text=+) Gold | User Code / Handlers |
-| ![#af6](https://via.placeholder.com/15/af6/000?text=+) Light Green | Integration Points |
+The diagrams use no colour to carry meaning. When you edit one, update the paragraph
+before it, and check the names against `Cargo.toml` and `crates/`.
 
 ---
 
@@ -435,5 +397,5 @@ flowchart TB
 
 - [architecture](../architecture/index.md) - Detailed architectural principles and design
 - [features](../features/index.md) - Complete list of all available features
-- [quickstart](../quickstart/index.md) - Quick start guide for using axa
+- [quickstart](../quickstart/index.md) - A first service, step by step
 - [examples](../examples/index.md) - Usage examples and recipes

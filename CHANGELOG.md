@@ -9,6 +9,16 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 This covers `axa` 0.26.1 and every subcrate, each released for the licence change: `axa-accepts-version-negotiation` 0.3.3, `axa-api-tokens` 0.1.2, `axa-cursor-pagination` 0.1.6, `axa-environment` 0.2.1, `axa-http-client` 0.2.4, `axa-idempotency-key` 0.3.3, `axa-keycloak-auth` 0.5.6, `axa-mail` 0.1.6, `axa-maud-templates` 0.1.1, `axa-minijinja-templates` 0.1.3, `axa-mssql` 0.1.2, `axa-mysql-diesel` 0.3.3, `axa-mysql-job-queue` 0.6.0, `axa-mysql-seaorm` 0.2.2, `axa-mysql-sqlx` 0.2.2, `axa-mysql-toasty` 0.4.1, `axa-openapi-docs` 0.1.4, `axa-opentelemetry` 0.1.3, `axa-paseto-auth` 0.7.6, `axa-postgres-diesel` 0.4.3, `axa-postgres-job-queue` 0.7.3, `axa-postgres-seaorm` 0.4.3, `axa-postgres-sqlx` 0.2.3, `axa-postgres-toasty` 0.4.1, `axa-problem` 0.2.2, `axa-prometheus-metrics` 0.1.4, `axa-redis-cache` 0.3.3, `axa-request-rate-limit` 0.3.7, `axa-sqlite-diesel` 0.1.1, `axa-sqlite-job-queue` 0.4.0, `axa-sqlite-seaorm` 0.1.1, `axa-sqlite-sqlx` 0.1.1, `axa-storage-with-apache-arrow-and-aws` 0.1.3, `axa-tera-templates` 0.2.3, `axa-test` 0.17.1, `axa-tracing` 0.1.3, `axa-transactional-outbox` 0.5.2, `axa-web-session` 0.3.5, `axa-webhooks` 0.1.5. `axa-mysql-job-queue` 0.6.0 and `axa-sqlite-job-queue` 0.4.0 are minor releases, as their startup check now refuses tables made by older versions until they are migrated: see their entries under Fixed.
 
+### Added
+
+- Docs: [Axa in regulated services](help/regulated-services/index.md), for a clinical,
+  hospital, or government service: the controls Axa gives with the requirement ids to
+  cite, what stays with the service, hazards for a hazard log, and what Axa does not do.
+  It claims no compliance (T-127).
+- `axa-openapi-docs`: the Swagger UI page holds the viewer in a `main` landmark, and
+  tells a reader whose browser runs no scripts where the OpenAPI document is (OAP-10,
+  T-130).
+
 ### Changed
 
 - Licence: every crate now offers CC-BY-SA-4.0 in place of CC-BY-NC-SA-4.0, beside MIT,
@@ -27,6 +37,19 @@ This covers `axa` 0.26.1 and every subcrate, each released for the licence chang
   with a workaround for each. No signature changed (T-115).
 
 ### Fixed
+
+- Docs: the [quick start](docs/quickstart/index.md) did not compile. Every Rust listing
+  in it is now copied from `examples/basic-service`, and a test fails when they differ
+  (T-126).
+- Docs: the listings under `docs/` named APIs that do not exist, and few compiled. The
+  [examples and recipes](docs/examples/index.md), [configuration](docs/configuration/index.md),
+  [features](docs/features/index.md), [choosing features](docs/choosing-features/index.md),
+  and [architecture](docs/architecture/index.md) pages are corrected against the code.
+  The configuration reference gains `HTTP_HSTS`, `HTTP_PERMISSIONS_POLICY`,
+  `PROXY_PROTOCOL_FROM`, and `SHUTDOWN_DRAIN_SECONDS`, and each diagram has a description
+  in words (T-129).
+- Docs: the [documentation index](docs/README.md) lists every guide, in the order a
+  newcomer needs them (T-131).
 
 - `axa-postgres-job-queue`, `axa-mysql-job-queue`, `axa-sqlite-job-queue`: a queue whose
   every shutdown sender is dropped while the value is still `false` now stops, before
