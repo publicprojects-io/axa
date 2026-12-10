@@ -43,8 +43,9 @@ Axa is built so that each has an answer you can point to.
 | What language risks are excluded? | Unsafe code is forbidden in every crate, and library code may not panic on an `unwrap` or overflow silently: see [checked arithmetic](../../spec/rust-checked-arithmetic/index.md) |
 
 Two limits matter to a quality system. Axa is before 1.0, so each minor version may
-break, and fixes go into the newest minor only, with no backports: see
-[Stability and support](../../ROADMAP.md#stability-and-support). And its evidence
+break, and fixes go into the newest minor only, with no backports. That is a decision,
+not an oversight, so a security fix can mean a breaking upgrade: keep one rehearsed, and
+see [Stability and support](../../ROADMAP.md#stability-and-support). And its evidence
 covers Axa, not your service: your own requirements, tests, and hazard log are still
 yours to write.
 

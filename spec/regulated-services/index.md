@@ -102,7 +102,7 @@ script, which was in the maintainer's own files, is `bin/publish` (T-133).
 | Gap | Why it matters here | Why it is not done | Task |
 |---|---|---|---|
 | A release is published from the owner's machine with a login, and its tag is not signed | An assessor asks who could have published a crate, and whether the tag is the owner's | Whether crates.io trusted publishing from CI replaces the login, and whether tags are signed, are the owner's decisions | T-133 |
-| Fixes go into the newest minor only | A validated system cannot take a breaking minor to get a security fix. This is the largest barrier to adoption the review found | A support window is a standing cost, and the owner's to promise | T-134 |
+| Fixes go into the newest minor only | A validated system cannot take a breaking minor to get a security fix. This is the largest barrier to adoption the review found | Decided on 10 December 2026: no support window before 1.0, stated plainly in `SECURITY.md`, the roadmap, and the guide. A second release line for each fix is a standing cost while minors still break. Open again near 1.0 | T-134 |
 | The API documentation page loads its viewer from a public CDN | Clinical networks often block it, and a third-party script on a service's origin needs a justification | Serving the viewer from the service means vendoring its files or a new dependency | T-135 |
 | No FIPS 140 build is documented or tested | Some government buyers require a validated module | No consumer has asked, so it waits under P-2 | T-136 |
 | A boot refusal prints in Rust's debug form, `Error: Message("...")` | The person reading it at 3 a.m. is an operator, not a Rust programmer | The fix is a small public function a `main` calls, which is new API to design | T-137 |

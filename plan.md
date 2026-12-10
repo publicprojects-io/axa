@@ -27,7 +27,8 @@ P-2. What is open is ordered by what blocks adoption, after one task that needs 
 building the listings under `docs/` in CI (T-141), so that they cannot go stale again.
 
 1. **A support window** (T-134). A validated system cannot take a breaking minor to get a
-   security fix. This is the owner's decision, and a standing cost.
+   security fix. Decided on 10 December 2026: none before 1.0, stated plainly where a
+   service will read it, and looked at again when 1.0 is near.
 2. **A bill of materials and a traceable release** (T-132, T-133). Procurement asks for
    both, and both are done: `bin/sbom` with a release workflow, and `bin/publish` in the
    repository. Publishing from CI and signing tags remain the owner's decisions.

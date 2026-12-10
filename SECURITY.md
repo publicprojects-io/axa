@@ -26,6 +26,12 @@ Axa is before 1.0, so fixes go into the newest minor release of each crate, such
 `axa` 0.26, and are not backported to older ones. Upgrade with the guides in
 [`help/`](help/).
 
+This is a decision, made on 10 December 2026, and not an oversight: no earlier minor has
+a support window. A service that cannot take a breaking minor at short notice, such as
+one under change control, should plan for that: pin a version, read each release's
+changelog for a `Security` section, and keep an upgrade rehearsed. The question is open
+again when 1.0 is near.
+
 ## Scope
 
 In scope is every crate in this repository: `axa`, `axa-test`, and the `axa-*` crates

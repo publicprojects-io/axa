@@ -1311,8 +1311,7 @@ None.
 
 ## 7. Open questions
 
-- **Regulated services.** Whether to promise a support window for an earlier minor,
-  publish from CI with signed tags, serve the API viewer without a CDN, and document a
+- **Regulated services.** Whether to publish from CI with signed tags, serve the API viewer without a CDN, and document a
   FIPS build. See the [review](regulated-services/index.md#open-and-why-each-waits).
 - **Multi-tenancy.** TN-1 to TN-11 shipped in 0.13 and 0.14 (T-43 to T-53).
   Two questions remain about consuming Keycloak organization claims and detecting
