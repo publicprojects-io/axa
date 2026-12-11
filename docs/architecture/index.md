@@ -72,6 +72,7 @@ The middleware is one function, `middleware::apply`, whose layers are listed
 Internal errors are **never** returned to clients. A handler returns the error with
 `?`, axa logs it, and the caller gets a problem that says only that something failed:
 
+<!-- listing: postgres-sqlx -->
 ```rust
 use axa::postgres_sqlx::sqlx;
 use axa::prelude::*;

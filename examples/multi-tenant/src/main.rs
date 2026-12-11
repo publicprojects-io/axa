@@ -259,7 +259,13 @@ async fn migrator() -> Result<Migrator> {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> std::process::ExitCode {
+    // A refused start is written as its message alone, for whoever operates the service.
+    axa::cli::exit_code(run().await)
+}
+
+/// Read the settings, build the router, and serve until told to stop.
+async fn run() -> Result<()> {
     let environment = Environment::from_env();
     let config = config(&environment)?;
     logger::init("multi_tenant", &config.logger);

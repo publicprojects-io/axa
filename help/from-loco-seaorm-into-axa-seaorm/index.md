@@ -59,7 +59,33 @@ the SeaORM traits Loco's prelude exported.
 
 Most code moves unchanged:
 
-```rust,ignore
+<!-- listing: postgres-seaorm -->
+<!-- listing-setup
+use axa::prelude::*;
+
+mod users {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "users")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i32,
+        pub email: String,
+        pub name: String,
+        pub api_key: String,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+let db: &DatabaseConnection = todo!();
+let email = "";
+-->
+```rust
 let user = users::Entity::find()
     .filter(query::condition().eq(users::Column::Email, email).build())
     .one(db)
@@ -87,8 +113,13 @@ user first, for example with `axa_cursor_pagination::escape_like`.
 
 Your `Validatable` implementation and `before_save` stay the same:
 
-```rust,ignore
+<!-- listing: continues -->
+<!-- listing-setup
+use users::ActiveModel;
+-->
+```rust
 use axa::prelude::*;
+use serde::Deserialize;
 use validator::Validate;
 
 #[derive(Debug, Validate, Deserialize)]
@@ -117,7 +148,11 @@ Bring `Validate` from `validator`, because `axa::prelude` does not export it.
 `axa` has no such trait. Its methods become plain ones on your model, and any
 you no longer call can be deleted:
 
-```rust,ignore
+<!-- listing: continues -->
+<!-- listing-setup
+use users::Model;
+-->
+```rust
 impl Model {
     pub async fn find_by_api_key(db: &DatabaseConnection, api_key: &str) -> ModelResult<Self> {
         users::Entity::find()
@@ -133,7 +168,8 @@ impl Model {
 
 Change only the import:
 
-```rust,ignore
+<!-- listing: continues -->
+```rust
 use axa::schema::{ColType, create_table, drop_table};
 ```
 
@@ -165,7 +201,11 @@ then appear in the next.
 Loco's `db::seed` read YAML fixtures. Write a small helper instead, and insert
 with `Entity::insert`:
 
-```rust,ignore
+<!-- listing: continues -->
+<!-- listing-setup
+let user: users::ActiveModel = todo!();
+-->
+```rust
 users::Entity::insert(user).exec(db).await?;
 ```
 

@@ -54,7 +54,8 @@ check, and no real server, SQL Server among them, was tried.
 
 None of the four lets a service choose otherwise. Without them, no `ring` is built. This is
 not a FIPS build: that needs the validated module, through the `fips` features of `rustls`
-and `aws-lc-rs`, which Axa does not turn on.
+and `aws-lc-rs`, which Axa does not turn on. [A FIPS 140 build](../fips-140/index.md) says
+what that takes.
 
 ## Check what is negotiated
 

@@ -20,6 +20,7 @@
     "docs": [
       "docs/README.md",
       "docs/quickstart/index.md",
+      "docs/tutorial/index.md",
       "docs/choosing-features/index.md",
       "docs/features/index.md",
       "docs/configuration/index.md",
@@ -58,6 +59,7 @@
       "help/security-checklist/index.md",
       "help/key-rotation/index.md",
       "help/regulated-services/index.md",
+      "help/fips-140/index.md",
       "help/upgrading-to-0.3/index.md",
       "help/upgrading-to-0.11/index.md",
       "help/upgrading-to-0.13/index.md",

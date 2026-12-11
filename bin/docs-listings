@@ -1,0 +1,147 @@
+#!/bin/sh
+# Compile the Rust listings in the pages under docs/ and help/, so a listing that names an API
+# which is gone, or never was, fails a build instead of misleading a reader.
+#
+# Each ```rust block becomes one module of a throwaway crate under target/, exactly as
+# written, and the crate is built with `cargo check --tests`, so a listing's #[test]
+# functions are compiled too. Nothing is run. A block that has a statement at its left
+# margin (a line starting `let`, `for`, `if`, or `assert`) is the body of a function,
+# so it is put inside an async one that returns a boxed error, where `?` and `.await`
+# both work. A block marked ```rust,ignore is a fragment, and is counted and skipped:
+# the page should say why it is one.
+#
+# Four pages are left out, as something else holds them. Each listing in the quick
+# start is a part of examples/basic-service, and each in the tutorial a part of
+# examples/todo-api, which tests/metadata_sync.rs checks. The background jobs and
+# idempotency keys guides are doctests of `axa`, in src/lib.rs.
+#
+# A listing builds against axa with no database feature unless the line before its
+# fence names another set:
+#
+#   <!-- listing: postgres-sqlx -->
+#   <!-- listing: postgres-seaorm -->
+#
+# A listing that uses what the listing before it declared says so, and is compiled as
+# the end of that one:
+#
+#   <!-- listing: continues -->
+#
+# A listing that leans on the reader's own code, such as their `App` or a `ctx` in
+# scope, is given stand-ins that the page does not show. They are compiled before the
+# listing, in the same module, or the same function when either holds a statement:
+#
+#   <!-- listing-setup
+#   struct App;
+#   -->
+#
+# Usage: bin/docs-listings [PAGE...]     default: every docs/*/index.md and
+#                                        help/*/index.md but those four
+set -eu
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P) && cd "$ROOT"
+
+out="$ROOT/target/docs-listings"
+rm -rf "$out"
+for set in none postgres-sqlx postgres-seaorm; do
+  mkdir -p "$out/$set/src"
+  printf '#![allow(dead_code, unused, missing_docs)]\n' > "$out/$set/src/lib.rs"
+done
+
+if [ "$#" -eq 0 ]; then
+  for page in docs/*/index.md help/*/index.md; do
+    case "$page" in
+      docs/quickstart/index.md | docs/tutorial/index.md) ;;
+      help/background-jobs/index.md | help/idempotency-keys/index.md) ;;
+      *) set -- "$@" "$page" ;;
+    esac
+  done
+fi
+
+for page in "$@"; do
+  awk -v out="$out" -v page="$page" '
+    function slug(s) { gsub(/[^a-z0-9]+/, "_", s); return s }
+    /^<!-- listing-setup$/ { in_setup = 1; setup = ""; next }
+    in_setup && /^-->$/ { in_setup = 0; next }
+    in_setup {
+      if ($0 ~ /^(let|for|if|assert[a-z_]*!) ?/) setup_statements = 1
+      setup = setup $0 "\n"; next
+    }
+    /^<!-- listing: [a-z-]+ -->$/ { marked = $3; next }
+    /^```rust,ignore/ { fragments++; marked = ""; setup = ""; setup_statements = 0; skip = 1; next }
+    /^```rust$/ && marked == "continues" {
+      if (file == "") { printf "%s:%d: nothing to continue\n", page, NR > "/dev/stderr"; exit 1 }
+      marked = ""; inside = 1; listings++
+      body = body setup; if (setup_statements) statements = 1
+      setup = ""; setup_statements = 0; next
+    }
+    /^```rust$/ {
+      set = (marked == "") ? "none" : marked; marked = ""
+      name = slug(page) "_line_" NR
+      file = out "/" set "/src/" name ".rs"
+      printf "mod %s;\n", name >> (out "/" set "/src/lib.rs")
+      inside = 1; body = setup; statements = setup_statements; listings++
+      setup = ""; setup_statements = 0; next
+    }
+    /^```/ {
+      if (inside) {
+        printf "// %s:%d\n", page, NR > file
+        if (statements) {
+          # In a block of its own, so that a listing may end in an expression.
+          print "async fn listing() -> Result<(), Box<dyn std::error::Error>> {\nlet _listing = {" > file
+          printf "%s", body > file
+          print "};\nOk(())\n}" > file
+        } else {
+          printf "%s", body > file
+        }
+        close(file)
+      }
+      inside = 0; skip = 0; next
+    }
+    inside {
+      if ($0 ~ /^(let|for|if|assert[a-z_]*!) ?/) statements = 1
+      body = body $0 "\n"; next
+    }
+    !skip && !/^[[:space:]]*$/ { marked = "" }
+    END { if (listings + fragments) printf "%s: %d listings, %d fragments\n", page, listings, fragments }
+  ' "$page"
+done
+
+manifest() {
+  cat <<EOF
+[package]
+name = "docs-listings-$1"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+axa = { path = "$ROOT", features = [$2] }
+axa-test = { path = "$ROOT/crates/axa-test" }
+authentication-verifier = "0.9"
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tracing = "0.1"
+$3
+
+# Standalone, not a member of the axa workspace.
+[workspace]
+EOF
+}
+manifest none '"paseto", "upload", "webhooks", "http-client", "tera", "openapi"' '' > "$out/none/Cargo.toml"
+manifest postgres-sqlx '"postgres-sqlx", "paseto", "outbox-encryption"' \
+  'sqlx = { version = "0.9.1", default-features = false, features = ["postgres"] }' > "$out/postgres-sqlx/Cargo.toml"
+manifest postgres-seaorm '"postgres-seaorm", "queue"' 'sea-orm = "2.0"
+validator = { version = "0.21", features = ["derive"] }' > "$out/postgres-seaorm/Cargo.toml"
+
+for set in none postgres-sqlx postgres-seaorm; do
+  if [ "$(wc -l < "$out/$set/src/lib.rs")" -le 1 ]; then
+    echo "== $set: no listings"
+    continue
+  fi
+  echo "== $set"
+  # The repository's lock file, so the listings build against the versions CI tests.
+  cp Cargo.lock "$out/$set/Cargo.lock"
+  (cd "$out/$set" && CARGO_TARGET_DIR="$out/target" cargo check --tests --quiet)
+done
+echo "every listing compiles"

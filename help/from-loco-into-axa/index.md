@@ -126,7 +126,42 @@ comment on each. A function with no `.await` left should stop being `async`.
 
 Then add the part Loco did for you, which is what makes the flow readable:
 
-```rust,ignore
+<!-- listing: postgres-seaorm -->
+<!-- listing-setup
+use axa::prelude::*;
+use axum::Router as AxumRouter;
+
+mod migration {
+    pub use axa::postgres_seaorm::sea_orm_migration::prelude::*;
+
+    pub struct Migrator;
+
+    impl MigratorTrait for Migrator {
+        fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+            Vec::new()
+        }
+    }
+}
+
+pub struct App;
+
+impl App {
+    pub fn routes(_ctx: &AppContext) -> AppRoutes {
+        AppRoutes::with_default_routes()
+    }
+
+    pub async fn after_routes(router: AxumRouter, _ctx: &AppContext) -> Result<AxumRouter> {
+        Ok(router)
+    }
+
+    pub async fn truncate(_ctx: &AppContext) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn register_tasks(_tasks: &mut Tasks) {}
+}
+-->
+```rust
 use axa::{
     Environment, Error, Result,
     cli::{Cli, Command, DbCommand},
@@ -255,7 +290,20 @@ it after `serve` returns.
 
 Change only the imports and the body of `main`:
 
-```rust,ignore
+<!-- listing-setup
+mod my_service {
+    pub mod app {
+        pub struct App;
+
+        impl App {
+            pub async fn run(_cli: axa::cli::Cli) -> axa::Result<()> {
+                Ok(())
+            }
+        }
+    }
+}
+-->
+```rust
 use my_service::app::App;
 
 #[tokio::main]
@@ -323,7 +371,46 @@ move to `Defaults`, or large uploads start failing.
 Implement `TestApp`, so `request::<App, _, _>` keeps working and test bodies do
 not change:
 
-```rust,ignore
+<!-- listing: postgres-seaorm -->
+<!-- listing-setup
+use axa::prelude::*;
+use axa::{
+    Environment, Error, Result,
+    config::{Config as ServiceConfig, Defaults},
+};
+use axa_test::prelude::*;
+use migration::{Migrator, MigratorTrait};
+
+mod migration {
+    pub use axa::postgres_seaorm::sea_orm_migration::prelude::*;
+
+    pub struct Migrator;
+
+    impl MigratorTrait for Migrator {
+        fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+            Vec::new()
+        }
+    }
+}
+
+fn defaults() -> Defaults {
+    Defaults::default()
+}
+
+pub struct App;
+
+impl App {
+    pub async fn context(environment: Environment, config: ServiceConfig) -> Result<AppContext> {
+        let db = axa::db::connect(&config.database).await?;
+        Ok(AppContext::new(environment, db, config))
+    }
+
+    pub async fn router(ctx: &AppContext) -> Result<axum::Router> {
+        AppRoutes::with_default_routes().into_app(ctx.clone())
+    }
+}
+-->
+```rust
 impl TestApp for App {
     async fn boot_test() -> Result<BootResult> {
         let environment = Environment::Test;
@@ -372,7 +459,24 @@ Loco's `seed::<App>` loaded YAML fixtures. Write a small helper instead, and use
 
 The trait is the same. Registration is synchronous and takes `&mut Queue`:
 
-```rust,ignore
+<!-- listing: continues -->
+<!-- listing-setup
+use axa::queue::Queue;
+
+struct BulkJobWorker;
+
+#[async_trait]
+impl BackgroundWorker<()> for BulkJobWorker {
+    fn build(_ctx: &AppContext) -> Self {
+        Self
+    }
+
+    async fn perform(&self, _args: ()) -> Result<()> {
+        Ok(())
+    }
+}
+-->
+```rust
 pub fn connect_workers(ctx: &AppContext, queue: &mut Queue) -> Result<()> {
     queue.register(BulkJobWorker::build(ctx));
     Ok(())
@@ -421,7 +525,20 @@ feature, and the queue when there is one. Anything else your service owns goes i
 named check, set in `App::context` before building the routes. Never a third-party
 API: a pod that is not ready gets no traffic at all.
 
-```rust,ignore
+<!-- listing-setup
+#[derive(Clone)]
+struct Client;
+
+impl Client {
+    async fn ping(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+let client = Client;
+let mut ctx: axa::AppContext = todo!();
+-->
+```rust
 ctx.health_checks = axa::health::Checks::new().add("search", move || {
     let client = client.clone();
     async move { client.ping().await }
@@ -564,7 +681,7 @@ Finally, **start the real binary**, because tests do not cover this:
 ```sh
 APP_ENV=production cargo run -- check   # non-zero with no DB_URL
 APP_ENV=production cargo run -- start   # refuses to boot with no DB_URL
-curl -i localhost:<port>/_health
+curl -i localhost:<port>/_health/live
 ```
 
 Check that it refuses bad production settings, serves requests, returns the

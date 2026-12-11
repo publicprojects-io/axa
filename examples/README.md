@@ -74,6 +74,11 @@ async fn main() -> Result<()> {
 - **A database.** With a feature such as `postgres-sqlx`, name the database in
   `Defaults`, open the pool with `axa::db::connect(&config.database)`, and pass it where
   this passes `()`. `/_health/ready` then asks it.
+- **A refused start.** Most of the examples move the body of `main` into `run`, and
+  return `axa::cli::exit_code(run().await)`, which writes a refused start as one line,
+  `error: ` and the message, and exits non-zero. `basic-service` returns the `Result`
+  as above, because the quick start is copied from it and builds against the published
+  crate.
 - **Tests.** Build the router with `into_app` and drive it with
   `tower::ServiceExt::oneshot`, with no server running.
 

@@ -74,7 +74,7 @@ The same service both ways: one JSON route under `/api`.
 
 In Axa, `src/main.rs`:
 
-```rust,ignore
+```rust
 use axa::{
     Environment, Result,
     config::{Config, Defaults},

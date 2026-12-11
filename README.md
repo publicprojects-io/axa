@@ -168,7 +168,8 @@ The default port spells the name: a=1, x=24, a=1.
 To go on from here:
 
 - **Try it.** The [quick start](docs/quickstart/index.md) builds, runs, and tests a
-  small service, and [`examples/`](examples/README.md) has six services to run.
+  small service, the [tutorial](docs/tutorial/index.md) reads through one with a
+  database, and [`examples/`](examples/README.md) has six services to run.
 - **Start a service.** Copy the [service template](templates/service-template/README.md).
 - **Take it to production.** See [Running in production](#running-in-production).
 
@@ -563,6 +564,12 @@ and other secrets redacted, and exits, non-zero if refused. It connects to nothi
 and it knows only the settings Axa reads. `Config::apply_cli` applies the `start`
 overrides, and `cli.config(&environment, &defaults)` reads the configuration for the
 command, as `Config::for_task` for a task, with those overrides applied.
+
+A `main` that returns a `Result` has a refused start printed in Rust's debug form,
+`Error: Message("...")`. For the message alone, return
+`axa::cli::exit_code(run().await)` from a `main` whose type is
+`std::process::ExitCode`: it writes `error: ` and the message to stderr, and gives
+failure.
 
 `health` asks the server running on this machine for `/_health/live`, or
 `/_health/ready` with `--ready`, and exits non-zero unless it answers `2xx` within 5

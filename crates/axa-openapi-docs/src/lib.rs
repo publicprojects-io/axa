@@ -32,6 +32,33 @@
 //! and carries a Subresource Integrity hash for each file, and the browser
 //! refuses anything that does not match. The hashes in this crate were checked
 //! against the package published on npm.
+//!
+//! # Without the CDN
+//!
+//! Some networks, a hospital's among them, reach no public CDN, and there the page
+//! stays blank. The document needs nothing from outside, so serve it alone, with a
+//! route of the service's own, and read it with whatever viewer the network allows:
+//!
+//! ```
+//! use axa_openapi_docs::SPEC_PATH;
+//! use axum::{Json, Router, routing::get};
+//! use serde_json::json;
+//!
+//! let spec = json!({
+//!     "openapi": "3.1.0",
+//!     "info": { "title": "Places", "version": "1.0.0" },
+//!     "paths": {},
+//! });
+//! let app: Router = Router::new().route(
+//!     SPEC_PATH,
+//!     get(move || {
+//!         let spec = spec.clone();
+//!         async move { Json(spec) }
+//!     }),
+//! );
+//! ```
+//!
+//! [`drift`] and [`dangling_refs`] check the document in a test either way.
 
 mod routes;
 

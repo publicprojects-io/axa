@@ -38,8 +38,27 @@ building the listings under `docs/` in CI (T-141), so that they cannot go stale 
 4. **Reach and review** (T-139, T-140): Axa on the organisation's site, and the guide read
    by someone who holds the standards' texts.
 
+**After the 0.26.1 release, the same day.** The work that needed no decision is done,
+and is not yet released:
+
+- Every Rust listing under `docs/` and `help/` that can stand alone is compiled in CI
+  by `bin/docs-listings` (T-141), and a first pass over the guides fixed two errors.
+- A [tutorial](docs/tutorial/index.md) reads through the to-do example on Postgres,
+  held to the example by a test (T-142), and a test holds the configuration page to
+  the settings the code reports (T-143).
+- `axa::cli::exit_code` writes a refused start as one plain line (T-137). The quick
+  start and the template take it up in the release that carries it.
+- [A FIPS 140 build](help/fips-140/index.md) is written down from the libraries'
+  sources, and says that only outbound TLS would be inside the module (T-136). One
+  build was made by hand, on one platform, and kept the post-quantum hybrid.
+- Serving the OpenAPI document alone, for a network with no CDN, is documented (T-135).
+
+What is left needs the owner or someone outside: the decisions in T-133, a consumer for
+the rest of T-135, T-136, and T-138, the organisation's site (T-139), and a reader who
+holds the standards' texts (T-140).
+
 The acceptance criteria are in
-[tasks T-126 to T-141](tasks.md#regulated-production-readiness-10-december-2026).
+[tasks T-126 to T-143](tasks.md#regulated-production-readiness-10-december-2026).
 
 ## Production readiness review, 18 November 2026
 

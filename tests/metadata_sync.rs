@@ -385,18 +385,12 @@ fn strip_inline_code(line: &str) -> String {
     out
 }
 
-/// The quick start is what a newcomer types first, so each of its Rust listings is a
-/// run of lines from an example that CI builds, lints, and tests. A listing marked
-/// `rust,ignore` is a fragment, and is not checked.
-#[test]
-fn quickstart_listings_are_copied_from_the_basic_service_example() {
-    let root = repo_root();
-    let guide = std::fs::read_to_string(root.join("docs/quickstart/index.md")).unwrap();
-    let example = std::fs::read_to_string(root.join("examples/basic-service/src/main.rs")).unwrap();
-
+/// Each Rust listing of a page, which is a fence marked `rust` alone. One marked
+/// `rust,ignore` is a fragment, and is left out.
+fn rust_listings(page: &str) -> Vec<String> {
     let mut listings = Vec::new();
     let mut listing: Option<String> = None;
-    for line in guide.lines() {
+    for line in page.lines() {
         match listing.as_mut() {
             Some(text) if line == "```" => {
                 listings.push(std::mem::take(text));
@@ -410,6 +404,18 @@ fn quickstart_listings_are_copied_from_the_basic_service_example() {
             None => {}
         }
     }
+    listings
+}
+
+/// The quick start is what a newcomer types first, so each of its Rust listings is a
+/// run of lines from an example that CI builds, lints, and tests. A listing marked
+/// `rust,ignore` is a fragment, and is not checked.
+#[test]
+fn quickstart_listings_are_copied_from_the_basic_service_example() {
+    let root = repo_root();
+    let guide = std::fs::read_to_string(root.join("docs/quickstart/index.md")).unwrap();
+    let example = std::fs::read_to_string(root.join("examples/basic-service/src/main.rs")).unwrap();
+    let listings = rust_listings(&guide);
 
     assert!(
         listings.len() >= 6,
@@ -427,6 +433,74 @@ fn quickstart_listings_are_copied_from_the_basic_service_example() {
     for needed in ["async fn main()", "fn routes()", "#[tokio::test]"] {
         assert!(all.contains(needed), "the quick start lost {needed}");
     }
+}
+
+/// The tutorial reads through the to-do example, so each of its Rust listings is a run
+/// of lines from that example, which CI tests against a real Postgres, and its one SQL
+/// listing is the example's migration.
+#[test]
+fn tutorial_listings_are_copied_from_the_todo_api_example() {
+    let root = repo_root();
+    let tutorial = std::fs::read_to_string(root.join("docs/tutorial/index.md")).unwrap();
+    let example = std::fs::read_to_string(root.join("examples/todo-api/src/main.rs")).unwrap();
+    let listings = rust_listings(&tutorial);
+
+    assert!(
+        listings.len() >= 8,
+        "the tutorial has {} checked Rust listings, and should have its settings, \
+         migrations, types, handlers, routes, main, and a test",
+        listings.len()
+    );
+    for text in &listings {
+        assert!(
+            example.contains(text.as_str()),
+            "this tutorial listing is not in examples/todo-api/src/main.rs:\n{text}"
+        );
+    }
+    let all = listings.concat();
+    for needed in ["async fn run()", "fn routes()", "#[tokio::test]"] {
+        assert!(all.contains(needed), "the tutorial lost {needed}");
+    }
+
+    let migration = std::fs::read_to_string(
+        root.join("examples/todo-api/migrations/20261111150000_create_todos.sql"),
+    )
+    .unwrap();
+    assert!(
+        tutorial.contains(migration.trim()),
+        "the tutorial's table is not the example's migration"
+    );
+}
+
+/// An operator sets a service up from the configuration page, so every variable that
+/// `Config::settings` reports, which is every one `check` prints, is named on it.
+#[test]
+fn every_setting_is_on_the_configuration_page() {
+    use axa::{
+        Environment,
+        config::{Config, Defaults},
+    };
+
+    let page = std::fs::read_to_string(repo_root().join("docs/configuration/index.md")).unwrap();
+    let config = Config::from_lookup(&Environment::Test, &Defaults::default(), |_| None).unwrap();
+    let variables: Vec<&str> = config
+        .settings()
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| {
+            name.chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        })
+        .collect();
+    assert!(variables.len() >= 30, "only {} variables", variables.len());
+    let missing: Vec<&str> = variables
+        .into_iter()
+        .filter(|name| !page.contains(&format!("`{name}`")))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "docs/configuration/index.md does not name: {missing:?}"
+    );
 }
 
 /// The guide for regulated services tells an assessor which requirement to read for

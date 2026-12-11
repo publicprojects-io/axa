@@ -99,13 +99,13 @@ Each RFC must include:
 ### Acceptance Criteria
 
 An RFC is accepted when:
-- ✅ All review team concerns have been addressed
-- ✅ The RFC aligns with axa's principles
-- ✅ There is consensus among the maintainers
-- ✅ The RFC follows the template
-- ✅ The RFC is complete and well-written
+- All review team concerns have been addressed
+- The RFC aligns with axa's principles
+- There is consensus among the maintainers
+- The RFC follows the template
+- The RFC is complete and well-written
 
-### Axia's Principles
+### Axa's Principles
 
 All RFCs must align with axa's core principles:
 
@@ -193,9 +193,9 @@ None at this time.
 
 ## Implementation Plan
 
-1. ✅ Create `docs/rfc/index.md` with RFC process documentation
-2. ✅ Create `docs/rfc/text/0000-rfc-process.md` as the first RFC
-3. ✅ Update `llms.txt` and `llms.json` with RFC documentation
+1. Create `docs/rfc/index.md` with RFC process documentation (done)
+2. Create `docs/rfc/text/0000-rfc-process.md` as the first RFC (done)
+3. Update `llms.txt` and `llms.json` with RFC documentation (done)
 4. Update `spec/index.md` to reference the RFC process
 
 ## References

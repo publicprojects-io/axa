@@ -73,7 +73,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 And `main.rs`:
 
-```rust,ignore
+```rust
 use axa::{
     Environment, Result,
     config::{Config, Defaults},

@@ -117,7 +117,8 @@ So that nobody assumes otherwise:
 - It does not encrypt your tables or your backups. It encrypts sessions in Postgres,
   and outbox payloads when asked.
 - It does not end TLS for incoming requests.
-- It is not a FIPS 140 validated build.
+- It is not a FIPS 140 validated build. [A FIPS 140 build](../fips-140/index.md) says
+  what one would take, and which cryptography it would leave outside the module.
 - It does not make backups, or test a restore.
 - It does not collect consent, or classify data.
 - It does not make an interface accessible: see below.

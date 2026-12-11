@@ -632,7 +632,10 @@ level nor `LOG_ENABLE=false` can hide it. In production the list is always empty
 any problem stops the boot. To check them in code:
 
 ```rust
-let config = Config::from_env(&environment, &defaults)?;
+use axa::{Environment, config::{Config, Defaults}};
+
+let environment = Environment::from_env();
+let config = Config::from_env(&environment, &Defaults::default())?;
 
 // Check for warnings
 if !config.logger.warnings.is_empty() {
@@ -651,6 +654,7 @@ if !config.logger.warnings.is_empty() {
 safe to print: a password in a URL, and the value of any name that looks like a
 secret, is replaced with `[redacted]`. The `check` command prints the same list.
 
+<!-- listing: continues -->
 ```rust
 for (name, value) in config.settings() {
     println!("{name}={value}");

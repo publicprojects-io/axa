@@ -4,22 +4,38 @@
 )]
 //! `axa::cli::parse` and `Cli::parse()` as a process meets them: they exit on a bad
 //! argument, on `--help` and `--version`, and, with `1`, on a command that destroys
-//! data where that is refused. A function that exits cannot be called in a test's own
+//! data where that is refused. `cli::exit_code` is here too, as what it writes and the
+//! status it gives are a process's. A function that exits cannot be called in a test's own
 //! process, so this test starts itself again with the arguments it wants read.
 //!
 //! It has no test harness (`harness = false`), so the child's arguments are exactly
 //! the ones given here, and none of the harness's.
 
-use std::process::{Command, Output};
+use std::process::{Command, ExitCode, Output};
 
-use axa::cli::{self, Cli};
+use axa::{
+    Environment,
+    cli::{self, Cli},
+    config::{Config, Defaults},
+};
 use clap::Parser;
 
 /// Set in the child, naming which reader it calls.
 const ROLE: &str = "AXA_CLI_EXIT_TEST_ROLE";
 
-fn main() {
+fn main() -> ExitCode {
     match std::env::var(ROLE).as_deref() {
+        // A `main` that hands a refused configuration to `cli::exit_code`.
+        Ok("exit_code") => {
+            let environment = Environment::from_env();
+            let refused =
+                Config::from_lookup(&environment, &Defaults::default(), |name| match name {
+                    "CORS_ALLOWED_ORIGINS" => Some("*".to_owned()),
+                    "DB_URL" => Some("postgres://localhost/service".to_owned()),
+                    _ => None,
+                });
+            return cli::exit_code(refused.map(|_| ()));
+        }
         Ok("parse") => {
             let cli = cli::parse("svc", "9.9.9", "A test service.");
             println!("read {:?}", cli.command);
@@ -30,6 +46,7 @@ fn main() {
         }
         _ => parent(),
     }
+    ExitCode::SUCCESS
 }
 
 /// Run this binary as the child with `role`, `args`, and the process environment `app_env`.
@@ -105,5 +122,18 @@ fn parent() {
             assert!(text(&output.stdout).contains("read"), "{role}");
         }
     }
+    // A refused start, handed to `cli::exit_code`, exits 1 with the message alone on
+    // stderr: one line, and none of Rust's debug form. An accepted one exits 0, silent.
+    let output = child("exit_code", &[], "production");
+    assert_eq!(output.status.code(), Some(1_i32));
+    let stderr = text(&output.stderr);
+    assert_eq!(
+        stderr,
+        "error: CORS_ALLOWED_ORIGINS must list origins in production, not *\n"
+    );
+    let output = child("exit_code", &[], "development");
+    assert_eq!(output.status.code(), Some(0_i32));
+    assert_eq!(text(&output.stderr), "");
+
     println!("cli_exit: ok");
 }
