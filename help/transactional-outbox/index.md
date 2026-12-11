@@ -145,7 +145,50 @@ the write with `Refused::NotATenant`.
 
 This is ordinary code in `main.rs`, and there is no trait to implement:
 
-```rust,ignore
+<!-- listing: postgres-sqlx -->
+<!-- listing-setup
+use axa::server;
+
+// The service's own rules, broker, and audit table.
+mod consent {
+    pub async fn withdrawn(_tx: &mut sqlx::PgConnection, _key: &str) -> Result<bool, sqlx::Error> {
+        Ok(false)
+    }
+}
+mod death {
+    pub async fn reported(_tx: &mut sqlx::PgConnection, _key: &str) -> Result<bool, sqlx::Error> {
+        Ok(false)
+    }
+}
+mod audit {
+    pub async fn outbox(
+        _tx: &mut sqlx::PgConnection,
+        _attempt: &axa::outbox::Attempt,
+    ) -> Result<(), sqlx::Error> {
+        Ok(())
+    }
+}
+#[derive(Clone)]
+struct Producer;
+struct Sent;
+impl Producer {
+    async fn send(&self, _key: String, _bytes: String) -> Result<Sent, ()> {
+        Ok(Sent)
+    }
+}
+impl Sent {
+    async fn wait(self) -> Result<(), ()> {
+        Ok(())
+    }
+}
+
+let database_url = String::new();
+let producer = Producer;
+let router: axum::Router = todo!();
+let queue: Option<std::sync::Arc<axa::queue::Queue>> = None;
+let config: axa::config::Config = todo!();
+-->
+```rust
 use std::time::Duration;
 use axa::outbox::{Decision, Failure, Outbox, OutboxOptions};
 use tokio::sync::watch;

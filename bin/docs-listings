@@ -129,7 +129,7 @@ $3
 EOF
 }
 manifest none '"paseto", "upload", "webhooks", "http-client", "tera", "openapi"' '' > "$out/none/Cargo.toml"
-manifest postgres-sqlx '"postgres-sqlx", "paseto", "outbox-encryption"' \
+manifest postgres-sqlx '"postgres-sqlx", "paseto", "outbox-encryption", "queue"' \
   'sqlx = { version = "0.9.1", default-features = false, features = ["postgres"] }' > "$out/postgres-sqlx/Cargo.toml"
 manifest postgres-seaorm '"postgres-seaorm", "queue"' 'sea-orm = "2.0"
 validator = { version = "0.21", features = ["derive"] }' > "$out/postgres-seaorm/Cargo.toml"

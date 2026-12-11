@@ -49,8 +49,8 @@ and is not yet released:
 - `axa::cli::exit_code` writes a refused start as one plain line (T-137). The quick
   start and the template take it up in the release that carries it.
 - [A FIPS 140 build](help/fips-140/index.md) is written down from the libraries'
-  sources, and says that only outbound TLS would be inside the module (T-136). One
-  build was made by hand, on one platform, and kept the post-quantum hybrid.
+  sources, and says that only outbound TLS would be inside the module (T-136). Builds
+  by hand on macOS and Linux kept the FIPS provider and the post-quantum hybrid.
 - Serving the OpenAPI document alone, for a network with no CDN, is documented (T-135).
 
 What is left needs the owner or someone outside: the decisions in T-133, a consumer for

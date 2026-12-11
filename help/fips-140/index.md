@@ -6,8 +6,8 @@ what it cannot cover. Written on 10 December 2026.
 
 Read this first:
 
-- **Axa has no FIPS build in CI.** One was made by hand, once, as
-  [What one build showed](#what-one-build-showed) says. Nothing keeps it working.
+- **Axa has no FIPS build in CI.** Builds were made by hand, as
+  [What the builds showed](#what-the-builds-showed) says. Nothing keeps them working.
 - The steps come from the source of `rustls` 0.23.48 and `aws-lc-rs` 1.19.0, the
   versions in Axa's `Cargo.lock`.
 - No FIPS text, certificate, or security policy was read. No cryptographer or assessor
@@ -79,12 +79,14 @@ From the `rustls` manual and the `aws-lc-rs` README:
 The two listings are fragments: they need the `fips` feature, which this repository
 does not build.
 
-## What one build showed
+## What the builds showed
 
 On 11 December 2026, a program depending on `axa` 0.26.1 (from this repository, with
-`postgres-sqlx` and `http-client`) and on `rustls` with `fips` was built on macOS
-on Apple silicon, with Go and CMake installed, and run. It did steps 1 to 3, then
-called `axa::tls::install_provider`, then read the installed provider:
+`postgres-sqlx` and `http-client`) and on `rustls` with `fips` was built and run
+twice: on macOS on Apple silicon, and on Linux (Debian 12 on aarch64, in a container,
+with Go 1.19 and CMake 3.25 from Debian). It did steps 1 to 3, then called
+`axa::tls::install_provider`, then read the installed provider. Both gave the same
+results:
 
 | Check | Result |
 |---|---|
@@ -99,11 +101,17 @@ So the post-quantum hybrid stays offered in a FIPS build. A peer that offers onl
 `X25519`, or only ChaCha20-Poly1305, cannot connect to or from it.
 
 The plain `aws-lc-sys` was compiled too, because `aws-lc-rs` names it by default, but
-none of its symbols were in the binary. That was one platform: check yours with
-`nm` or its equivalent.
+none of its symbols were in either binary. Check yours with `nm` or its equivalent.
 
-Not tried: Linux, a container image, a connection to a real server, the `keycloak`,
-`paseto`, `mssql`, or `postgres-toasty` features, and a build without Go or CMake.
+On macOS, the same program then made two `https` requests to public sites through
+`axa::http_client`. Both TLS handshakes completed, and the provider was still the
+FIPS one afterwards. Which group each handshake settled on was not recorded.
+
+On Linux the release build took about nine minutes in the container, most of it the
+FIPS module.
+
+Not tried: x86-64, a connection to a database, the `keycloak`, `paseto`, `mssql`, or
+`postgres-toasty` features, and a build without Go or CMake.
 
 ## Features to leave off, or to account for
 
@@ -132,8 +140,8 @@ A build that uses the module is not a validated service. Before you rely on it:
   processors it was tested on. Yours must be one of them, or your assessor must accept
   the difference.
 - **The algorithms.** The `fips` feature leaves out the key exchange groups and cipher
-  suites the module does not report as approved: [one build](#what-one-build-showed)
-  lists what remained. Whether the certificate covers each of them, `X25519MLKEM768`
+  suites the module does not report as approved: [the builds](#what-the-builds-showed)
+  list what remained. Whether the certificate covers each of them, `X25519MLKEM768`
   above all, is a question for the certificate, not for this build. Check what your
   service negotiates, as
   [the post-quantum guide](../post-quantum-cryptography/index.md#check-what-is-negotiated)

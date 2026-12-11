@@ -16,7 +16,7 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   example by a test, and its responses are from a real run.
 - Docs: [A FIPS 140 build](help/fips-140/index.md) says what a validated module would
   cover in a service on Axa (its outbound TLS), which features keep cryptography
-  outside it, and what the build takes. One build, by hand on one platform, kept the
+  outside it, and what the build takes. Builds by hand on macOS and Linux kept the
   FIPS provider through `axa::tls::install_provider` and still offered
   `X25519MLKEM768`. Nothing in CI builds it.
 - Docs: `axa-openapi-docs` shows how to serve the OpenAPI document alone, for a
@@ -24,7 +24,7 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `bin/docs-listings`, and a CI step that runs it, compiles every Rust listing in the
   pages under `docs/` and `help/` against this repository's `axa`, so a listing that
   names an API which is gone fails a build. `make docs-listings` runs the same.
-  Twenty-eight listings in the guides that were marked as fragments are now compiled,
+  Twenty-nine listings in the guides that were marked as fragments are now compiled,
   with stand-ins for a reader's own code kept in comments the page does not show.
 
 ### Fixed
