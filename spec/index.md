@@ -1301,8 +1301,11 @@ unless `main` is clean, equal to `origin/main`, and contains that commit. It pub
 `axa-problem`, then every other subcrate, then `axa`, then `axa-test`, skipping what is
 already published, and tags the commit `v` and `axa`'s version. `bin/publish --list`
 prints the order and publishes nothing. The owner runs it, by hand. Where Cargo holds
-back versions newer than a minimum age, `--allow-publish-age` lifts that for `axa` and
-`axa-test` alone, which depend on crates published minutes earlier, and for no subcrate.
+back versions newer than a minimum age, `--allow-publish-age` lifts that for the run,
+because `axa`, `axa-test`, and the subcrates that use `axa-problem` depend on crates
+published minutes or hours earlier. Subcrates publish with `--locked`, so `Cargo.lock`
+still decides every third-party version. When crates.io limits the rate of new
+versions, the script waits and tries the crate again.
 The pushed tag starts the workflow that attaches the bill of materials.
 
 ## 6. Decided, not yet built
