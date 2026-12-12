@@ -57,6 +57,8 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `bin/mutants-diff` failed a pull request whose Rust changes were only comments, as if
+  the diff's paths were wrong. It now fails only when added code matches no mutant.
 - Docs: the guide for moving from Loco told the reader to ask `/_health`, which is a
   `404`: the path is `/_health/live`. A listing in the SeaORM guide derived
   `Deserialize` without importing it.
