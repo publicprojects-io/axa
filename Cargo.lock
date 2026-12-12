@@ -86,6 +86,7 @@ checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
 dependencies = [
  "cfg-if",
  "const-random",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -4092,9 +4093,9 @@ dependencies = [
 
 [[package]]
 name = "mssql"
-version = "4.0.1"
+version = "4.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1938a0a8a4442b17a82690e5cbc202c99ca7527807183c6e7dce0ea6e9cb38eb"
+checksum = "94102f399fe28658845b85c5e2ad44ce4d6b72c80fa8ca8c465ed8c4b6d1c19c"
 dependencies = [
  "async-trait",
  "asynchronous-codec",
@@ -6457,7 +6458,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
