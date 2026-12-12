@@ -42,7 +42,9 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `authentication-verifier` 0.10 (T-122).** Both are major versions of crates whose
   types are in these crates' APIs (`axa::mssql::Client`, the verifier and policy a
   `Guard` is built from), so the next release bumps `axa-mssql`,
-  `axa-paseto-auth`, `axa-test`, and `axa`. A service that names either crate
+  `axa-paseto-auth`, `axa-test`, and `axa`. `axa-mssql` is 0.2.0 already: under
+  `mssql` 4 its `Manager` is no longer `UnwindSafe` or `RefUnwindSafe`, which the
+  semver check reports as a break. A service that names either crate
   itself moves to the same version. Neither needed a change to Axa's code.
   - `mssql` 4 uses aws-lc-rs and builds no `ring`, so the `mssql` feature now
     builds none (SRV-24): only `keycloak`, `paseto`, and `postgres-toasty` do, and
