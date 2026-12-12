@@ -172,8 +172,8 @@ AXA_TEST_S3_URL=http://axatest:axatestsecret@localhost:9000/axa-test \
   `make mutants-diff`, or `bin/mutants-diff BASE`, mutates only the lines changed since
   `BASE`, `origin/main` by default, uncommitted ones included, and CI runs it on every
   pull request. It fails when the diff adds Rust code, not only comments, but matches no
-  mutant, which a diff
-  with the wrong path root would do while seeming to pass. CI sets `MUTANTS_MAX=100`, and
+  mutant, which a diff with the wrong path root would do while seeming to pass. CI sets
+  `MUTANTS_MAX=100`, and
   a branch with more mutants than that is skipped with a warning, as it would not finish
   in the hour: run it by hand, with `-- --shard k/n` to split it.
 
