@@ -78,7 +78,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-```rust,ignore
+```rust
 use axa::{
     Environment, Error, Result,
     config::{Config, Defaults},
@@ -209,7 +209,22 @@ layer, and compression after every layer. In Axa, `AppRoutes::into_app` applies 
 standard stack, or you call `middleware::apply` on any router. Add your own layers,
 such as an auth guard, first, and apply the stack last:
 
-```rust,ignore
+<!-- listing-setup
+use axa::{AppContext, routes::AppRoutes};
+use axum::{
+    extract::Request,
+    middleware::{Next, from_fn},
+    response::Response,
+};
+
+async fn require_auth(request: Request, next: Next) -> Response {
+    next.run(request).await
+}
+
+let routes: AppRoutes = todo!();
+let ctx: AppContext = todo!();
+-->
+```rust
 let router = routes.into_router(ctx.clone()).layer(from_fn(require_auth));
 let router = axa::middleware::apply(router, &ctx.config.http)?;
 ```

@@ -122,7 +122,7 @@ server:
 
 In Axa the same service is one file, and every step is in it:
 
-```rust,ignore
+```rust
 use axa::{
     Environment, Result,
     config::{Config, Defaults},

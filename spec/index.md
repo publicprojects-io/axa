@@ -294,6 +294,7 @@ compute is such a figure.
 | CLI-13 | `health` takes `--ready` and `--port`, and `cli::health` asks the server at the configured binding and port, or the port given, for `/_health/live`, or `/_health/ready` with `--ready`. A binding to every address is asked on loopback. It succeeds only on a `2xx`, and fails on any other answer, on one that is not HTTP, on no server, and on no answer within 5 seconds, so a container's health check needs no `curl`. | `health_takes_ready_and_a_port`, `health_passes_on_a_2xx_and_asks_the_path`, `health_fails_on_any_other_answer_or_none`, `health_gives_up_on_a_server_that_does_not_answer`, `the_health_command_asks_the_port_it_is_given` |
 | CLI-14 | `cli::check_with` reads its settings through a lookup it is given, and `cli::health_with` asks for a configuration the service holds, at its internal port or the port given, so neither reads the process environment; `cli::health_from` is `health` with the lookup given. | `check_with_reads_its_settings_through_the_lookup`, `health_with_asks_the_configured_internal_port_or_the_one_given`, `health_from_refuses_a_closed_port_and_a_refused_configuration` |
 | CLI-15 | `Cli::environment` is `--environment`, or else `APP_ENV`. `Cli::config` and `config_from_lookup` read a `task` command's configuration as `Config::for_task` does (CFG-33), and any other's as `Config::from_lookup` does, with `Config::apply_cli` applied. `cli::answer` and `answer_from` answer `check` and `health` as `check_with` and `health_from` do, and give `None` for `start`, `db`, and `task`. | `the_environment_flag_beats_app_env`, `a_commands_configuration_is_read_as_a_task_or_a_start_would_read_it`, `answer_takes_check_and_health_and_leaves_the_rest` |
+| CLI-16 | `cli::exit_code` turns what a `main` ran into the status it returns: success for `Ok`, and for an error, failure, after one line on stderr that is `error: ` and the error's message, with none of Rust's debug form. A control character in the message becomes a space, so one failure is one line. It exits nothing: the status is still the `main`'s to give (CLI-9). | `a_failure_is_written_as_its_message_alone`, `a_failure_with_line_breaks_is_still_one_line`, `exit_code_is_success_for_ok_and_failure_for_an_error` |
 | TSK-1 | A registered task runs with its arguments. | `a_registered_task_runs_with_its_arguments` |
 | TSK-2 | An unknown task, or a missing argument, is an error. | `an_unknown_task_is_an_error`, `a_missing_argument_is_an_error` |
 | TSK-3 | A task marked `development_only` is refused outside development and test. Both the process environment and `--environment` must allow it. Other tasks run anywhere. | `a_task_runs_anywhere_unless_it_says_otherwise`, `a_development_task_needs_both_environments_to_allow_it`, `a_development_task_is_refused_in_production` |
@@ -1238,7 +1239,17 @@ repository's `axa`, not the published one. The multi-tenant test runs as a role 
 not a superuser, so that row-level security applies to it. Every Rust listing in the
 [quick start](../docs/quickstart/index.md) is a run of lines from `examples/basic-service`,
 which `quickstart_listings_are_copied_from_the_basic_service_example` checks, so what a
-newcomer types first is what this job builds and tests. Each requirement that
+newcomer types first is what this job builds and tests. The
+[tutorial](../docs/tutorial/index.md) is held to `examples/todo-api` and its migration
+the same way, by `tutorial_listings_are_copied_from_the_todo_api_example`. Every
+variable that `Config::settings` reports is named on the
+[configuration page](../docs/configuration/index.md), which
+`every_setting_is_on_the_configuration_page` checks. Every other Rust listing under
+`docs/` and `help/`, but those in the two guides that are doctests, is compiled by `bin/docs-listings`, as a module of a throwaway crate, with its
+tests, against this repository's `axa`: a listing that needs a database feature names it
+in a comment before its fence, one that carries on from the listing before it says so,
+one that leans on a reader's own code has stand-ins in a comment the page does not show,
+and a fragment marked `rust,ignore` is counted and skipped. Each requirement that
 [Axa in regulated services](../help/regulated-services/index.md) cites is a row here,
 which `the_regulated_services_guide_cites_only_requirements_the_spec_has` checks:
 
@@ -1246,6 +1257,7 @@ which `the_regulated_services_guide_cites_only_requirements_the_spec_has` checks
 cargo clippy --all-targets -- -D warnings && cargo test    # in each of examples/*
 AXA_TEST_DB_URL=postgres://... cargo test -- --ignored     # in examples/todo-api and examples/multi-tenant
 cargo test --config 'patch.crates-io.axa.path="../.."'    # in templates/service-template
+bin/docs-listings                                          # the listings under docs/ and help/
 ```
 
 Separate jobs check what the code is built from. Actions are pinned to a commit

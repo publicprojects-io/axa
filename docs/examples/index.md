@@ -74,6 +74,7 @@ async fn main() -> Result<()> {
 With the `postgres-sqlx` feature, `AppContext::db` is the sqlx pool, and
 `/_health/ready` asks the database without a check of your own:
 
+<!-- listing: postgres-sqlx -->
 ```rust
 use axa::{Environment, config::{Config, Defaults}, db, logger, prelude::*, server};
 use axa::postgres_sqlx::sqlx;
@@ -302,6 +303,7 @@ handlers read rows as tuples. A sqlx error returned with `?` answers `409` or `4
 violated constraint, `503` when the database cannot serve for now, and otherwise a
 generic `500`:
 
+<!-- listing: postgres-sqlx -->
 ```rust
 use axa::extract::Json;
 use axa::postgres_sqlx::sqlx;
@@ -365,6 +367,7 @@ caller sent. See [`examples/todo-api`](../../examples/todo-api) for the whole se
 A transaction that is dropped without `commit` rolls back, so an early return with `?`
 leaves nothing half done:
 
+<!-- listing: postgres-sqlx -->
 ```rust
 use axa::extract::Json;
 use axa::postgres_sqlx::sqlx;
@@ -415,6 +418,7 @@ async fn transfer_funds(
 With the `postgres-seaorm` feature, `AppContext::db` is a SeaORM `DatabaseConnection`.
 The entity derives need `sea-orm` as a dependency of the service too:
 
+<!-- listing: postgres-seaorm -->
 ```rust
 // In your Cargo.toml:
 // [dependencies]
@@ -972,6 +976,7 @@ async fn test_counter() {
 
 Every error is an RFC 9457 problem. With `App` as in the basic test:
 
+<!-- listing: continues -->
 ```rust
 #[tokio::test]
 async fn test_not_found() {
@@ -1295,6 +1300,7 @@ See [`examples/webhooks`](../../examples/webhooks), which does both.
 
 With the `postgres-sqlx` and `paseto` features:
 
+<!-- listing: postgres-sqlx -->
 ```rust
 use axa::paseto::Tenant;
 use axa::postgres_sqlx::sqlx;

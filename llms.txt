@@ -25,6 +25,7 @@
 ### Documentation Hub
 
 - [docs/README](docs/README.md): Documentation index
+- [docs/tutorial/](docs/tutorial/index.md): Tutorial: a to-do API on Postgres, read part by part (settings, migrations, handlers, problems, readiness, tests), with every listing copied from examples/todo-api
 - [docs/quickstart/](docs/quickstart/index.md): Hands-on tutorial: build, run, and test a small JSON service, with every listing copied from examples/basic-service
 - [docs/choosing-features/](docs/choosing-features/index.md): Feature selection decision tree
 - [docs/features/](docs/features/index.md): Feature selection guide with decision tree
@@ -103,6 +104,7 @@
 - [Background jobs and schedules](help/background-jobs/index.md)
 - [Deployment security checklist](help/security-checklist/index.md)
 - [Rotating keys and credentials](help/key-rotation/index.md)
+- [A FIPS 140 build](help/fips-140/index.md): what a validated module would and would not cover in a service on Axa, and what the build takes; built once by hand, not in CI
 - [Axa in regulated services](help/regulated-services/index.md): for clinical, hospital, and government services: the controls Axa gives, the requirement ids and tests behind each, hazards for a hazard log, and what stays with the service
 - [Health checks](spec/health/index.md)
 

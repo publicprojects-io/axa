@@ -1,6 +1,7 @@
 # Todo API
 
-A todo API on Postgres, with sqlx and Axa's `postgres-sqlx` feature.
+A todo API on Postgres, with sqlx and Axa's `postgres-sqlx` feature. The
+[tutorial](../../docs/tutorial/index.md) reads through it part by part.
 
 ## Run it
 

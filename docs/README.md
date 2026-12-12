@@ -7,6 +7,7 @@ Where to find things, in the order most people need them. This matches Axa 0.26.
 | Page | What you get |
 |---|---|
 | [Quick start](quickstart/index.md) | Build, run, and test a small JSON service. About ten minutes, and every listing is copied from an example that CI tests |
+| [Tutorial: a to-do API on Postgres](tutorial/index.md) | Read through a service with a database, part by part: settings, migrations, handlers, errors, readiness, and tests. About half an hour, and every listing is copied from an example that CI tests |
 | [Example services](../examples/README.md) | Six services to run: hello world, a basic service, a todo API on Postgres, a service many tenants share, webhooks, and file uploads |
 
 ## Learn it
@@ -41,6 +42,7 @@ Where to find things, in the order most people need them. This matches Axa 0.26.
 | [Axa in regulated services](../help/regulated-services/index.md) | For a clinical, hospital, or government service: the controls Axa gives, the requirement and tests behind each, hazards for a hazard log, and what stays yours |
 | [Rotating keys and credentials](../help/key-rotation/index.md) | How to change each secret, and what stops working when you do |
 | [Post-quantum cryptography](../help/post-quantum-cryptography/index.md) | What the opt-in hybrid key exchange reaches |
+| [A FIPS 140 build](../help/fips-140/index.md) | What a validated module would cover in a service on Axa, what it would not, and what the build takes. Built once by hand; not in CI |
 | [Benchmarks](benchmarks/index.md) | Middleware timings, with the machine and build that made them |
 | [Security policy](../SECURITY.md) | Reporting a vulnerability |
 

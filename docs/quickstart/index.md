@@ -290,6 +290,8 @@ Postgres, MySQL, SQLite, and SQL Server with sqlx, SeaORM, Diesel, and Toasty.
 - **Start a real service** from the
   [service template](../../templates/service-template/README.md), which adds CI, a
   dependency policy, and a dev container.
+- **Add a database** with the [tutorial](../tutorial/index.md), which reads through a
+  to-do API on Postgres part by part.
 - **Run the other examples**: [a todo API](../../examples/todo-api/README.md),
   [a service many tenants share](../../examples/multi-tenant/README.md),
   [webhooks](../../examples/webhooks/README.md), and

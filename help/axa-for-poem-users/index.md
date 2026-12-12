@@ -111,7 +111,7 @@ async fn main() -> Result<(), std::io::Error> {
 In Axa, with `axa = "0.26"`, `serde_json`, and `tokio` with `macros` and
 `rt-multi-thread`:
 
-```rust,ignore
+```rust
 use axa::{
     Environment, Result,
     config::{Config, Defaults},
@@ -158,7 +158,22 @@ release build with no `APP_ENV` is production.
 To add a layer of your own, such as an auth guard, build the router, add it, then apply
 the stack last, so that the guard's refusals still get the request id and headers:
 
-```rust,ignore
+<!-- listing-setup
+use axa::{AppContext, routes::AppRoutes};
+use axum::{
+    extract::Request,
+    middleware::{Next, from_fn},
+    response::Response,
+};
+
+async fn require_auth(request: Request, next: Next) -> Response {
+    next.run(request).await
+}
+
+let routes: AppRoutes = todo!();
+let ctx: AppContext = todo!();
+-->
+```rust
 let router = routes.into_router(ctx.clone()).layer(from_fn(require_auth));
 let router = axa::middleware::apply(router, &ctx.config.http)?;
 ```
@@ -215,7 +230,17 @@ Axum. The document comes from somewhere else: written by hand as JSON, or genera
 Since the two are written apart, they can drift, and `axa-openapi-docs` catches that in a
 test instead of preventing it:
 
-```rust,ignore
+<!-- listing-setup
+use axa::openapi::utoipa;
+
+#[derive(utoipa::OpenApi)]
+struct ApiDoc;
+
+fn app_routes() -> axa::routes::AppRoutes {
+    axa::routes::AppRoutes::with_default_routes()
+}
+-->
+```rust
 use axa::{
     health,
     openapi::{dangling_refs, drift, spec_of},

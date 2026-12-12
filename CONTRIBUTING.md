@@ -70,6 +70,20 @@ cargo test --features postgres-sqlx
 make test-fast
 ```
 
+### Changing a listing in the documentation
+
+CI compiles every Rust listing in the pages under `docs/` and `help/`, and `make docs-listings` does
+the same. A listing is compiled as written, with no database feature. One that needs a
+database says so on the line before its fence, with `<!-- listing: postgres-sqlx -->` or
+`<!-- listing: postgres-seaorm -->`. One that uses what the listing before it declared
+has `<!-- listing: continues -->` there. One that leans on the reader's own code, such
+as their `App`, has stand-ins in a `<!-- listing-setup` comment before the fence, which
+the page does not show: never stand in for an Axa item. A fragment that cannot compile alone is marked
+`rust,ignore`, and the text beside it says what it lacks. The quick start is different:
+each of its listings is copied from `examples/basic-service`, and a test checks that.
+The background jobs and idempotency keys guides are doctests of `axa`, so a hidden line
+there starts with `# `, as in any doctest.
+
 ### Changing a published crate's public API
 
 CI's `semver` job compares each published crate that a push or pull request changed,

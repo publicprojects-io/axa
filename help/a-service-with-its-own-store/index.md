@@ -11,7 +11,7 @@ finish.
 An empty `database` in `Defaults` says that Axa holds no database, so production asks
 for no `DB_URL`, and `check` prints none:
 
-```rust,ignore
+```rust
 use axa::config::{Defaults, MB};
 
 pub fn defaults() -> Defaults {
@@ -36,7 +36,33 @@ start if it cannot be opened. A store opened lazily, on the first request, leave
 broken instance answering every request with an error while `/_health/ready` stays
 green, so a load balancer keeps it in rotation.
 
-```rust,ignore
+<!-- listing: continues -->
+<!-- listing-setup
+use std::path::{Path, PathBuf};
+
+use axa::AppContext;
+
+pub struct MyStore;
+
+impl MyStore {
+    pub fn open(_path: &Path) -> axa::Result<Self> {
+        Ok(Self)
+    }
+
+    pub fn in_memory() -> axa::Result<Self> {
+        Ok(Self)
+    }
+
+    pub fn ping(&self) -> axa::Result<()> {
+        Ok(())
+    }
+}
+
+fn store_path() -> axa::Result<PathBuf> {
+    Ok(PathBuf::from("data/store"))
+}
+-->
+```rust
 use std::sync::{Arc, Mutex};
 
 pub type SharedStore = Arc<Mutex<MyStore>>;
@@ -66,7 +92,8 @@ A handler takes the store from the shared store, and answers `503` when it is mi
 which means that `prepare` did not run. That is a service that is not ready, which is
 not the same as a request that is wrong, so it is not a `404` or a `500`:
 
-```rust,ignore
+<!-- listing: continues -->
+```rust
 use axum::http::StatusCode;
 
 fn store(ctx: &AppContext) -> axa::Result<SharedStore> {
@@ -86,7 +113,17 @@ A rate limit or an authentication guard goes inside the standard stack, so that 
 `429` or `401` has a request id and the security headers. `AppRoutes::into_app_with`
 puts it there:
 
-```rust,ignore
+<!-- listing: continues -->
+<!-- listing-setup
+fn routes() -> axa::routes::AppRoutes {
+    axa::routes::AppRoutes::with_default_routes()
+}
+
+fn rate_limit() -> axa::Result<axum::Extension<()>> {
+    Ok(axum::Extension(()))
+}
+-->
+```rust
 pub fn router(ctx: &AppContext) -> axa::Result<axum::Router> {
     routes().into_app_with(ctx.clone(), |router| Ok(router.layer(rate_limit()?)))
 }
@@ -107,7 +144,15 @@ does not read the settings only a listening server uses, such as `PORT` or
 `CORS_ALLOWED_ORIGINS`, so a task an operator runs while the server is misconfigured is
 not refused for them:
 
-```rust,ignore
+<!-- listing: continues -->
+<!-- listing-setup
+use axa::cli::{Cli, Command};
+
+fn tasks() -> axa::task::Tasks {
+    axa::task::Tasks::default()
+}
+-->
+```rust
 pub async fn run(cli: Cli) -> axa::Result<()> {
     let environment = cli.environment();
     // `check` and `health` open nothing, so they work with the store missing.
@@ -139,7 +184,8 @@ pub async fn run(cli: Cli) -> axa::Result<()> {
 from the process environment. Put a store in it the way `prepare` does, often an
 in-memory one, and send requests to the router that `router` builds.
 
-```rust,ignore
+<!-- listing: continues -->
+```rust
 #[tokio::test]
 async fn a_missing_record_is_a_404() {
     let mut ctx = AppContext::for_test(()).unwrap();

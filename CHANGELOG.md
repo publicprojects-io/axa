@@ -5,8 +5,33 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `axa::cli::exit_code` gives a `main` its exit status and writes a refused start as
+  one line, `error: ` and the message, where a `main` that returns a `Result` prints
+  Rust's debug form, `Error: Message("...")` (CLI-16). Every example but
+  `basic-service`, which the quick start is copied from, now uses it.
+- Docs: a [tutorial](docs/tutorial/index.md) that reads through the to-do API example
+  on Postgres part by part, for after the quick start. Its listings are held to the
+  example by a test, and its responses are from a real run.
+- Docs: [A FIPS 140 build](help/fips-140/index.md) says what a validated module would
+  cover in a service on Axa (its outbound TLS), which features keep cryptography
+  outside it, and what the build takes. Builds by hand on macOS and Linux kept the
+  FIPS provider through `axa::tls::install_provider` and still offered
+  `X25519MLKEM768`. Nothing in CI builds it.
+- Docs: `axa-openapi-docs` shows how to serve the OpenAPI document alone, for a
+  network that reaches no public CDN, where the Swagger UI page stays blank.
+- `bin/docs-listings`, and a CI step that runs it, compiles every Rust listing in the
+  pages under `docs/` and `help/` against this repository's `axa`, so a listing that
+  names an API which is gone fails a build. `make docs-listings` runs the same.
+  Twenty-nine listings in the guides that were marked as fragments are now compiled,
+  with stand-ins for a reader's own code kept in comments the page does not show.
+
 ### Fixed
 
+- Docs: the guide for moving from Loco told the reader to ask `/_health`, which is a
+  `404`: the path is `/_health/live`. A listing in the SeaORM guide derived
+  `Deserialize` without importing it.
 - `bin/publish --allow-publish-age` now covers the whole run. In the 0.26.1 release it
   covered `axa` and `axa-test` alone, and the run stopped at the first subcrate that
   depends on `axa-problem`, whose asked-for version was 33 hours old. The script also

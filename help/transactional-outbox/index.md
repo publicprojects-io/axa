@@ -54,7 +54,14 @@ them. It needs `SELECT` and `INSERT` on the records, `UPDATE` on
 
 ## Write the event in the transaction
 
-```rust,ignore
+<!-- listing: postgres-sqlx -->
+<!-- listing-setup
+let pool: sqlx::PgPool = todo!();
+let pid: sqlx::types::Uuid = todo!();
+let name = String::new();
+let payload = serde_json::json!({});
+-->
+```rust
 use axa::outbox::{Event, write};
 
 let mut transaction = pool.begin().await?;
@@ -82,7 +89,13 @@ to prevent.
 For anything else, build one `Writer` at boot, keep it in the service's state, and call
 its `write` or `write_seaorm`:
 
-```rust,ignore
+<!-- listing: postgres-sqlx -->
+<!-- listing-setup
+let secret: Vec<u8> = todo!();
+let event: axa::outbox::Event = todo!();
+let mut transaction: sqlx::Transaction<'static, sqlx::Postgres> = todo!();
+-->
+```rust
 use axa::outbox::{Key, Keys, WriteOptions, Writer};
 
 let writer = Writer::new(WriteOptions {
@@ -103,7 +116,20 @@ depth. The list is empty unless a service fills it.
 
 Where tenants share the service, name the event's tenant, taken from the verified token:
 
-```rust,ignore
+<!-- listing: postgres-sqlx -->
+<!-- listing-setup
+use axa::outbox::{self, Event};
+
+struct Invoice {
+    id: sqlx::types::Uuid,
+}
+
+let invoice: Invoice = todo!();
+let tenant = String::new();
+let payload = serde_json::json!({});
+let mut transaction: sqlx::Transaction<'static, sqlx::Postgres> = todo!();
+-->
+```rust
 let event = Event::new("invoice", "paid", invoice.id.to_string(), payload)
     .for_tenant(tenant.as_str());
 outbox::write(&mut transaction, &event).await?;
@@ -119,7 +145,50 @@ the write with `Refused::NotATenant`.
 
 This is ordinary code in `main.rs`, and there is no trait to implement:
 
-```rust,ignore
+<!-- listing: postgres-sqlx -->
+<!-- listing-setup
+use axa::server;
+
+// The service's own rules, broker, and audit table.
+mod consent {
+    pub async fn withdrawn(_tx: &mut sqlx::PgConnection, _key: &str) -> Result<bool, sqlx::Error> {
+        Ok(false)
+    }
+}
+mod death {
+    pub async fn reported(_tx: &mut sqlx::PgConnection, _key: &str) -> Result<bool, sqlx::Error> {
+        Ok(false)
+    }
+}
+mod audit {
+    pub async fn outbox(
+        _tx: &mut sqlx::PgConnection,
+        _attempt: &axa::outbox::Attempt,
+    ) -> Result<(), sqlx::Error> {
+        Ok(())
+    }
+}
+#[derive(Clone)]
+struct Producer;
+struct Sent;
+impl Producer {
+    async fn send(&self, _key: String, _bytes: String) -> Result<Sent, ()> {
+        Ok(Sent)
+    }
+}
+impl Sent {
+    async fn wait(self) -> Result<(), ()> {
+        Ok(())
+    }
+}
+
+let database_url = String::new();
+let producer = Producer;
+let router: axum::Router = todo!();
+let queue: Option<std::sync::Arc<axa::queue::Queue>> = None;
+let config: axa::config::Config = todo!();
+-->
+```rust
 use std::time::Duration;
 use axa::outbox::{Decision, Failure, Outbox, OutboxOptions};
 use tokio::sync::watch;
@@ -225,7 +294,22 @@ Delivery is at least once, so **dedupe on `event_id`**. An event caught between 
 broker and the ack is published again, and that cannot be closed from this side. The
 inbox does it in the consumer's transaction:
 
-```rust,ignore
+<!-- listing: postgres-sqlx -->
+<!-- listing-setup
+struct Applied;
+
+async fn apply(
+    _transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    _event: &Applied,
+) -> Result<(), sqlx::Error> {
+    Ok(())
+}
+
+let pool: sqlx::PgPool = todo!();
+let event_id: sqlx::types::Uuid = todo!();
+let event = Applied;
+-->
+```rust
 let mut transaction = pool.begin().await?;
 if axa::outbox::inbox::seen(&mut transaction, event_id).await? {
     return Ok(()); // Applied before.
@@ -260,7 +344,12 @@ WHERE o.state = 'failed';
 Once the cause is fixed, put one back with `release`, which records who and why in the
 caller's transaction, beside the service's own audit row:
 
-```rust,ignore
+<!-- listing: postgres-sqlx -->
+<!-- listing-setup
+let event_id: sqlx::types::Uuid = todo!();
+let mut transaction: sqlx::Transaction<'static, sqlx::Postgres> = todo!();
+-->
+```rust
 axa::outbox::release(&mut transaction, event_id, "ops@example.com", "broker_fixed").await?;
 ```
 

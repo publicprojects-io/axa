@@ -703,6 +703,12 @@ jobs:
           (cd fuzz && cargo fmt --check && cargo clippy --bins -- -D warnings)
           (cd benchmarks && cargo fmt --check && cargo clippy --benches -- -D warnings)
 
+      # A listing in docs/ or help/ that names an API which is gone fails here. The
+      # quick start is held to examples/basic-service by tests/metadata_sync.rs instead,
+      # and two guides are doctests.
+      - name: Documentation listings compile
+        run: bin/docs-listings
+
       - name: Service template, against this repository's axa
         working-directory: templates/service-template
         run: |

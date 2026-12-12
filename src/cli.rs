@@ -13,6 +13,7 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    process::ExitCode,
     time::Duration,
 };
 
@@ -521,10 +522,90 @@ pub fn check_report(
     Ok(lines.join("\n") + "\n")
 }
 
+/// The line [`exit_code`] writes for a failure: the error's own words, with no Rust
+/// around them. A control character in the message, a line break among them, becomes a
+/// space, so that one failure is one line in whatever collects stderr, and text inside
+/// an error cannot pass for a line of its own.
+fn failure_line(error: &impl std::fmt::Display) -> String {
+    let message = error.to_string();
+    let message: String = message
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    format!("error: {message}")
+}
+
+/// The exit status for a `main` to return: success for `Ok`, and for an error, failure,
+/// after writing `error: ` and the error's message to stderr as one line.
+///
+/// A `main` that returns a `Result` has its error printed by Rust in debug form, as
+/// `Error: Message("CORS_ALLOWED_ORIGINS must list origins in production, not *")`. The
+/// person who reads a refused start is an operator, so this prints the message alone.
+/// The status is still the service's `main`'s to give: this function exits nothing.
+///
+/// ```no_run
+/// use std::process::ExitCode;
+///
+/// async fn run() -> axa::Result<()> {
+///     // Read the configuration, build the router, serve.
+///     Ok(())
+/// }
+///
+/// #[tokio::main]
+/// async fn main() -> ExitCode {
+///     axa::cli::exit_code(run().await)
+/// }
+/// ```
+#[must_use = "the status is for `main` to return"]
+pub fn exit_code<E: std::fmt::Display>(result: std::result::Result<(), E>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{}", failure_line(&error));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::REDACTED;
+
+    #[test]
+    fn a_failure_is_written_as_its_message_alone() {
+        let refused =
+            Config::from_lookup(
+                &Environment::Production,
+                &Defaults::default(),
+                |name| match name {
+                    "CORS_ALLOWED_ORIGINS" => Some("*".to_owned()),
+                    "DB_URL" => Some("postgres://localhost/service".to_owned()),
+                    _ => None,
+                },
+            )
+            .unwrap_err();
+        let line = failure_line(&refused);
+        assert!(line.starts_with("error: "), "{line}");
+        assert!(line.contains("CORS_ALLOWED_ORIGINS"), "{line}");
+        // Nothing of Rust's debug form: no variant name, no quotes around the message.
+        assert!(!line.contains("Message("), "{line}");
+        assert!(!line.contains('"'), "{line}");
+        assert!(!line.contains('\n'), "{line}");
+    }
+
+    #[test]
+    fn a_failure_with_line_breaks_is_still_one_line() {
+        let line = failure_line(&"first\nerror: forged\r\nthird\ttab");
+        assert_eq!(line, "error: first error: forged  third tab");
+    }
+
+    #[test]
+    fn exit_code_is_success_for_ok_and_failure_for_an_error() {
+        let ok: Result<()> = Ok(());
+        assert_eq!(exit_code(ok), ExitCode::SUCCESS);
+        assert_eq!(exit_code(Err::<(), _>("refused")), ExitCode::FAILURE);
+    }
 
     #[test]
     fn reading_the_process_arguments_agrees_between_parse_paths() {
