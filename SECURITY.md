@@ -32,6 +32,19 @@ one under change control, should plan for that: pin a version, read each release
 changelog for a `Security` section, and keep an upgrade rehearsed. The question is open
 again when 1.0 is near.
 
+## Verifying a release
+
+From the release after 0.26.1, each `v` tag is signed with an SSH key named in
+[`.github/allowed_signers`](.github/allowed_signers), and the crates are published by
+[`publish.yml`](.github/workflows/publish.yml) with crates.io trusted publishing, so
+crates.io records the workflow run that published each version. To check a tag:
+
+```sh
+git -c gpg.ssh.allowedSignersFile=.github/allowed_signers tag -v vX.Y.Z
+```
+
+Tags up to `v0.26.1` are annotated, not signed.
+
 ## Scope
 
 In scope is every crate in this repository: `axa`, `axa-test`, and the `axa-*` crates

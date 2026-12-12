@@ -1,0 +1,60 @@
+name: Publish
+
+# Publishes a release to crates.io from a tag the owner signed with `bin/publish --tag`,
+# with crates.io trusted publishing: the job trades GitHub's OIDC identity for a crates.io
+# token that lasts for this job alone, so no long-lived token is stored anywhere (T-133).
+# Each crate's trusted-publishing settings on crates.io name this file and the
+# `release` environment, which waits for the owner's approval and admits only tags.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: publish to crates.io
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: release
+    permissions:
+      contents: read
+      # To read CI's result for the tagged commit.
+      checks: read
+      # To ask GitHub for the OIDC token crates.io takes in exchange for its own.
+      id-token: write
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The tag object, for its signature, and main, to find the commit on it.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The tag is signed, and its commit is on main and passed CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          git -c gpg.ssh.allowedSignersFile=.github/allowed_signers tag -v "$TAG"
+          commit=$(git rev-parse "$TAG^{commit}")
+          git merge-base --is-ancestor "$commit" origin/main
+          conclusion=$(gh api "repos/$GITHUB_REPOSITORY/commits/$commit/check-runs?check_name=check" --jq '[.check_runs[].conclusion] | if index("success") then "success" else "none" end')
+          if [ "$conclusion" != success ]; then
+            echo "CI's check has not passed on $commit" >&2
+            exit 1
+          fi
+      - run: rustup toolchain install stable --profile minimal
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - name: Publish every crate
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: bin/publish --ci

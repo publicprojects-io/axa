@@ -461,7 +461,7 @@ These use the `paseto` feature. The verifier and policy types come from the
 ```toml
 [dependencies]
 axa = { version = "0.26.1", features = ["paseto"] }
-authentication-verifier = "0.9"
+authentication-verifier = "0.10"
 ```
 
 ### Basic Route Protection

@@ -53,7 +53,12 @@ and is not yet released:
   by hand on macOS and Linux kept the FIPS provider and the post-quantum hybrid.
 - Serving the OpenAPI document alone, for a network with no CDN, is documented (T-135).
 
-What is left needs the owner or someone outside: the decisions in T-133, a consumer for
+On 12 December the owner decided T-122, T-125, and T-133: `mssql` 4 and
+`authentication-verifier` 0.10 are taken, the old Postgres 18 volume is gone, and a
+release is published from CI with trusted publishing under a signed tag.
+
+What is left needs the owner or someone outside: setting up trusted publishing on
+crates.io with `bin/trusted-publishing` before the next release, a consumer for
 the rest of T-135, T-136, and T-138, the organisation's site (T-139), and a reader who
 holds the standards' texts (T-140).
 

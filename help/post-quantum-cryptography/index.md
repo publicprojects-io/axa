@@ -18,7 +18,7 @@ axa = { version = "…", features = ["post-quantum-cryptography"] }
 Classical groups are still accepted, so an old peer connects as before, with no error to
 tell you.
 
-With the `mssql` or `postgres-toasty` features, `ring` is built too, and rustls then picks
+With the `postgres-toasty` feature, `ring` is built too, and rustls then picks
 neither by itself. Call `axa::tls::install_provider()` as the first line of `main`, before
 anything else connects.
 

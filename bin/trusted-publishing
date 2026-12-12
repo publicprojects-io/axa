@@ -1,0 +1,61 @@
+#!/bin/sh
+# Set up crates.io trusted publishing for every crate bin/publish releases, so that
+# .github/workflows/publish.yml can publish them with a token that lasts one job (T-133).
+#
+# The owner runs it once, and again for a crate added later. It needs a crates.io API
+# token with the trusted-publishing scope, made at https://crates.io/settings/tokens, in
+# CRATES_IO_TOKEN. The token is sent to crates.io alone, and can be revoked once this has
+# run: publishing does not use it. For each crate it lists the crate's GitHub
+# configurations and adds one for this repository, publish.yml, and the `release`
+# environment unless that one is there. A crate's owner must have linked a GitHub
+# account and verified an email address on crates.io, or crates.io refuses.
+#
+# After this, crates.io still accepts a publish with an ordinary token. To refuse those,
+# set "Require trusted publishing" in each crate's settings on crates.io.
+#
+# Usage: bin/trusted-publishing [--list]
+#   --list   print the crates and the configuration, and change nothing
+set -eu
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P) && cd "$ROOT"
+
+owner=publicprojects-io
+repository=axa
+workflow=publish.yml
+environment=release
+api=https://crates.io/api/v1/trusted_publishing/github_configs
+agent="axa-bin-trusted-publishing"
+
+crates=$(bin/publish --list | grep -v '^tag: ')
+
+if [ "${1:-}" = --list ]; then
+  echo "$crates"
+  echo "configuration: $owner/$repository, $workflow, environment $environment"
+  exit 0
+fi
+if [ -z "${CRATES_IO_TOKEN:-}" ]; then
+  echo "set CRATES_IO_TOKEN to a crates.io token with the trusted-publishing scope" >&2
+  exit 1
+fi
+
+failed=0
+for crate in $crates; do
+  existing=$(curl -fsS -H "Authorization: $CRATES_IO_TOKEN" -H "User-Agent: $agent" "$api?crate=$crate") || {
+    echo "$crate: could not list its configurations" >&2
+    failed=1
+    continue
+  }
+  if echo "$existing" | jq -e --arg o "$owner" --arg r "$repository" --arg w "$workflow" --arg e "$environment" \
+    '.github_configs[] | select(.repository_owner == $o and .repository_name == $r and .workflow_filename == $w and .environment == $e)' >/dev/null; then
+    echo "$crate: already set up"
+    continue
+  fi
+  body=$(jq -n --arg c "$crate" --arg o "$owner" --arg r "$repository" --arg w "$workflow" --arg e "$environment" \
+    '{github_config: {crate: $c, repository_owner: $o, repository_name: $r, workflow_filename: $w, environment: $e}}')
+  if out=$(curl -fsS -X POST -H "Authorization: $CRATES_IO_TOKEN" -H "User-Agent: $agent" -H "Content-Type: application/json" --data "$body" "$api" 2>&1); then
+    echo "$crate: set up"
+  else
+    echo "$crate: refused: $out" >&2
+    failed=1
+  fi
+done
+exit "$failed"

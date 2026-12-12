@@ -1,0 +1,5 @@
+# The keys that may sign a release tag. bin/publish and the publish workflow check a
+# tag against this file, so a release is traced to its owner's key, not to whoever can
+# push. One line a key: a name, the namespace "git", and an SSH public key. A change
+# here is a change to who can release, and is reviewed as one.
+axa-release namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPJCGooQ55cLoVTXuiJjEOQqfkdiitq54YoaNlZdYIG3

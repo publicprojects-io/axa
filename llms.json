@@ -616,7 +616,7 @@
     },
     {
       "name": "axa-mssql",
-      "version": "0.1.2",
+      "version": "0.2.0",
       "description": "SQL Server pooling, migrations, and test resets for Axum services, over the pure-Rust mssql driver.",
       "feature": "mssql",
       "readme": "crates/axa-mssql/README.md"
