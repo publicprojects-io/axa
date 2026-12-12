@@ -23,9 +23,9 @@ From [the review](spec/regulated-services/index.md) of what a clinical, hospital
 
 **Advice.** T-141 to T-143, T-137, and the written parts of T-135 and T-136 were done after the release, on the branch `regulated-followups`, and are not yet released. What is open needs the owner's decision (T-133), a consumer under P-2 (the rest of T-135, T-136, T-138), another repository (T-139), or a reader outside the project (T-140).
 
-**Remaining work, as of 10 December 2026, 23:15 UTC.** In the order it can be picked up:
+**Remaining work, as of 12 December 2026, 00:10 UTC.** In the order it can be picked up:
 
-1. **Commit and review the branch `regulated-followups`.** T-135 (documentation), T-136 (documentation), T-137, and T-141 to T-143 are in its working tree, not committed. It is stacked on PR #62, the `bin/publish` fix, which passed CI and is not merged. Checked locally on the tree: `make test-fast`, clippy on 1.98 and 1.100, formatting, rustdoc, the six examples, the template, `bin/docs-listings`, and the mutants of the changed lines. Not checked: the semver job, which the publish age blocks locally, and the database suites.
+1. **Merged, 12 December 2026.** PR #62 (the `bin/publish` fix) and PR #63 (T-135 and T-136 documentation, T-137, T-141 to T-143) are on `main`; CI passed 22 of 22 checks on each, #63 again after it moved onto `main`. Not checked: the database suites, locally.
 2. **From about 12 December (T-124).** A fresh project against `axa = "=0.26.1"`, and the local service-template lock.
 3. **In the next release (T-137).** Move `examples/basic-service`, the quick start, and the service template to `cli::exit_code`, together.
 4. **The owner's decisions.** crates.io trusted publishing and signed tags (T-133), `mssql` 4 and `authentication-verifier` 0.10 (T-122), and the old Postgres 18 volume (T-125).
