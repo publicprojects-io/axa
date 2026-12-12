@@ -118,7 +118,7 @@ Not tried: x86-64, a connection to a database, the `keycloak`, `paseto`, `mssql`
 | Feature | Why |
 |---|---|
 | `keycloak`, `paseto` | They build `ring`, which has no certificate, and check token signatures with it |
-| `mssql`, `postgres-toasty` | They build `ring` because their drivers name it. Their connections use the installed provider, so install it first |
+| `postgres-toasty` | It builds `ring` because its driver names it. Its connections use the installed provider, so install it first |
 | `outbox-encryption` | Its algorithm is not an approved one |
 | `session`, `webhooks` | Their cryptography is in Rust libraries with no certificate |
 

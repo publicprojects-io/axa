@@ -26,6 +26,34 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   names an API which is gone fails a build. `make docs-listings` runs the same.
   Twenty-nine listings in the guides that were marked as fragments are now compiled,
   with stand-ins for a reader's own code kept in comments the page does not show.
+- **Releases are published from CI with crates.io trusted publishing, under a signed
+  tag (T-133).** `bin/publish --tag <commit>` signs the tag with `git tag -s`, checks it
+  against `.github/allowed_signers`, and pushes it. The new `publish.yml` workflow, in a
+  `release` environment that waits for the owner's approval and admits only `v*` tags,
+  checks the signature, that the commit is on `main` and passed CI, and the version,
+  then publishes with a crates.io token that lasts for the job. No long-lived crates.io
+  token is used. `bin/trusted-publishing` sets up each crate on crates.io, and
+  `bin/publish --local` keeps the old way as a fallback. `SECURITY.md` says how to check
+  a tag.
+
+### Changed
+
+- **`axa-mssql` takes `mssql` 4, and `axa-paseto-auth` and `axa-test` take
+  `authentication-verifier` 0.10 (T-122).** Both are major versions of crates whose
+  types are in these crates' APIs (`axa::mssql::Client`, the verifier and policy a
+  `Guard` is built from), so the next release bumps `axa-mssql`,
+  `axa-paseto-auth`, `axa-test`, and `axa`. A service that names either crate
+  itself moves to the same version. Neither needed a change to Axa's code.
+  - `mssql` 4 uses aws-lc-rs and builds no `ring`, so the `mssql` feature now
+    builds none (SRV-24): only `keycloak`, `paseto`, and `postgres-toasty` do, and
+    the CI check and `deny.toml` say so. It also makes its enums
+    `#[non_exhaustive]`, lowers `Query::MAX_PARAMETERS` to 2098, counts
+    `rows_affected()` only for statements that report a count, and refuses a
+    malformed UTF-16 string instead of replacing the bad character. Below
+    `Encrypt=strict` it still negotiates TLS 1.2, as the post-quantum guide says.
+  - `authentication-verifier` 0.10 prefers `X25519MLKEM768` on its key-set fetch
+    and no longer uses `ring` for the Keycloak client's TLS. Its token checks are
+    unchanged.
 
 ### Fixed
 

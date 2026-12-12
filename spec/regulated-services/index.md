@@ -95,13 +95,16 @@ standard format, and an assessor asks how a published crate relates to the sourc
 was reviewed. The owner approved `cargo-cyclonedx` on 10 December 2026. `bin/sbom` writes
 a CycloneDX document for `axa` with every feature, CI makes it on every change, and a
 workflow attaches it to a release when a version tag is pushed (T-132). The publish
-script, which was in the maintainer's own files, is `bin/publish` (T-133).
+script, which was in the maintainer's own files, is `bin/publish` (T-133). On 12 December
+2026 the owner decided that a release is published from CI with crates.io trusted
+publishing, from a tag signed with a key named in `.github/allowed_signers`, after the
+owner approves the run in the `release` environment. No long-lived crates.io token is
+used. The first release made this way is the next one.
 
 ## Open, and why each waits
 
 | Gap | Why it matters here | Why it is not done | Task |
 |---|---|---|---|
-| A release is published from the owner's machine with a login, and its tag is not signed | An assessor asks who could have published a crate, and whether the tag is the owner's | Whether crates.io trusted publishing from CI replaces the login, and whether tags are signed, are the owner's decisions | T-133 |
 | Fixes go into the newest minor only | A validated system cannot take a breaking minor to get a security fix. This is the largest barrier to adoption the review found | Decided on 10 December 2026: no support window before 1.0, stated plainly in `SECURITY.md`, the roadmap, and the guide. A second release line for each fix is a standing cost while minors still break. Open again near 1.0 | T-134 |
 | The API documentation page loads its viewer from a public CDN | Clinical networks often block it, and a third-party script on a service's origin needs a justification | Serving the viewer from the service means vendoring its files or a new dependency | T-135 |
 | No FIPS 140 build is documented or tested | Some government buyers require a validated module | [What it takes](../../help/fips-140/index.md) is written down, and one build was made by hand. A build and a CI job wait for a consumer under P-2 | T-136 |

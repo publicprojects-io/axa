@@ -54,9 +54,9 @@ allow = [
 multiple-versions = "warn"
 # One TLS crypto provider, aws-lc-rs, which `axa::tls` installs. `ring` stays only
 # where a dependency names it: for token signatures in `jsonwebtoken` and
-# `rusty_paseto`, and through `rustls`, which Toasty's Postgres driver and `mssql` ask
-# for it. A new crate that depends on it is refused. CI also checks that a build without
-# those four features has none.
+# `rusty_paseto`, and through `rustls`, which Toasty's Postgres driver asks for it. A new
+# crate that depends on it is refused. CI also checks that a build without those three
+# features has none.
 deny = [
     { name = "ring", wrappers = ["jsonwebtoken", "rusty_paseto", "rustls", "rustls-webpki"], reason = "Axa's provider is aws-lc-rs" },
 ]

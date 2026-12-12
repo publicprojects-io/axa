@@ -380,7 +380,7 @@ repeat. These tests need `AXA_TEST_DB_URL`.
 | SRV-22 | A migrations check that panics, while making its future or while it runs, is logged and asked again, so `server::run_once_migrated` goes on waiting. | `a_panicking_migrations_check_retries_until_ready`, `a_migrations_check_that_panics_before_its_future_is_retried` |
 | SRV-21 | `AppContext::for_test` is a context in the `test` environment, with the given database handle, the settings `Config::from_lookup` gives an empty `Defaults::database` and no variables, and an empty store, whatever the process environment holds. | `a_test_context_takes_one_call_and_reads_nothing_from_the_process` |
 | SRV-23 | With `post-quantum-cryptography`, off by default, a TLS 1.3 connection that takes the process's provider prefers the hybrid `X25519MLKEM768`, and negotiates it with a peer that has it; without the feature, `rustls` 0.23.48 and later still prefer `X25519MLKEM768` on aws-lc-rs, while earlier `rustls` 0.23 releases offer it after `X25519`. `axa::http_client`, `axa::storage`, `axa::redis`, the Redis rate limit, both Diesel crates, mail, the Keycloak key fetch, OpenTelemetry export, Postgres Toasty, sqlx, and SQL Server with `Encrypt=strict` agree on it. SQL Server below `strict` stays on TLS 1.2, which has no hybrid. Every cryptographic crate in the build is named in `help/post-quantum-cryptography`. | `with_post_quantum_cryptography_a_handshake_takes_the_hybrid_group`, `the_http_client_agrees_the_hybrid`, `s3_storage_agrees_the_hybrid`, `the_redis_cache_agrees_the_hybrid`, `the_redis_rate_limit_agrees_the_hybrid`, `postgres_diesel_agrees_the_hybrid`, `mysql_diesel_agrees_the_hybrid`, `postgres_toasty_agrees_the_hybrid`, `mail_agrees_the_hybrid`, `the_keycloak_key_fetch_agrees_the_hybrid`, `opentelemetry_export_agrees_the_hybrid`, `sql_server_with_strict_encryption_agrees_the_hybrid`, `sql_server_without_strict_encryption_stays_on_tls_12`, `sqlx_agrees_the_hybrid`, `every_cryptographic_crate_is_in_the_inventory` |
-| SRV-24 | The TLS and the certificate checks of every connection run on aws-lc-rs, which builds AWS-LC, so a C compiler is needed. `ring` is built only with the `keycloak` and `paseto` features, whose `jsonwebtoken` and `rusty_paseto` check and make token signatures with it, and the `postgres-toasty` and `mssql` features, whose drivers name it, though their connections use the installed provider. No sqlx feature built asks for it. `deny.toml` refuses any other dependent. | CI's `cargo tree` checks, `cargo deny check bans` |
+| SRV-24 | The TLS and the certificate checks of every connection run on aws-lc-rs, which builds AWS-LC, so a C compiler is needed. `ring` is built only with the `keycloak` and `paseto` features, whose `jsonwebtoken` and `rusty_paseto` check and make token signatures with it, and the `postgres-toasty` feature, whose driver names it, though its connections use the installed provider. The `mssql` feature does not build it: `mssql` 4 moved to aws-lc-rs. No sqlx feature built asks for it. `deny.toml` refuses any other dependent. | CI's `cargo tree` checks, `cargo deny check bans` |
 
 ### 4.12 SeaORM support
 
@@ -1198,7 +1198,7 @@ cargo test --doc --features idempotency,paseto
 cargo test --workspace --all-features
 cargo test --lib tls::                          # --all-features tests with the hybrid preferred; this, without
 cargo test -p axa-http-client --test tls        # the same, for the HTTP client
-cargo tree -p axa --features <all but keycloak,paseto,postgres-toasty,mssql>   # must show no ring
+cargo tree -p axa --features <all but keycloak,paseto,postgres-toasty>   # must show no ring
 cargo tree --workspace --all-features -e features -i sqlx-core   # must show no _tls-rustls-ring
 cargo doc --workspace --no-deps --all-features
 cargo doc --no-deps -p axa                      # no features: a doc link to a gated item breaks
@@ -1308,17 +1308,29 @@ A version breaks when a public struct gains a field, because services build thes
 by hand. Publish only from a commit where everything above has passed.
 
 [`bin/publish`](../bin/publish) is the release, so that the steps which made a published
-crate can be read beside its source. Given the commit CI passed on, it refuses to run
-unless `main` is clean, equal to `origin/main`, and contains that commit. It publishes
-`axa-problem`, then every other subcrate, then `axa`, then `axa-test`, skipping what is
-already published, and tags the commit `v` and `axa`'s version. `bin/publish --list`
-prints the order and publishes nothing. The owner runs it, by hand. Where Cargo holds
-back versions newer than a minimum age, `--allow-publish-age` lifts that for the run,
-because `axa`, `axa-test`, and the subcrates that use `axa-problem` depend on crates
-published minutes or hours earlier. Subcrates publish with `--locked`, so `Cargo.lock`
-still decides every third-party version. When crates.io limits the rate of new
-versions, the script waits and tries the crate again.
-The pushed tag starts the workflow that attaches the bill of materials.
+crate can be read beside its source. Nothing publishes until the owner signs a tag.
+`bin/publish --tag <commit>` refuses to run unless `main` is clean, equal to
+`origin/main`, and contains the commit CI passed on. It tags that commit `v` and `axa`'s
+version with `git tag -s`, checks the signature against
+[`.github/allowed_signers`](../.github/allowed_signers), and pushes the tag. The tag
+starts [`publish.yml`](../.github/workflows/publish.yml), whose `release` environment
+waits for the owner's approval and admits only `v*` tags. The job checks the signature
+against the same file, that the commit is on `main` and CI's `check` passed on it, and
+that the tag names `axa`'s version. It then trades GitHub's OIDC identity for a crates.io
+token that lasts for the job (trusted publishing) and runs `bin/publish --ci`, which
+publishes `axa-problem`, then every other subcrate, then `axa`, then `axa-test`,
+skipping what is already published. No long-lived crates.io token is used, and
+[`bin/trusted-publishing`](../bin/trusted-publishing) sets up each crate's
+trusted-publishing settings on crates.io. Subcrates publish with `--locked`, so
+`Cargo.lock` still decides every third-party version. When crates.io limits the rate of
+new versions, the script waits and tries the crate again. `bin/publish --list` prints
+the order and publishes nothing.
+`bin/publish --local <commit>` is the fallback for a crate without trusted publishing: it
+publishes from the owner's machine with their login, then signs and pushes the tag.
+Where Cargo holds back versions newer than a minimum age, `--allow-publish-age` lifts
+that for a local run, because `axa`, `axa-test`, and the subcrates that use
+`axa-problem` depend on crates published minutes or hours earlier.
+The pushed tag also starts the workflow that attaches the bill of materials.
 
 ## 6. Decided, not yet built
 
@@ -1326,8 +1338,8 @@ None.
 
 ## 7. Open questions
 
-- **Regulated services.** Whether to publish from CI with signed tags, serve the API viewer without a CDN, and document a
-  FIPS build. See the [review](regulated-services/index.md#open-and-why-each-waits).
+- **Regulated services.** Whether to serve the API viewer without a CDN, and to build
+  FIPS in CI; both wait for a consumer. See the [review](regulated-services/index.md#open-and-why-each-waits).
 - **Multi-tenancy.** TN-1 to TN-11 shipped in 0.13 and 0.14 (T-43 to T-53).
   Two questions remain about consuming Keycloak organization claims and detecting
   statement-mode pooling. See the [tenancy study](tenancy/index.md#open-questions).

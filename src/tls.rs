@@ -7,8 +7,8 @@
 //! boots. A service's own code that runs earlier, such as a test that builds a client
 //! without booting, calls [`install_provider`] itself.
 //!
-//! The `mssql` and `postgres-toasty` features build `ring` too, which their drivers
-//! name. rustls then picks neither by itself, so call [`install_provider`] as the first
+//! The `postgres-toasty` feature builds `ring` too, which its driver names. rustls
+//! then picks neither by itself, so call [`install_provider`] as the first
 //! line of `main`, before anything else connects. The `keycloak` and `paseto` features
 //! also build `ring`, to check and make token signatures, not for TLS.
 //!

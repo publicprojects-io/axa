@@ -310,8 +310,8 @@ impl managed::Manager for Manager {
 /// Fails when the connection string cannot be read or the pool's settings are
 /// invalid.
 pub fn pool(config: &PoolConfig) -> Result<Pool, Error> {
-    // The driver takes the process's rustls provider. It builds ring too, so rustls
-    // would pick neither by itself.
+    // The driver takes the process's rustls provider, and aws-lc-rs with none installed.
+    // Installing it here gives the process the provider Axa's other connections use.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut parsed = parse_connection_string(&config.connection_string)?;
     parsed.command_timeout(config.command_timeout);

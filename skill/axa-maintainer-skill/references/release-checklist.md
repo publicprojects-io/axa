@@ -53,10 +53,17 @@ cargo publish --dry-run -p axa-environment -p axa-postgres-sqlx -p axa -p ...
 
 ## 4. Publish
 
-[`bin/publish`](../../../bin/publish) does this section and the tag in section 5, and the
-owner runs it by hand: `bin/publish --list` shows the order, and
-`bin/publish --allow-publish-age <commit>` publishes from the commit CI passed on. The
-rest of this section is what it does and why, and how to recover when it stops.
+[`bin/publish`](../../../bin/publish) does this section and the tag in section 5.
+`bin/publish --list` shows the order. The owner runs `bin/publish --tag <commit>` with
+the commit CI passed on: it signs the tag and pushes it, which starts
+`.github/workflows/publish.yml`. Approve its run in the `release` environment; it checks
+the signature, the commit, and CI, and publishes with a crates.io token from trusted
+publishing. A crate added since the last release needs `bin/trusted-publishing` first,
+with a crates.io token that has the trusted-publishing scope. If the workflow cannot
+publish, `bin/publish --local [--allow-publish-age] <commit>` publishes from the owner's
+machine and then signs and pushes the tag. The rest of this section is what it does and
+why, and how to recover when it stops: a failed run of the workflow can be run again,
+as published crates are skipped.
 
 Subcrates publish before `axa`, because it depends on them by version. `axa-postgres-job-queue` is
 one of them, as the `queue` feature needs it. `axa-problem` goes before `axa-idempotency-key`, `axa-paseto-auth`, `axa-request-rate-limit`, and `axa-accepts-version-negotiation`, which
@@ -93,11 +100,10 @@ partial publish is a normal state to recover from:
 
 ## 5. Finish
 
-- Tag the published commit with an annotated tag, and push it:
+- `bin/publish --tag` made and pushed the signed tag. Check it:
 
 ```sh
-git tag -a vX.Y.Z -m "axa X.Y.Z" <commit>
-git push origin vX.Y.Z
+git -c gpg.ssh.allowedSignersFile=.github/allowed_signers tag -v vX.Y.Z
 ```
 
 - The pushed tag starts `.github/workflows/release.yml`, which attaches the bill of
