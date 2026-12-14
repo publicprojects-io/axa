@@ -5,6 +5,36 @@ services on Axum and four other frameworks. Each study is in [`spec/compare/`](s
 and the work is in [`tasks.md`](tasks.md). It was written on 10 November 2026. The
 newest section is first.
 
+## Middleware lessons from Roadmaps, 14 December 2026
+
+The [Roadmaps study](spec/lessons/roadmaps/index.md) follows a private editor and
+a public reader sharing one database. Its most useful test asks whether the handler
+ran as well as what status came back. A write can already have happened by the time
+a client sees a refusal.
+
+1. **Check the request boundary first (T-144 to T-146).** Two custom methods on
+   one Axa route produced two distinct warnings. Use one display name for unknown
+   methods in spans and warnings, retaining the original method for the handler.
+   A declared 1,001-byte body reached a non-reading handler with a 1,000-byte limit.
+   Pin down when the limit applies before changing it. Check panic output from the
+   whole process too. The default hook wrote the marker to stderr while the Axa
+   event omitted it.
+2. **Make the examples prove their policy (T-147 and T-148).** Compare the
+   multi-tenant example's mounted operations with an independent access table.
+   Check the owner's data after a refused write. Show where a private read gets
+   `no-store` and how a public response earns its cache headers. MID-21 covers responses setting
+   a cookie unless the handler chose its own caching. MID-22 marks headers sensitive.
+   A request carrying credentials alone gets no such cache directive.
+3. **Show what a service must decide (T-149 and T-150).** A one-time secret needs
+   a durable record of issuance and a retry that omits the secret. An application
+   validating a collection needs a budget for reporting field errors. Both choices
+   belong with the operation.
+
+Start with evidence against the existing contracts. The method display change needs
+a P-2 decision and a note for operators who search logs by custom verb. Keep stricter
+browser rules local to session routes. No new dependency or public configuration
+field is proposed. See [the acceptance criteria](tasks.md#middleware-lessons-from-roadmaps-14-december-2026).
+
 ## Regulated production readiness, 10 December 2026
 
 A [review](spec/regulated-services/index.md) asked what a service in a hospital, a clinic,
@@ -168,8 +198,8 @@ and several are breaking, so they belong in 0.11 with the other breaking changes
    database, across all four database crates.
 5. `Permissions-Policy`, `cross-origin-opener-policy`, and `cross-origin-resource-policy`
    in the standard security headers, each overridable as the existing ones are.
-6. `no-store` on responses that set a cookie or carry a credential, and no compression of
-   them, against BREACH.
+6. `no-store` on responses setting a cookie unless the handler chose its own caching.
+   Compression skips responses setting a cookie or carrying `no-store` (MID-21).
 7. Credential headers marked sensitive in the standard stack, so no layer logs them.
 8. Request metrics by route template in `axa-prometheus-metrics`, with one `unmatched` label
    for requests that match no route. It needs nothing new, and without it the crate measures
