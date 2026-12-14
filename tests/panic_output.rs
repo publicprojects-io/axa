@@ -1,5 +1,6 @@
 #![allow(
     clippy::unwrap_used,
+    clippy::panic,
     reason = "RCA-SCOPE-4: tests may unwrap, expect and index"
 )]
 //! Where a handler's panic is written, as a process sees it (MID-6).

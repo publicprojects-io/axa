@@ -1,5 +1,6 @@
 #![allow(
     clippy::unwrap_used,
+    clippy::expect_used,
     reason = "RCA-SCOPE-4: tests may unwrap, expect and index"
 )]
 //! Logging from the standard middleware stack.
@@ -191,25 +192,20 @@ async fn send_made_up_methods(app: &Router, config: &Http) {
 /// handler still saw each as sent (MID-10, ERR-22).
 fn the_methods_are_bounded(logs: &str, seen: &[String]) {
     assert_eq!(seen, ["PURGE", "FROB", "GET"]);
-    let refusing: Vec<&str> = logs
+    // The method each of the handler's lines was logged under.
+    let logged: Vec<&str> = logs
         .lines()
         .filter(|line| line.contains("inside the refusing route"))
+        .filter_map(|line| line.split("method=").nth(1)?.split_whitespace().next())
         .collect();
-    assert_eq!(refusing.len(), 3, "{logs}");
-    assert!(refusing[0].contains("method=_OTHER"), "{}", refusing[0]);
-    assert!(refusing[1].contains("method=_OTHER"), "{}", refusing[1]);
-    assert!(refusing[2].contains("method=GET"), "{}", refusing[2]);
-    let warnings: Vec<&str> = logs
+    assert_eq!(logged, ["_OTHER", "_OTHER", "GET"], "{logs}");
+    // What each warning names, one for the two made-up methods and one for `GET`.
+    let warned: Vec<&str> = logs
         .lines()
-        .filter(|line| line.contains("a plain-text 400 Bad Request answer on"))
+        .filter_map(|line| line.split("a plain-text 400 Bad Request answer on ").nth(1))
+        .filter_map(|rest| rest.split(" was sent").next())
         .collect();
-    assert_eq!(warnings.len(), 2, "{logs}");
-    assert!(
-        warnings[0].contains("on _OTHER /refuses"),
-        "{}",
-        warnings[0]
-    );
-    assert!(warnings[1].contains("on GET /refuses"), "{}", warnings[1]);
+    assert_eq!(warned, ["_OTHER /refuses", "GET /refuses"], "{logs}");
     let tenant = logs
         .lines()
         .find(|line| line.contains("inside the tenant route"))
