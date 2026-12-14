@@ -5,12 +5,16 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-14
+
+This covers `axa` 0.27.0, `axa-mssql` 0.2.0, `axa-paseto-auth` 0.8.0, and `axa-test` 0.18.0. Every other crate keeps its published version. It is a minor release because `mssql` 4 and `authentication-verifier` 0.10 are in these crates' APIs: see [Upgrading to Axa 0.27](help/upgrading-to-0.27/index.md).
+
 ### Added
 
 - `axa::cli::exit_code` gives a `main` its exit status and writes a refused start as
   one line, `error: ` and the message, where a `main` that returns a `Result` prints
-  Rust's debug form, `Error: Message("...")` (CLI-16). Every example but
-  `basic-service`, which the quick start is copied from, now uses it.
+  Rust's debug form, `Error: Message("...")` (CLI-16). Every example, the quick start,
+  and the service template now use it (T-137).
 - Docs: a [tutorial](docs/tutorial/index.md) that reads through the to-do API example
   on Postgres part by part, for after the quick start. Its listings are held to the
   example by a test, and its responses are from a real run.
@@ -41,10 +45,9 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **`axa-mssql` takes `mssql` 4, and `axa-paseto-auth` and `axa-test` take
   `authentication-verifier` 0.10 (T-122).** Both are major versions of crates whose
   types are in these crates' APIs (`axa::mssql::Client`, the verifier and policy a
-  `Guard` is built from), so the next release bumps `axa-mssql`,
-  `axa-paseto-auth`, `axa-test`, and `axa`. `axa-mssql` is 0.2.0 already: under
-  `mssql` 4 its `Manager` is no longer `UnwindSafe` or `RefUnwindSafe`, which the
-  semver check reports as a break. A service that names either crate
+  `Guard` is built from), so `axa-mssql` 0.2.0, `axa-paseto-auth` 0.8.0,
+  `axa-test` 0.18.0, and `axa` 0.27.0 are minor releases. Under `mssql` 4,
+  `axa-mssql`'s `Manager` is also no longer `UnwindSafe` or `RefUnwindSafe`. A service that names either crate
   itself moves to the same version. Neither needed a change to Axa's code.
   - `mssql` 4 uses aws-lc-rs and builds no `ring`, so the `mssql` feature now
     builds none (SRV-24): only `keycloak`, `paseto`, and `postgres-toasty` do, and

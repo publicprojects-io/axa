@@ -27,7 +27,7 @@ Put this in `Cargo.toml`, under the `[package]` table that `cargo new` wrote:
 
 ```toml
 [dependencies]
-axa = "0.26.1"
+axa = "0.27.0"
 axum = "0.8"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -111,12 +111,20 @@ fn config(environment: &Environment) -> Result<Config> {
 }
 ```
 
-And `main`, which reads the settings, starts the logger, builds the router, and
-serves it. `into_app` puts the standard middleware around the routes:
+And `main`, with `run`, which reads the settings, starts the logger, builds the
+router, and serves it. `into_app` puts the standard middleware around the routes.
+`axa::cli::exit_code` turns what `run` returns into the exit status, and writes a
+refused start, such as unsafe production settings, as one line on stderr:
 
 ```rust
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> std::process::ExitCode {
+    // A refused start is written as its message alone, for whoever operates the service.
+    axa::cli::exit_code(run().await)
+}
+
+/// Read the settings, build the router, and serve until told to stop.
+async fn run() -> Result<()> {
     let environment = Environment::from_env();
     let config = config(&environment)?;
     logger::init("basic_service", &config.logger);
@@ -128,7 +136,7 @@ async fn main() -> Result<()> {
 }
 ```
 
-`AppContext::new` takes the settings by value, which is why `main` clones the server
+`AppContext::new` takes the settings by value, which is why `run` clones the server
 settings first. The `()` is where a database pool goes, in step 7.
 
 ## 3. Run it
@@ -268,7 +276,7 @@ Turn on one database feature, name the database in `Defaults`, and pass the pool
 where `main` passes `()`:
 
 ```toml
-axa = { version = "0.26.1", features = ["postgres-sqlx"] }
+axa = { version = "0.27.0", features = ["postgres-sqlx"] }
 ```
 
 ```rust,ignore

@@ -1,6 +1,6 @@
 # axa Visual Architecture Diagram
 
-Mermaid diagrams of axa 0.26.1's structure. Each diagram follows a description in words
+Mermaid diagrams of axa 0.27.0's structure. Each diagram follows a description in words
 that carries the same content, so nothing here depends on seeing the picture or its
 colours. [architecture](../architecture/index.md) has the detail.
 

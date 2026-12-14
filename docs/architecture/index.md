@@ -1,6 +1,6 @@
 # Architecture Overview
 
-This document explains the architectural principles and design of axa 0.26.1.
+This document explains the architectural principles and design of axa 0.27.0.
 
 **Visual Diagrams**: See [architecture-diagram](../architecture-diagram/index.md) for the same structure as Mermaid diagrams, each with a description in words.
 
