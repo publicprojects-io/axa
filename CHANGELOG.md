@@ -5,6 +5,31 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- A test records when the body limit applies (T-145): an extractor refuses one byte over
+  before its handler runs, a handler reading the body itself is refused as it reads, and
+  a handler that never reads the body answers whatever size it declares. MID-7 now says
+  so, and that the limit cannot keep such a handler's side effects from happening.
+- A test, `tests/panic_output.rs`, runs a panicking handler in a child process with
+  stdout and stderr apart (T-146). The answer is a `500` with the request id and the
+  security headers, the log has `handler_panicked` with the request id, and neither
+  quotes the panic. Rust's default panic hook still writes the text to stderr, as Axa
+  installs none: MID-6 now says so, and the [deployment checklist](help/security-checklist/index.md)
+  asks a service to collect stderr as a log, or set its own hook, and to keep request
+  values out of panic messages.
+
+### Changed
+
+- **A request method outside the nine standard ones is logged as `_OTHER` (T-144).** The
+  request span's `method` field, in both its forms, and the warning for a replaced
+  plain-text answer (ERR-22) name `GET` to `PATCH` as before and any other method as
+  `_OTHER`, as the metrics crates already label it. A method is any token a client
+  sends, so before this a client could write text of its own into every line, and fill
+  the 1,024 warnings ERR-22 remembers so a real one was never written. The handler still
+  sees the method as sent. A log query that searched Axa's lines for a custom verb now
+  finds `_OTHER`; the verb itself is in a proxy's access log.
+
 ## [0.27.0] - 2026-12-14
 
 This covers `axa` 0.27.0, `axa-mssql` 0.2.0, `axa-paseto-auth` 0.8.0, and `axa-test` 0.18.0. Every other crate keeps its published version. It is a minor release because `mssql` 4 and `authentication-verifier` 0.10 are in these crates' APIs: see [Upgrading to Axa 0.27](help/upgrading-to-0.27/index.md).

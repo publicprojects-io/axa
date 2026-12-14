@@ -131,6 +131,7 @@ const UNMATCHED: &str = "unmatched";
 /// has an empty `tenant` field, which an auth crate's guard fills with the tenant it
 /// verified.
 fn request_span(request: &Request, log_tenant: bool) -> tracing::Span {
+    let method = logged_method(request.method());
     let request_id = request
         .extensions()
         .get::<RequestId>()
@@ -142,7 +143,7 @@ fn request_span(request: &Request, log_tenant: bool) -> tracing::Span {
     if log_tenant {
         tracing::info_span!(
             "http-request",
-            method = %request.method(),
+            method = %method,
             path = %path,
             request_id = %request_id,
             tenant = tracing::field::Empty,
@@ -150,10 +151,31 @@ fn request_span(request: &Request, log_tenant: bool) -> tracing::Span {
     } else {
         tracing::info_span!(
             "http-request",
-            method = %request.method(),
+            method = %method,
             path = %path,
             request_id = %request_id,
         )
+    }
+}
+
+/// A request's method as the logs show it: each of the nine standard methods by its
+/// name, and any other as `_OTHER`, the name OpenTelemetry gives it, as the metrics
+/// crates do. A method is any token a client sends, so written as sent it would let a
+/// client put text of its own into every line, and fill the set of warnings
+/// [`first_replacement`] remembers so the next real one is never written (MID-10, ERR-22).
+/// The handler still sees the method as sent.
+fn logged_method(method: &Method) -> &'static str {
+    match *method {
+        Method::GET => "GET",
+        Method::HEAD => "HEAD",
+        Method::POST => "POST",
+        Method::PUT => "PUT",
+        Method::DELETE => "DELETE",
+        Method::CONNECT => "CONNECT",
+        Method::OPTIONS => "OPTIONS",
+        Method::TRACE => "TRACE",
+        Method::PATCH => "PATCH",
+        _ => "_OTHER",
     }
 }
 
@@ -185,7 +207,7 @@ async fn shape_refusals(request: Request, next: Next) -> Response {
     let route = request
         .extensions()
         .get::<MatchedPath>()
-        .map(|path| (request.method().clone(), path.as_str().to_string()));
+        .map(|path| (logged_method(request.method()), path.as_str().to_string()));
     let response = next.run(request).await;
     let status = response.status();
     let content_type = response.headers().get(header::CONTENT_TYPE);
@@ -194,7 +216,7 @@ async fn shape_refusals(request: Request, next: Next) -> Response {
     }
     // Text on a matched route was written by its handler or an extractor, and is lost.
     if let Some((method, template)) = route.filter(|_| content_type.is_some())
-        && first_replacement(&method, &template, status)
+        && first_replacement(method, &template, status)
     {
         tracing::warn!(
             "a plain-text {status} answer on {method} {template} was sent as a problem with \
@@ -225,7 +247,7 @@ const REPLACEMENTS_REMEMBERED: usize = 1_024;
 /// Whether this is the first plain-text answer replaced for this method, route
 /// template, and status, so that each is warned of once and a busy route does not fill
 /// the log.
-fn first_replacement(method: &Method, template: &str, status: StatusCode) -> bool {
+fn first_replacement(method: &str, template: &str, status: StatusCode) -> bool {
     static SEEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
         std::sync::LazyLock::new(std::sync::Mutex::default);
     let mut seen = SEEN
@@ -1920,12 +1942,127 @@ mod tests {
     }
 
     #[test]
+    fn each_standard_method_is_logged_by_name_and_any_other_as_other() {
+        for method in [
+            Method::GET,
+            Method::HEAD,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::CONNECT,
+            Method::OPTIONS,
+            Method::TRACE,
+            Method::PATCH,
+        ] {
+            assert_eq!(logged_method(&method), method.as_str());
+        }
+        for made_up in ["PURGE", "FROB", "get", "X-SECRET-alice"] {
+            let method = Method::from_bytes(made_up.as_bytes()).unwrap();
+            assert_eq!(logged_method(&method), "_OTHER", "{made_up}");
+        }
+    }
+
+    /// A body whose size is not known before it is read, as a chunked upload's is.
+    fn undeclared(path: &str, length: usize) -> http::Request<Body> {
+        use http_body_util::BodyExt as _;
+        let body = http_body_util::Full::new(axum::body::Bytes::from(vec![b'a'; length]))
+            .map_frame(|frame| frame);
+        http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .body(Body::new(body))
+            .unwrap()
+    }
+
+    /// The same, with `content-length` declaring its size.
+    fn declared(path: &str, length: usize) -> http::Request<Body> {
+        http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header(header::CONTENT_LENGTH, length)
+            .body(Body::from(vec![b'a'; length]))
+            .unwrap()
+    }
+
+    /// MID-7: the limit binds whatever reads the body, an extractor or the handler itself,
+    /// and is checked as the body is read. A handler that never reads it runs, and
+    /// answers, whatever size the body says it has: the limit does not refuse a request
+    /// before its handler, so it cannot keep a handler's side effects from happening.
+    #[tokio::test]
+    async fn the_body_limit_binds_what_reads_the_body_and_not_a_handler_that_leaves_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let limit = config().body_limit;
+        let extracted = Arc::new(AtomicUsize::new(0));
+        let read = Arc::new(AtomicUsize::new(0));
+        let unread = Arc::new(AtomicUsize::new(0));
+        let router = Router::new()
+            .route(
+                "/extractor",
+                axum::routing::post({
+                    let calls = Arc::clone(&extracted);
+                    move |body: String| async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        body
+                    }
+                }),
+            )
+            .route(
+                "/reader",
+                axum::routing::post({
+                    let calls = Arc::clone(&read);
+                    move |body: Body| async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        read_raw(body).await
+                    }
+                }),
+            )
+            .route(
+                "/unread",
+                axum::routing::post({
+                    let calls = Arc::clone(&unread);
+                    move || async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        "ok"
+                    }
+                }),
+            );
+        let app = apply(router, &config()).unwrap();
+        let status = |request: http::Request<Body>| {
+            let app = app.clone();
+            async move { app.oneshot(request).await.unwrap().status() }
+        };
+        let requests: [fn(&str, usize) -> http::Request<Body>; 2] = [declared, undeclared];
+        for request in requests {
+            // At the limit, everything is read and answered.
+            for path in ["/extractor", "/reader", "/unread"] {
+                assert_eq!(status(request(path, limit)).await, StatusCode::OK, "{path}");
+            }
+            // One byte over: an extractor refuses before the handler runs, and a handler
+            // reading the body itself is refused as it reads.
+            assert_eq!(
+                status(request("/extractor", limit + 1)).await,
+                StatusCode::PAYLOAD_TOO_LARGE
+            );
+            assert_eq!(
+                status(request("/reader", limit + 1)).await,
+                StatusCode::PAYLOAD_TOO_LARGE
+            );
+            // A handler that leaves the body unread is not refused at all.
+            assert_eq!(status(request("/unread", limit + 1)).await, StatusCode::OK);
+        }
+        // Twice each at the limit, and the reader and the unread twice more over it.
+        assert_eq!(extracted.load(Ordering::SeqCst), 2);
+        assert_eq!(read.load(Ordering::SeqCst), 4);
+        assert_eq!(unread.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
     fn each_replacement_is_new_once() {
-        let method = Method::DELETE;
-        assert!(first_replacement(&method, "/once/{id}", StatusCode::GONE));
-        assert!(!first_replacement(&method, "/once/{id}", StatusCode::GONE));
+        let method = "DELETE";
+        assert!(first_replacement(method, "/once/{id}", StatusCode::GONE));
+        assert!(!first_replacement(method, "/once/{id}", StatusCode::GONE));
         assert!(first_replacement(
-            &method,
+            method,
             "/once/{id}",
             StatusCode::CONFLICT
         ));

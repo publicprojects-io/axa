@@ -74,6 +74,12 @@ runs as one.
       not call back what the broker has.
 - [ ] Outbox payloads that need to be unreadable at rest use the `encryption` feature.
 - [ ] Backups are encrypted, and a restore has been tried.
+- [ ] stderr goes to the same protected log store as stdout, or the service sets its own
+      panic hook with `std::panic::set_hook`. A handler's panic is answered as a plain
+      `500` and logged as `handler_panicked` without its text, but Axa installs no hook,
+      so Rust's default one writes the text, `thread '…' panicked at …` and the message,
+      to stderr. Keep request values, such as a patient's identifier, out of panic
+      messages (`expect("…")` included).
 
 ## Outbound requests
 

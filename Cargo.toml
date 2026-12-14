@@ -98,6 +98,11 @@ path = "tests/error_logging.rs"
 name = "logger_init"
 path = "tests/logger_init.rs"
 
+# MID-6: where a panic's text goes, as a process sees it. Starts itself as a child.
+[[test]]
+name = "panic_output"
+path = "tests/panic_output.rs"
+
 [[test]]
 name = "opentelemetry_span"
 path = "tests/opentelemetry_span.rs"
