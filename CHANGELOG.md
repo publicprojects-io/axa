@@ -63,7 +63,9 @@ This covers `axa` 0.27.0, `axa-mssql` 0.2.0, `axa-paseto-auth` 0.8.0, and `axa-t
 ### Fixed
 
 - `bin/mutants-diff` failed a pull request whose Rust changes were only comments, as if
-  the diff's paths were wrong. It now fails only when added code matches no mutant.
+  the diff's paths were wrong, and one whose Rust changes were only in the examples or
+  the template, which are outside the workspace. It now leaves out those projects, and
+  fails only when added workspace code matches no mutant.
 - Docs: the guide for moving from Loco told the reader to ask `/_health`, which is a
   `404`: the path is `/_health/live`. A listing in the SeaORM guide derived
   `Deserialize` without importing it.

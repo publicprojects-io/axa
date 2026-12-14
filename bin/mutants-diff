@@ -19,10 +19,13 @@ out=${MUTANTS_OUT:-target/mutants-diff}
 mkdir -p "$out"
 diff="$out/changes.diff"
 # From where the branch left BASE to the working tree, which is what cargo-mutants
-# reads, so uncommitted changes count too.
-git diff "$(git merge-base "$base" HEAD)" -- '*.rs' > "$diff"
+# reads, so uncommitted changes count too. The examples, the template, fuzz and
+# benchmarks are projects of their own, outside the workspace cargo-mutants reads,
+# so their Rust is left out.
+git diff "$(git merge-base "$base" HEAD)" -- '*.rs' \
+  ':!examples' ':!templates' ':!fuzz' ':!benchmarks' > "$diff"
 if [ ! -s "$diff" ]; then
-  echo "no Rust changed since $base"
+  echo "no workspace Rust changed since $base"
   exit 0
 fi
 feature_flag="--all-features"
