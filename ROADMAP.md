@@ -5,11 +5,19 @@ This document outlines the planned development path for axa. See
 
 ---
 
-## Current Version: 0.26.1
+## Current Version: 0.27.0
 
 ---
 
 ## Recently Completed
+
+### Version 0.27.0
+- `mssql` 4 in `axa-mssql` 0.2 and `authentication-verifier` 0.10 in `axa-paseto-auth`
+  0.8 and `axa-test` 0.18 (`T-122`); the `mssql` feature no longer builds `ring`
+- `axa::cli::exit_code` writes a refused start as one line (`CLI-16`), used by every
+  example, the quick start and the service template (`T-137`)
+- Releases published from CI with crates.io trusted publishing under a signed tag
+  (`T-133`)
 
 ### Version 0.26.1
 - Codex audit fixes (`T-112` to `T-118`): queues and the outbox relay stop when their
