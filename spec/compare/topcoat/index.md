@@ -84,6 +84,9 @@ Links below are to files at that commit, under
 | Health, config, database, jobs | No health routes beyond an example `GET /api/health`. No configuration layer beyond `HOST` and `PORT`. No database crate; an example uses Toasty. Background jobs, rate limiting, authentication, validation, and OpenAPI are listed as future work in the roadmap ([`README.md`][readme]). |
 | Testing | Unit tests drive `Router::handle` directly, and `MemoryTransport` captures mail. There is no request-level test client crate. |
 
+> What this page says of Axa, here and below, describes it as it was on 10 November 2026:
+> [`tasks.md`](../../../tasks.md) says what has been built since.
+
 ## Compared with Axa
 
 | Area | Topcoat | Axa |

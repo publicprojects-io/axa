@@ -12,7 +12,7 @@ started with `axum::serve`, holding an `Arc<dyn DynDatabase>` that is backed by 
 SQLite, or MySQL through sqlx. The server stores only encrypted blobs, so most of its
 API is accounts, sessions, and record upload and download.
 
-> **Since this was written**, Axa 0.11 added `RequestMetrics` measures requests by route template. Those rows below are marked "Done in 0.11", and the rest stand as written.
+> **Since this was written**, Axa 0.11 added `RequestMetrics` measures requests by route template. Those rows below are marked "Done in 0.11", and the rest describe Axa as it was on 10 November 2026: [`tasks.md`](../../../tasks.md) says what has been built since.
 
 Links below are to files at that commit, under
 `https://github.com/atuinsh/atuin/blob/da746332055c20356e6bd2d2740fe71479055321/`.

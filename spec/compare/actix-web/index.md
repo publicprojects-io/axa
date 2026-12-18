@@ -15,7 +15,7 @@ across eleven crates, among them `actix-files`, `actix-multipart`, `actix-test`,
 community crate in its own repository,
 <https://github.com/AaronErhardt/actix-governor>, read at `b14d4da`.
 
-> **Since this was written**, Axa 0.11 added a `401` carries `WWW-Authenticate: Bearer`; `server::Shutdown` lets a handler wait for shutdown. Those rows below are marked "Done in 0.11", and the rest stand as written.
+> **Since this was written**, Axa 0.11 added a `401` carries `WWW-Authenticate: Bearer`; `server::Shutdown` lets a handler wait for shutdown. Those rows below are marked "Done in 0.11", and the rest describe Axa as it was on 10 November 2026: [`tasks.md`](../../../tasks.md) says what has been built since.
 
 Because Actix Web is a framework, this page does not ask how it builds an Axum service.
 It asks which of its capabilities an Axum service still lacks, which Axum, Tower, or

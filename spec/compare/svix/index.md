@@ -208,6 +208,9 @@ free port that records each request it receives and answers with a status the te
 change at run time, used to test deliveries end to end. `wiremock` is also a dev
 dependency ([`Cargo.toml`][cargo]).
 
+> What this page says of Axa, here and below, describes it as it was on 10 November 2026:
+> [`tasks.md`](../../../tasks.md) says what has been built since.
+
 ## Compared with Axa
 
 | Area | Svix | Axa |

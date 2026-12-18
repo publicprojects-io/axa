@@ -223,10 +223,9 @@ Otherwise production's strict default blanks the page.
 
 | Rocket has | Axa today | Use meanwhile |
 |---|---|---|
-| Typed `extract` of your own settings, with the same rules as Rocket's | No public settings reader | Read `std::env::var` yourself, refuse to boot on a bad production value, and never print a secret |
+| Typed `extract` of your own settings into a struct | `axa::config::Settings`, which reads one variable at a time, with Axa's own production refusals and `_FILE` secrets | Fill your struct from it |
 | `Contextual<T>`, to re-render a form with values and errors | None | Build the template context from the submitted form and `ModelValidationErrors` |
 | A form extractor with typed validators | Axum's `Form`, and `Validatable` | `validator`'s derive for the rules |
-| `TempFile` uploads with caps and a sanitised `FileName` | None | Axum's `Multipart`, a `tempfile`, and `body_limit` on the route |
 | Body limits per data kind and per file extension | One limit | `middleware::body_limit(route, bytes)` per route |
 | `FileServer` | None | `tower_http::services::ServeDir` |
 | Private cookies | None | `axum-extra`'s `PrivateCookieJar`, or `axa-web-session` |
@@ -235,7 +234,7 @@ Otherwise production's strict default blanks the page.
 | Template reloading in development | Templates load once | Restart, or `cargo watch` |
 | Handlebars | Tera, MiniJinja, and Maud | Call the engine yourself |
 | A pool closed at shutdown | The pool is dropped | Close it yourself after `serve` returns |
-| MySQL, SQLite, MongoDB, Redis pools | Postgres only for the context's database | Open the pool yourself and keep it in `shared_store` |
+| MongoDB pools | Postgres, MySQL, or SQLite for the context's database, and `axa::redis` | Open the pool yourself and keep it in `shared_store` |
 | TLS and mTLS listeners | None | Terminate TLS at the proxy or load balancer |
 | A blocking test client | Async only | `#[tokio::test]` |
 

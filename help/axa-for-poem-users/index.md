@@ -324,14 +324,15 @@ And things Poem has that Axa does not have today:
 |---|---|
 | Routes and document from one macro | `utoipa` and the `drift` test above |
 | Schema validators enforced and documented together | `validator` with `Validatable`, kept in step with the document by hand, and responses checked against it with `axa_test::openapi` |
-| `MaybeUndefined<T>` for `PATCH` | `serde_with`'s `double_option` |
-| `Upload` and spooling a file to disk | Axum's `Multipart` and `tempfile`, with `body_limit` on the route |
 | `ForceHttps`, TLS listeners, ACME, certificate reload | The proxy or platform in front |
 | Static and embedded files | `tower-http`'s `ServeDir`, `rust-embed` |
 | `i18n` with `Accept-Language` | `fluent` directly |
 | `RouteDomain` | A `Host` match in a handler, or `axum-extra` |
-| API key and Basic schemes | Your own extractor. Store a hash and compare in constant time |
 | `poem-grpc`, `poem-mcpserver`, `poem-lambda`, `poem-worker` | `tonic`, `rmcp`, `lambda_http`. Nothing for Cloudflare Workers |
+
+Axa has its own form of these: `MaybeUndefined<T>` (`axa::extract::Patch`), uploads
+spooled to disk (`axa::upload`), API keys kept as a hash (`axa::api_tokens`), and Basic
+auth for operator routes (`axa::operator::protect`).
 
 ## Moving a service across
 

@@ -7,6 +7,7 @@
 mod client_address;
 mod conditional;
 mod constraint_errors;
+mod field_budget;
 mod idempotency;
 mod maud_policy;
 mod metadata_sync;
@@ -33,6 +34,7 @@ mod other_databases;
 mod queue;
 mod ratelimit;
 mod request_tracking;
+mod response_policy;
 mod row_security;
 mod stale_plan;
 mod tera_policy;

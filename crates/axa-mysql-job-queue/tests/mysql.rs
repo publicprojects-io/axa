@@ -51,7 +51,9 @@ fn quick() -> QueueOptions {
 /// `connect` makes it again.
 async fn fresh(options: QueueOptions) -> Queue {
     let admin = MySqlPool::connect(&uri()).await.expect("connect");
-    sqlx::query("DROP TABLE IF EXISTS axa_job_acts")
+    // The queue's table goes too, as a test that failed part way may have left it with
+    // an index or a column that `connect` refuses.
+    sqlx::query("DROP TABLE IF EXISTS axa_job_acts, axa_queue")
         .execute(&admin)
         .await
         .unwrap();
@@ -115,14 +117,24 @@ async fn cancel(queue: &Queue, id: Uuid) -> bool {
     }
 }
 
-/// Retry `id` as a person would, in a transaction of its own.
+/// Retry `id` as a person would, in a transaction of its own, trying again when MySQL
+/// picks it as the victim of a deadlock with the run that lost the job.
 async fn retry(queue: &Queue, id: Uuid) -> bool {
-    let mut transaction = queue.pool().begin().await.unwrap();
-    let retried = axa_mysql_job_queue::retry(&mut transaction, id, "ops:alice", "test_retry")
-        .await
-        .unwrap();
-    transaction.commit().await.unwrap();
-    retried
+    loop {
+        let mut transaction = queue.pool().begin().await.unwrap();
+        match axa_mysql_job_queue::retry(&mut transaction, id, "ops:alice", "test_retry").await {
+            Ok(retried) => {
+                transaction.commit().await.unwrap();
+                return retried;
+            }
+            Err(Error::Database(sqlx::Error::Database(error)))
+                if error.code().as_deref() == Some("40001") =>
+            {
+                transaction.rollback().await.unwrap();
+            }
+            Err(error) => panic!("retry failed: {error}"),
+        }
+    }
 }
 
 /// Counts jobs running now and the most ever running at once.
@@ -1898,6 +1910,70 @@ async fn a_key_that_is_not_a_code_is_refused() {
     assert!(Queue::connect_existing(&uri(), quick()).await.is_err());
 }
 
+/// Put `definition` in place of the index that keeps a key to one job.
+async fn replace_unique_index(pool: &MySqlPool, definition: &str) {
+    for statement in [
+        "ALTER TABLE axa_queue DROP INDEX axa_queue_unique",
+        definition,
+    ] {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(statement.to_string()))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+}
+
+/// An index of the right name with another shape lets one key be queued twice, so
+/// neither way of connecting accepts it, and setup leaves it for a person to replace.
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn a_unique_index_of_another_shape_is_refused_at_boot() {
+    let queue = fresh(quick()).await;
+    let keyed = NewJob::new("Sync", serde_json::Value::Null).unique("42");
+    for (shape, queued_twice) in [
+        (
+            "ADD UNIQUE INDEX axa_queue_unique (name, unique_slot, id)",
+            true,
+        ),
+        ("ADD INDEX axa_queue_unique (name, unique_slot)", true),
+        (
+            "ADD UNIQUE INDEX axa_queue_unique (name, unique_slot(1))",
+            false,
+        ),
+        ("ADD UNIQUE INDEX axa_queue_unique (unique_slot)", false),
+    ] {
+        replace_unique_index(queue.pool(), &format!("ALTER TABLE axa_queue {shape}")).await;
+        if queued_twice {
+            // The rows are counted, as both enqueues may answer the same job's id.
+            queue.enqueue_job(&keyed).await.unwrap();
+            queue.enqueue_job(&keyed).await.unwrap();
+            let rows = count(queue.pool(), "SELECT count(*) FROM axa_queue").await;
+            assert_eq!(rows, 2, "what the check is for: {shape}");
+        }
+        for refused in [
+            Queue::connect_existing(&uri(), quick()).await,
+            Queue::connect(&uri(), quick()).await,
+        ] {
+            let error = refused.map(|_| ()).expect_err(shape).to_string();
+            assert!(error.contains("(name, unique_slot)"), "{shape}: {error}");
+        }
+        sqlx::query("DELETE FROM axa_queue")
+            .execute(queue.pool())
+            .await
+            .unwrap();
+    }
+    for shape in ["(unique_slot, name)", "(name, unique_slot)"] {
+        let add = format!("ALTER TABLE axa_queue ADD UNIQUE INDEX axa_queue_unique {shape}");
+        replace_unique_index(queue.pool(), &add).await;
+        assert!(
+            Queue::connect_existing(&uri(), quick()).await.is_ok(),
+            "{shape}"
+        );
+        let first = queue.enqueue_job(&keyed).await.unwrap();
+        assert_eq!(queue.enqueue_job(&keyed).await.unwrap(), first, "{shape}");
+    }
+}
+
 // Cron schedules.
 
 fn cron(queue: &mut Queue, name: &str, pattern: &str) {
@@ -2067,7 +2143,14 @@ async fn replicas_ticking_a_cron_schedule_queue_each_due_time_once() {
 #[ignore = "needs AXA_TEST_MYSQL_URL"]
 async fn an_exhausted_cron_schedule_commits_its_final_job_ends_and_can_reactivate() {
     let mut queue = fresh(quick()).await;
-    let target_ts = Timestamp::now()
+    // By the database's clock, as the queue goes by it and it may not be this machine's.
+    let now = count(
+        queue.pool(),
+        "SELECT CAST(UNIX_TIMESTAMP(NOW(6)) * 1000000 AS SIGNED)",
+    )
+    .await;
+    let target_ts = Timestamp::from_microsecond(now)
+        .unwrap()
         .checked_add(SignedDuration::from_secs(2))
         .unwrap();
     let target = TimeZone::UTC.to_datetime(target_ts);

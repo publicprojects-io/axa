@@ -232,15 +232,16 @@ Does less today, and what to use meanwhile:
 
 | Gap | Meanwhile |
 |---|---|
-| Rate limits shared across replicas | Limit at the gateway, or write a layer over `axa-redis-cache` |
-| A deadline counted from sign-in, like `actix-identity`'s `login_deadline` | Record the sign-in time in the session and check it in a layer |
-| Basic auth or a fixed token for operator routes | A small `from_fn` layer with a constant-time comparison |
-| Multipart part counts, field limits, and temp files | Count fields and spool to a `tempfile` in your handler. Never use the client's file name as a path |
 | Static files | `tower-http`'s `ServeDir` |
 | TLS, HTTP/2, Unix sockets | A proxy in front |
 | `Forwarded` and `X-Forwarded-Proto` | `HOST` sets the public URL. Read the header yourself only behind a proxy you trust |
 | Continuing an incoming `traceparent` | Not done on purpose: each trace starts at the service's edge. `axa_tracing::propagate` follows a request across services by its id |
-| `Origin` checks like `block_on_origin_mismatch` | `csrf_verify` for forms. For JSON, check `Origin` or `Sec-Fetch-Site` in a layer |
+
+Axa has its own form of these: rate limits shared across replicas (the
+`ratelimit-postgres` and `ratelimit-redis` features), a deadline counted from sign-in
+(`SessionOptions::sign_in_lifetime`), Basic auth or a fixed token for operator routes
+(`axa::operator::protect`), multipart limits and temporary files (`axa::upload`), and
+`Origin` and `Sec-Fetch-Site` checks on every write, in the standard stack.
 
 ## Moving a service across
 

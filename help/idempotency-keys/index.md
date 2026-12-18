@@ -127,7 +127,7 @@ other's answers, because they then share every key.
 
 By default the layer covers everything but `GET`, `HEAD`, `OPTIONS`, and `TRACE`. Narrow
 it for routes that keep idempotency of their own, or that answer with something that
-should not sit in a table, such as a token:
+should not sit in a table. For a token, see [below](#a-result-shown-once):
 
 ```rust
 # fn example(keys: axa::idempotency::Idempotency) {
@@ -141,6 +141,116 @@ let keys = keys.only(|method, path| {
 
 A route that accepts more than 1 MiB needs this too, or `max_request_bytes`, because the
 layer holds the whole request to compare it. A larger keyed request is a `413`.
+
+## A result shown once
+
+A new API token, a recovery code, or a one-time link is shown to its caller once. The layer
+must not cover the route that makes one, because it would keep the raw secret in
+`axa_idempotency` and send it again to every retry. Name the writes the layer covers, rather
+than the ones it does not, so that a route added later is left out until someone has looked
+at what it answers.
+
+The caller's retry still has to be safe, so the service keeps its own record, in its own
+transaction: that a token was issued under this key, and a hash of it, never the token.
+
+```rust
+use axa::idempotency::Idempotency;
+use axum::http::Method;
+use sqlx::PgPool;
+
+/// Cover the writes named here and no others, so that a route added later is left out
+/// until someone has looked at what it answers. `/tokens` is left out for good: the
+/// layer keeps a copy of each answer, and that one holds a secret.
+pub fn covering_listed_writes(keys: Idempotency) -> Idempotency {
+    keys.only(|method, path| method == Method::POST && matches!(path, "/things" | "/orders"))
+}
+
+/// The service's own tables: who may issue, and what was issued. The key is the
+/// caller's `Idempotency-Key`, and of the token there is only its hash.
+pub const ONE_TIME_TABLES: [&str; 2] = [
+    "CREATE TABLE IF NOT EXISTS token_issuers (
+        caller TEXT PRIMARY KEY,
+        revoked BOOLEAN NOT NULL DEFAULT FALSE
+    )",
+    "CREATE TABLE IF NOT EXISTS issued_tokens (
+        caller TEXT NOT NULL REFERENCES token_issuers,
+        request_key TEXT NOT NULL,
+        token_id TEXT NOT NULL UNIQUE,
+        token_hash TEXT NOT NULL,
+        PRIMARY KEY (caller, request_key)
+    )",
+];
+
+/// What became of a request to issue a token.
+pub enum Issuance {
+    /// Recorded now. Answer with the raw token, this once.
+    New,
+    /// Recorded by an earlier request with this key. Answer with this token's id, and
+    /// say that the token itself is not shown again.
+    Before { token_id: String },
+    /// The caller may not issue tokens, or no longer may. Answer `403`.
+    Refused,
+}
+
+/// Record a token under the caller's key, unless one is. It asks whether the caller may
+/// issue before anything else, on a retry too, and holds that answer until it commits.
+/// Send the raw token only after this has returned, as the record is then kept.
+pub async fn record_issuance(
+    pool: &PgPool,
+    caller: &str,
+    request_key: &str,
+    token_id: &str,
+    token_hash: &str,
+) -> Result<Issuance, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let may_issue: Option<bool> =
+        sqlx::query_scalar("SELECT NOT revoked FROM token_issuers WHERE caller = $1 FOR SHARE")
+            .bind(caller)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if may_issue != Some(true) {
+        return Ok(Issuance::Refused);
+    }
+    // A second request with the key waits here for the first to commit.
+    let recorded = sqlx::query(
+        "INSERT INTO issued_tokens (caller, request_key, token_id, token_hash)
+         VALUES ($1, $2, $3, $4) ON CONFLICT (caller, request_key) DO NOTHING",
+    )
+    .bind(caller)
+    .bind(request_key)
+    .bind(token_id)
+    .bind(token_hash)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    let issuance = if recorded == 1 {
+        Issuance::New
+    } else {
+        let token_id = sqlx::query_scalar(
+            "SELECT token_id FROM issued_tokens WHERE caller = $1 AND request_key = $2",
+        )
+        .bind(caller)
+        .bind(request_key)
+        .fetch_one(&mut *tx)
+        .await?;
+        Issuance::Before { token_id }
+    };
+    tx.commit().await?;
+    Ok(issuance)
+}
+```
+
+The handler makes the token and its hash, as `axa::api_tokens::issue` does, and calls
+`record_issuance`. Then:
+
+- **`New`**: answer `201` with the raw token. This is the only answer that ever holds it.
+- **`Before`**: answer with the token's id and no token. A caller that lost the first answer
+  revokes that token and asks for another under a new key. Nothing can show it again.
+- **`Refused`**: answer `403`, and say nothing of what was issued before.
+
+The listing is [a tested file](../../tests/idempotency/one_time.rs). Its test sends two
+requests at once under one key, retries, revokes the caller, and then looks for the raw
+token in both tables.
 
 ## The table
 

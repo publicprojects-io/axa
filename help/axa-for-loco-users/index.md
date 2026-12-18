@@ -54,8 +54,8 @@ line, jobs, and shutdown. What it does not have, you add yourself, or leave out.
 | OAuth2 sign-in | None | Keep sign-in in Keycloak, or write it in the service |
 | Cookie and server-side sessions | `axa-web-session` (`session` feature), over `axum_session` | Signed and encrypted in production, with form tokens. Nothing stored until `sign_in` |
 | Views with Tera | `axa-tera-templates` (`tera` feature), `Templates` and `Page` | Escapes `.html` by default, and a failed render shows nothing |
-| `Mailer` | None. Use `lettre` | The [migration guide](../from-loco-into-axa/index.md#what-can-go-wrong-silently) explains the timing risk |
-| Storage | None. Use OpenDAL or `object_store` | |
+| `Mailer` | `axa::mail`, the `mail` feature | The [migration guide](../from-loco-into-axa/index.md#what-can-go-wrong-silently) explains the timing risk |
+| Storage | `axa::storage`, the `storage` feature | Local disk, memory, and S3 |
 | `Cache` | `axa-redis-cache` (`redis` feature), Redis or `Cache::memory` | Every entry expires. Keep the handle in `shared_store` |
 | `Notifier`, webhooks | `axa-transactional-outbox` (`outbox` feature) | It records and relays events. The service brings the publisher |
 | `loco_rs::testing` | `axa-test`, as a dev-dependency | `request::<App, _, _>` stays. Implement `TestApp` |
@@ -246,14 +246,14 @@ Loco is far broader than Axa, and much of that breadth is useful. The
 
 | Loco has | Use meanwhile |
 |---|---|
-| `Mailer` with templates and a test stub | `lettre`, sent from a detached `tokio::spawn`, as the migration guide explains |
-| Storage drivers for disk, S3, Azure, and GCS | OpenDAL or `object_store` |
-| Cron and English schedules | `Queue::every`, or a Kubernetes `CronJob` that runs `service task NAME` |
-| Signed webhooks and Slack notifications | The outbox, with a publisher of your own |
+| Mail templates | `axa::mail` sends over SMTP, to a file, or to memory for tests. Write the text yourself, or render it with a template engine |
+| Storage drivers for Azure and GCS | `axa::storage` has local disk, memory, and S3. For the others, OpenDAL or `object_store` |
+| English schedules | `Schedule::every`, or a cron pattern with `Schedule::cron` |
+| Slack notifications | The outbox, with a publisher of your own. `axa::webhooks` signs and verifies Standard Webhooks |
 | OAuth2 sign-in, argon2 helpers | Keycloak, or the `argon2` crate and your own routes |
-| Multi-tenancy for SeaORM | Postgres row-level security |
+| Multi-tenancy for SeaORM | Postgres row-level security, as the [multi-tenant example](../../examples/multi-tenant/README.md) does with sqlx |
 | Seeding and fixtures | A small helper using `Entity::insert(model).exec(db)` |
-| A fresh test database per test | One test database, reset in `boot_test`, with tests run one at a time |
+| A fresh test database per test, with SeaORM | With sqlx, `axa_test::postgres::TestDatabase`. Otherwise one test database, reset in `boot_test`, with tests run one at a time |
 | HTML selector assertions, snapshot redaction | `scraper` and `insta` in your own tests |
 | Static file middleware | `tower-http`'s `ServeDir` |
 | Generators | Write the code, or copy it from a service you trust |

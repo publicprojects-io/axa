@@ -32,7 +32,8 @@ something, it says so. Five of the gaps they named were checked against `axa`'s 
 and four of them, no `WWW-Authenticate` on a `401`, readiness that stays `200` during
 shutdown, a body limit that a handler reading `Body` gets past, and no request metrics,
 were closed in Axa 0.11, with the rest of stage 1 of the plan. Each page marks what landed
-as "Done in 0.11". Request decompression, T-20, is done since, unreleased.
+as "Done in 0.11". What it says of Axa is otherwise as of 10 November 2026, and
+[`tasks.md`](../../tasks.md) says what has been built since.
 
 [Multi-tenancy](../tenancy/index.md) is a study of a different kind: of one capability
 across several projects, rather than of one project.
