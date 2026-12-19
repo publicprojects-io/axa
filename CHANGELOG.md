@@ -5,7 +5,36 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`axa-mysql-job-queue`: a unique index of the right name and the wrong shape is refused
+  at boot (T-151).** `Queue::check`, and so `connect_existing`, looked only for a unique
+  index named `axa_queue_unique`, and setup makes none where that name is taken. One with a
+  column more, such as the job's id, passed, and then one `NewJob::unique` key could be
+  queued twice without an error. Now `check`, `connect`, and `connect_existing` ask for a
+  unique index on the whole of `name` and `unique_slot` and nothing else (MYQ-2). A queue
+  whose index is right sees no change. One whose index is wrong no longer starts:
+  `Queue::check` documents how to find keys queued twice and make the index again.
+- CI's checked-arithmetic step had no `rg` to run and passed regardless. The lint job now
+  installs it, and the step fails if it cannot search (T-156). No library code was at fault.
+- `bin/mutants-diff`, and so CI's mutation job, looked for mutants in `axa` alone, so a
+  change to a subcrate was never tested, and failed the job when nothing in `axa` changed
+  with it (T-157). It now covers the workspace, and leaves out, with a warning, the crates
+  whose tests need a database or Redis server. A change to tests alone no longer fails.
+
 ### Added
+
+- The multi-tenant example compares a reviewed table of its operations with the routes it
+  mounts, both ways, and sends each as every kind of caller (T-147). Its Postgres test now
+  checks that the owner's stored row is unchanged after another tenant's refused writes.
+- Docs: the [deployment checklist](help/security-checklist/index.md) has a service with
+  private and public route groups, saying which answers may be cached, and how a
+  session-only route refuses a write that does not say where it came from (T-148).
+- Docs: [Where the idempotency layer goes](help/idempotency-keys/index.md) shows how to
+  issue a secret once, with no copy of it in the service's table or the layer's (T-149).
+- Docs: the [examples](docs/examples/index.md) show field errors held to a budget when a
+  caller chooses the fields (T-150). Each of these three listings is a file the tests run,
+  and a test fails if the page and the file differ.
 
 - A test records when the body limit applies (T-145): an extractor refuses one byte over
   before its handler runs, a handler reading the body itself is refused as it reads, and
@@ -20,6 +49,11 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   values out of panic messages.
 
 ### Changed
+
+- Docs: the guides for Actix Web, Loco, Poem, Rocket, and Topcoat users no longer send a
+  reader elsewhere for what Axa now has, such as mail, storage, uploads, shared rate
+  limits, and the cross-site write guard. Each page under `spec/compare/` says the date
+  its view of Axa is from.
 
 - **A request method outside the nine standard ones is logged as `_OTHER` (T-144).** The
   request span's `method` field, in both its forms, and the warning for a replaced

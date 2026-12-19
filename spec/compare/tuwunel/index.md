@@ -13,7 +13,7 @@ it in a `tower::ServiceBuilder` stack. It serves on TCP, Unix sockets, sockets p
 systemd, and direct TLS. It is a product, not a library, so most of it is
 Matrix-specific. This page looks for the parts that are not.
 
-> **Since this was written**, Axa 0.11 added `/_health/ready` answers `503` from the moment shutdown begins. Those rows below are marked "Done in 0.11", and the rest stand as written.
+> **Since this was written**, Axa 0.11 added `/_health/ready` answers `503` from the moment shutdown begins. Those rows below are marked "Done in 0.11", and the rest describe Axa as it was on 10 November 2026: [`tasks.md`](../../../tasks.md) says what has been built since.
 
 ## How it is built
 

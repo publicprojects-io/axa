@@ -54,7 +54,7 @@ can see all of it. Nothing runs that your `main.rs` did not ask for.
 | Auth | `axa-paseto-auth` or `axa-keycloak-auth`, bearer tokens | Topcoat lists authentication as future work |
 | Sessions | `axa-web-session` (`session` feature), over `axum_session` | Signed and encrypted in production, nothing stored until `sign_in` |
 | Cookies outside sessions | Nothing in Axa | `axum-extra`'s cookie jars, including signed and private ones |
-| Mail | Nothing | Use [`lettre`](https://docs.rs/lettre) directly, from a job |
+| Mail | `axa::mail`, the `mail` feature | Send it from a job |
 | Localisation | Nothing | Read `Accept-Language` yourself, or use a localisation crate |
 | Assets, fonts, icons | Nothing | `tower-http`'s `ServeDir`, with your own cache headers |
 | SSE, WebSocket, multipart | Axum's own | `server::Shutdown` is an extractor a stream waits on to end at shutdown |
@@ -280,15 +280,16 @@ Topcoat has these and Axa does not, today:
 
 | Topcoat has | Use in the meantime |
 |---|---|
-| `OriginPolicy`: unsafe cross-origin browser requests and WebSocket handshakes refused by default, using `Sec-Fetch-Site` and `Origin` | For forms over a session cookie, `axa_web_session::csrf_token` in each form and `csrf_verify` on the post. For WebSockets, check `Origin` in the handler. A layer of your own can check `Sec-Fetch-Site` |
-| Mail with SMTP, file, and memory transports | `lettre`, sent from a background job |
-| Trailing-slash redirect to the declared form | Nothing. A `"/"` route in a group is served at the prefix with no trailing slash, and the other form is not redirected |
 | Hop-count proxy trust and RFC 7239 `Forwarded` | List the proxies' CIDR ranges in `TRUSTED_PROXIES`, and have them send `X-Forwarded-For` |
 | Unix-socket listener | `server::serve` binds TCP |
 | Cookie jars outside sessions | `axum-extra` |
 | `Accept-Language` negotiation, Fluent, ICU | A localisation crate of your choice |
 | Hashed, immutable assets, fonts, icons, sitemap | `tower-http`'s `ServeDir`, and your own build step |
 | `view!`, components, the client runtime | Tera, plus a script library served from your own origin |
+
+Axa has its own form of these: cross-site writes and WebSocket upgrades refused by the
+standard stack, by `Sec-Fetch-Site` and `Origin`, mail over SMTP, to a file, or to memory
+(`axa::mail`), and a `308` from a path with a trailing slash to the mounted form.
 
 Topcoat's sessions give the app only a hash of the token to store. Axa's sessions are
 `axum_session`'s, signed and encrypted in production; this page does not claim they

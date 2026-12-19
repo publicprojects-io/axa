@@ -45,7 +45,7 @@ Loco. Moving from SeaORM to sqlx is a separate change.
 | `start --server-and-worker` | `start --all`. The old spelling is still accepted |
 | `app_routes().collect()` | `app_routes().mounted()`, which lists each `(method, path)`. `axa::openapi::drift` replaces a hand-written coverage test |
 | `ctx.cache` | Nothing in `AppContext`. Use `axa-redis-cache`, and keep its handle in `ctx.shared_store` |
-| `Mailer` | Use [`lettre`](https://docs.rs/lettre) directly |
+| `Mailer` | `axa::mail`, the `mail` feature |
 | `hash::hash_password` | Use [`argon2`](https://docs.rs/argon2) directly |
 | `model::query::condition()` | The same, as `axa::query::condition()` |
 | `Validatable` | The same, as `axa::validation::Validatable` |

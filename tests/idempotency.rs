@@ -13,6 +13,8 @@
 
 #![cfg(feature = "idempotency")]
 
+mod one_time;
+
 use std::{
     sync::{
         Arc,
@@ -366,4 +368,161 @@ fn a_sea_orm_connection_gives_a_pool_this_takes() {
         connection.get_postgres_connection_pool().clone()
     }
     let _ = pool;
+}
+
+/// What the fixture's raw tokens start with, to look for wherever one could be kept.
+const RAW_TOKEN: &str = "synthetic-raw-token";
+
+/// Issue a token as a service would: the raw token only with a new record, and a retry
+/// told which token it was.
+async fn issue_token(pool: PgPool, runs: Arc<AtomicUsize>, request: Request) -> Response {
+    let run = runs.fetch_add(1, Ordering::SeqCst);
+    let caller = request.extensions().get::<Caller>().unwrap().0.clone();
+    let Some(key) = request.headers().get(HEADER) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let raw = format!("{RAW_TOKEN}-{run}");
+    let hash: String = sqlx::query_scalar("SELECT encode(sha256(convert_to($1, 'UTF8')), 'hex')")
+        .bind(&raw)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let id = format!("token-{run}");
+    let issuance =
+        one_time::record_issuance(&pool, &caller, key.to_str().unwrap(), &id, &hash).await;
+    match issuance.unwrap() {
+        one_time::Issuance::New => (
+            StatusCode::CREATED,
+            axum::Json(json!({ "id": id, "token": raw })),
+        )
+            .into_response(),
+        one_time::Issuance::Before { token_id } => {
+            axum::Json(json!({ "id": token_id, "token": null })).into_response()
+        }
+        one_time::Issuance::Refused => StatusCode::FORBIDDEN.into_response(),
+    }
+}
+
+/// The fixture's tables, made afresh, with two callers who may issue.
+async fn token_tables(pool: &PgPool) {
+    for statement in ["DROP TABLE IF EXISTS issued_tokens, token_issuers"]
+        .iter()
+        .chain(&one_time::ONE_TIME_TABLES)
+        .chain(&["INSERT INTO token_issuers (caller) VALUES ('ana'), ('ben')"])
+    {
+        sqlx::query(*statement).execute(pool).await.unwrap();
+    }
+}
+
+/// A one-time result is left out of the layer and deduplicated by the service, whose
+/// record says that it was issued and never what it was.
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_one_time_result_is_issued_once_and_kept_nowhere() {
+    let pool = pool().await;
+    token_tables(&pool).await;
+
+    let covered = Arc::new(AtomicUsize::new(0));
+    let issuing = Arc::new(AtomicUsize::new(0));
+    let issue = {
+        let (pool, issuing) = (pool.clone(), issuing.clone());
+        post(move |request: Request| issue_token(pool, issuing, request))
+    };
+    let app = routes(&covered)
+        .route("/tokens", issue)
+        .layer(from_fn_with_state(
+            one_time::covering_listed_writes(keys(&pool)),
+            idempotent,
+        ))
+        .layer(from_fn(guard));
+    let app = middleware::apply(app, &http()).unwrap();
+    let ask = |path: &str, caller: &str, key: &str| {
+        let request = Request::post(path)
+            .header("x-caller", caller)
+            .header(HEADER, key)
+            .body(Body::from("{}"))
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let response = send(&app, request).await;
+            let replayed = response.headers().contains_key(REPLAYED);
+            let status = response.status();
+            let text = String::from_utf8(bytes(response).await).unwrap();
+            (status, replayed, text)
+        }
+    };
+    let kept = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM axa_idempotency")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+
+    // A write on the list replays, and runs once.
+    let (first, replayed, _) = ask("/things", "ana", "k").await;
+    assert_eq!((first, replayed), (StatusCode::CREATED, false));
+    let (again, replayed, _) = ask("/things", "ana", "k").await;
+    assert_eq!((again, replayed), (StatusCode::CREATED, true));
+    assert_eq!(covered.load(Ordering::SeqCst), 1);
+    assert_eq!(kept().await, 1);
+
+    // Two at once under one key: one issuance, and one raw token between them.
+    let (one, two) = tokio::join!(ask("/tokens", "ana", "t"), ask("/tokens", "ana", "t"));
+    let mut statuses = [one.0, two.0];
+    statuses.sort_unstable();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CREATED]);
+    let with_token = [&one.2, &two.2]
+        .iter()
+        .filter(|body| body.contains(RAW_TOKEN))
+        .count();
+    assert_eq!(with_token, 1);
+
+    // A retry runs the handler again, and learns which token it was and no more.
+    let (retry, replayed, body) = ask("/tokens", "ana", "t").await;
+    assert_eq!((retry, replayed), (StatusCode::OK, false));
+    let body: Value = serde_json::from_str(&body).unwrap();
+    let id: String = sqlx::query_scalar("SELECT token_id FROM issued_tokens")
+        .fetch_one(&pool)
+        .await
+        .expect("one issuance");
+    assert_eq!(body, json!({ "id": id, "token": null }));
+    assert_eq!(issuing.load(Ordering::SeqCst), 3);
+
+    // Another caller's same key is another issuance.
+    let (other, _, _) = ask("/tokens", "ben", "t").await;
+    assert_eq!(other, StatusCode::CREATED);
+
+    // A caller whose access ended is refused before it is told anything.
+    sqlx::query("UPDATE token_issuers SET revoked = TRUE WHERE caller = 'ana'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    for key in ["t", "new"] {
+        let (status, _, body) = ask("/tokens", "ana", key).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{key}");
+        assert!(!body.contains(&id), "{body}");
+    }
+
+    // Neither table holds a raw token, and the layer kept only the covered write.
+    assert_eq!(kept().await, 1);
+    let issued: i64 = sqlx::query_scalar("SELECT count(*) FROM issued_tokens")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(issued, 2);
+    let leaked: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM issued_tokens t WHERE strpos(t::text, $1) > 0)
+              + (SELECT count(*) FROM axa_idempotency i
+                 WHERE strpos(i::text, $1) > 0
+                    OR position(convert_to($1, 'UTF8') IN coalesce(i.body, ''::bytea)) > 0)",
+    )
+    .bind(RAW_TOKEN)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(leaked, 0);
+    sqlx::query("DROP TABLE issued_tokens, token_issuers")
+        .execute(&pool)
+        .await
+        .unwrap();
 }

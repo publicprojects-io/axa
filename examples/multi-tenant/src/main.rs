@@ -444,6 +444,133 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
+    /// Who may call an operation.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Access {
+        /// Anyone, with no token.
+        Public,
+        /// Any verified caller.
+        Read,
+        /// A caller with `access=write`, or more.
+        Write,
+        /// A caller with `access=admin`.
+        Admin,
+    }
+
+    /// Every operation the service has, and who may call it, written by hand and
+    /// reviewed. `HEAD` has no row: Axum answers it wherever `GET` is, and the tests
+    /// hold it to `GET`'s access.
+    const OPERATIONS: &[(&str, &str, Access)] = &[
+        ("GET", "/_health/live", Access::Public),
+        ("GET", "/_health/ready", Access::Public),
+        ("GET", "/_health/startup", Access::Public),
+        ("GET", "/api/todos", Access::Read),
+        ("POST", "/api/todos", Access::Write),
+        ("GET", "/api/todos/{id}", Access::Read),
+        ("PATCH", "/api/todos/{id}", Access::Write),
+        ("DELETE", "/api/todos/{id}", Access::Admin),
+    ];
+
+    /// How `table` and the routes in `mounted` differ, each way, and each route that
+    /// takes any method, which no row can describe.
+    fn differences(table: &[(&str, &str, Access)], mounted: &[(String, String)]) -> Vec<String> {
+        let is_row = |method: &str, path: &str| {
+            table
+                .iter()
+                .any(|(row_method, row_path, _)| (*row_method, *row_path) == (method, path))
+        };
+        let is_mounted = |method: &str, path: &str| {
+            mounted.iter().any(|(its_method, its_path)| {
+                (its_method.as_str(), its_path.as_str()) == (method, path)
+            })
+        };
+        let mut found = Vec::new();
+        for (method, path) in mounted {
+            if method == "ANY" {
+                found.push(format!("{path} takes any method: name each one"));
+            } else if !is_row(method, path) {
+                found.push(format!("{method} {path} is mounted and has no row"));
+            }
+        }
+        for (method, path, _) in table {
+            if !is_mounted(method, path) {
+                found.push(format!("{method} {path} has a row and is not mounted"));
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn every_operation_has_a_reviewed_row_and_every_row_an_operation() {
+        let mounted = routes().mounted();
+        assert_eq!(differences(OPERATIONS, &mounted), Vec::<String>::new());
+
+        // The comparison itself: a missing row, a stale row, and a route for any method.
+        assert_eq!(
+            differences(&OPERATIONS[..OPERATIONS.len() - 1], &mounted),
+            ["DELETE /api/todos/{id} is mounted and has no row"]
+        );
+        let mut stale = OPERATIONS.to_vec();
+        stale.push(("PUT", "/api/todos/{id}", Access::Write));
+        assert_eq!(
+            differences(&stale, &mounted),
+            ["PUT /api/todos/{id} has a row and is not mounted"]
+        );
+        let catch_all = routes()
+            .add_route(Routes::new().add("/api/catch-all", axum::routing::any(list)))
+            .mounted();
+        assert_eq!(
+            differences(OPERATIONS, &catch_all),
+            ["/api/catch-all takes any method: name each one"]
+        );
+    }
+
+    /// Every operation as every kind of caller, through the assembled app. The callers
+    /// have no tenant, so one the policy lets through is refused by the handler, as
+    /// `no_tenant`, before the database: which refusal it was says how far it got.
+    #[tokio::test]
+    async fn every_operation_is_open_to_the_callers_its_row_names_and_no_others() {
+        let app = test_app(unused_pool());
+        let reader = token(&json!({}));
+        let writer = token(&json!({ "access": ["write"] }));
+        let admin = token(&json!({ "access": ["admin"] }));
+        for (method, template, access) in OPERATIONS {
+            let path = template.replace("{id}", "1");
+            let body = matches!(*method, "POST" | "PATCH").then_some(r#"{"title":"Milk"}"#);
+            let name = format!("{method} {template}");
+
+            let (anonymous, _) = send(&app, method, &path, None, body).await;
+            if *access == Access::Public {
+                assert_ne!(anonymous, StatusCode::UNAUTHORIZED, "{name}");
+                assert_ne!(anonymous, StatusCode::FORBIDDEN, "{name}");
+                continue;
+            }
+            assert_eq!(anonymous, StatusCode::UNAUTHORIZED, "{name}");
+
+            for (caller, token, allowed) in [
+                ("reader", &reader, *access == Access::Read),
+                ("writer", &writer, *access != Access::Admin),
+                ("admin", &admin, true),
+            ] {
+                let (status, answer) = send(&app, method, &path, Some(token), body).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{name} as {caller}");
+                assert_eq!(
+                    answer.contains("no_tenant"),
+                    allowed,
+                    "{name} as {caller}: {answer}"
+                );
+            }
+
+            // `HEAD` is mounted with `GET`, and is no way round its access.
+            if *method == "GET" {
+                let (status, _) = send(&app, "HEAD", &path, None, None).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "HEAD {template}");
+                let (status, _) = send(&app, "HEAD", &path, Some(&reader), None).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "HEAD {template}");
+            }
+        }
+    }
+
     /// Against a real Postgres, on a database this test may wipe, as a role that is
     /// not a superuser and has no `BYPASSRLS`, so that row-level security applies:
     ///
@@ -475,28 +602,55 @@ mod tests {
         let todo: Todo = serde_json::from_str(&created).unwrap();
         let path = format!("/api/todos/{}", todo.id);
 
-        let (_, listed) = send(&app, "GET", "/api/todos", Some(&globex), None).await;
-        assert_eq!(listed, "[]");
+        // A list with a row of its own shows that the other tenant's is left out, and
+        // not that the list is always empty.
+        let own = Some(r#"{"title":"Globex's own"}"#);
+        let (status, _) = send(&app, "POST", "/api/todos", Some(&globex), own).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, listed) = send(&app, "GET", "/api/todos", Some(&globex), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let listed: Vec<Todo> = serde_json::from_str(&listed).unwrap();
+        let titles: Vec<&str> = listed.iter().map(|todo| todo.title.as_str()).collect();
+        assert_eq!(titles, ["Globex's own"]);
+
         for (method, body) in [
             ("GET", None),
-            ("PATCH", Some(r#"{"completed":true}"#)),
+            ("HEAD", None),
+            ("PATCH", Some(r#"{"title":"Taken","completed":true}"#)),
             ("DELETE", None),
         ] {
             let (status, _) = send(&app, method, &path, Some(&globex), body).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{method}");
         }
-        let (status, _) = send(&app, "GET", &path, Some(&acme), None).await;
+
+        // A refused write changed nothing: not as the owner reads it, nor in the table.
+        let (status, kept) = send(&app, "GET", &path, Some(&acme), None).await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(serde_json::from_str::<Todo>(&kept).unwrap(), todo);
+        let acme_tenant =
+            Tenant::from_claims(&claims_with(&[("tenant", &["acme"])]), "tenant").unwrap();
+        let mut tx = in_tenant(&pool, &acme_tenant).await.unwrap();
+        let stored: Vec<(i64, String, bool)> =
+            sqlx::query_as("SELECT id, title, completed FROM todos")
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(stored, [(todo.id, "Acme's secret plan".to_string(), false)]);
 
         // The second fence: a query that forgets the filter still sees no other
         // tenant's rows.
         let globex_tenant =
             Tenant::from_claims(&claims_with(&[("tenant", &["globex"])]), "tenant").unwrap();
         let mut tx = in_tenant(&pool, &globex_tenant).await.unwrap();
-        let (count,): (i64,) = sqlx::query_as("SELECT count(*) FROM todos")
-            .fetch_one(&mut *tx)
+        let seen: Vec<(String,)> = sqlx::query_as("SELECT title FROM todos")
+            .fetch_all(&mut *tx)
             .await
             .unwrap();
-        assert_eq!(count, 0, "row-level security does not apply to this role");
+        assert_eq!(
+            seen,
+            [("Globex's own".to_string(),)],
+            "row-level security does not apply to this role"
+        );
     }
 }

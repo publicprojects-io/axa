@@ -12,7 +12,7 @@ migrations. It runs on Heroku as three processes from one binary: `migrate` on r
 `tower-http` 0.7, Diesel 2.3 through `diesel-async` and `deadpool`, `utoipa` for OpenAPI,
 and OpenTelemetry for traces and metrics ([`Cargo.toml`][cargo]).
 
-> **Since this was written**, Axa 0.11 added a database that cannot serve answers `503` with `Retry-After`. Those rows below are marked "Done in 0.11", and the rest stand as written.
+> **Since this was written**, Axa 0.11 added a database that cannot serve answers `503` with `Retry-After`. Those rows below are marked "Done in 0.11", and the rest describe Axa as it was on 10 November 2026: [`tasks.md`](../../../tasks.md) says what has been built since.
 
 Links below are to files at that commit, under
 `https://github.com/rust-lang/crates.io/blob/426033177301a42884b592917a3c5e146ef18d11/`.

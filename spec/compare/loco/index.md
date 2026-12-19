@@ -35,6 +35,9 @@ Links point at commit `0fce092`.
 | Scaffolding | `cargo loco generate` for model, migration, controller, scaffold (API, or HTML pages), mailer, worker, task, scheduler, notifier, OAuth controller, data, and Docker, nginx, and Lambda deployment files | [`loco-gen/src/lib.rs`](https://github.com/loco-rs/loco/blob/0fce092950d4989b9d4add2c70439cf59ee47557/loco-gen/src/lib.rs), [`loco-gen/src/templates/`](https://github.com/loco-rs/loco/blob/0fce092950d4989b9d4add2c70439cf59ee47557/loco-gen/src/templates) |
 | Test helpers | `request` and `request_with_create_db`, which makes a fresh Postgres database or SQLite file for each test and drops it after. `seed` loads fixtures. `RequestConfig` keeps cookies and sets a default content type. Redaction filters for snapshot tests, and CSS selector assertions over HTML (`assert_css_eq`, `assert_link`, `assert_count`) | [`src/testing/request.rs`](https://github.com/loco-rs/loco/blob/0fce092950d4989b9d4add2c70439cf59ee47557/src/testing/request.rs), [`src/testing/db.rs`](https://github.com/loco-rs/loco/blob/0fce092950d4989b9d4add2c70439cf59ee47557/src/testing/db.rs), [`src/testing/redaction.rs`](https://github.com/loco-rs/loco/blob/0fce092950d4989b9d4add2c70439cf59ee47557/src/testing/redaction.rs), [`src/testing/selector.rs`](https://github.com/loco-rs/loco/blob/0fce092950d4989b9d4add2c70439cf59ee47557/src/testing/selector.rs) |
 
+> What this page says of Axa, here and below, describes it as it was on 10 November 2026:
+> [`tasks.md`](../../../tasks.md) says what has been built since.
+
 ## Compared with Axa
 
 | Area | Loco | Axa |

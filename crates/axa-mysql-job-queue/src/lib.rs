@@ -1200,8 +1200,10 @@ pub async fn cancel(
 ///
 /// # Errors
 ///
-/// Fails on a database error, after which the transaction must be rolled back, and
-/// with [`Error::NotACode`] when `by` or `reason` is empty, longer than
+/// Fails on a database error, after which the transaction must be rolled back. A retry
+/// that meets the run that lost the job, still writing to it, can fail with a deadlock,
+/// SQLSTATE `40001`, as MySQL may end either side: roll back and try again. It also
+/// fails with [`Error::NotACode`] when `by` or `reason` is empty, longer than
 /// [`MAX_REASON_CHARS`], or has a line break, before anything is written.
 pub async fn retry(
     transaction: &mut Transaction<'_, MySql>,
@@ -1870,7 +1872,9 @@ impl Queue {
     ///
     /// # Errors
     ///
-    /// Fails when the database cannot be reached or the tables not created.
+    /// Fails when the database cannot be reached, the tables not created, or an index
+    /// named `axa_queue_unique` is there already but is not the one [`Queue::check`]
+    /// asks for, which setup does not replace.
     pub async fn connect(uri: &str, options: QueueOptions) -> Result<Self> {
         let queue = Self::open(uri, options).await?;
         // Two services booting together run setup one at a time, under a named lock on a
@@ -1886,7 +1890,12 @@ impl Queue {
         let unlocked = sqlx::query(SETUP_UNLOCK).execute(&mut setup).await;
         made?;
         unlocked?;
-        Ok(queue)
+        // Setup goes by the index's name, so it leaves alone one of that name on other
+        // columns, which would let one key be queued twice.
+        match unique_index(&queue.pool).await? {
+            UniqueIndex::Holds => Ok(queue),
+            UniqueIndex::Missing | UniqueIndex::Wrong => Err(wrong_unique_index()),
+        }
     }
 
     /// Check that the tables exist and are up to date, and that the triggers of
@@ -1895,7 +1904,19 @@ impl Queue {
     /// # Errors
     ///
     /// Fails when the database cannot be reached, a table is missing or out of date,
-    /// or a trigger is missing or turned off.
+    /// or a trigger is missing or turned off. Fails too when the index
+    /// `axa_queue_unique` is not a unique index on the whole of `name` and
+    /// `unique_slot` and nothing else, as any other lets one [`NewJob::unique`] key be
+    /// queued twice, or refuses jobs that are apart. [`SETUP_STATEMENTS`] do not replace
+    /// it. To put it right, stop the workers, look for keys already queued twice, and
+    /// [`cancel`] the extra jobs before making the index again:
+    ///
+    /// ```sql
+    /// SELECT name, unique_slot, COUNT(*) FROM axa_queue
+    ///     WHERE unique_slot IS NOT NULL GROUP BY name, unique_slot HAVING COUNT(*) > 1;
+    /// ALTER TABLE axa_queue DROP INDEX axa_queue_unique,
+    ///     ADD UNIQUE INDEX axa_queue_unique (name, unique_slot);
+    /// ```
     pub async fn check(&self) -> Result<()> {
         sqlx::query(
             "SELECT attempts, max_attempts, priority, timeout_ms, tenant, unique_key, safe_to_repeat, unique_slot
@@ -1925,15 +1946,10 @@ impl Queue {
             })
             .map(|(name, _)| *name)
             .collect();
-        let unique_index: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM information_schema.statistics
-                WHERE table_schema = DATABASE() AND table_name = 'axa_queue'
-                  AND index_name = 'axa_queue_unique' AND non_unique = 0)",
-        )
-        .fetch_one(&self.pool)
-        .await?;
-        if !unique_index {
-            missing.push("axa_queue_unique");
+        match unique_index(&self.pool).await? {
+            UniqueIndex::Holds => {}
+            UniqueIndex::Missing => missing.push("axa_queue_unique"),
+            UniqueIndex::Wrong => return Err(wrong_unique_index()),
         }
         // A column left on `utf8mb4_bin` pads with spaces, so two keys would be one.
         let padded: Vec<String> = sqlx::query_scalar(
@@ -2814,6 +2830,47 @@ impl Queue {
     }
 }
 
+/// What the database holds under the name `axa_queue_unique`.
+enum UniqueIndex {
+    /// The unique index that keeps a key to one job.
+    Holds,
+    /// No index of that name.
+    Missing,
+    /// An index of that name that is not unique, or not on just `name` and the whole of
+    /// `unique_slot`.
+    Wrong,
+}
+
+/// Look at the index's parts and not only its name, as one with a part more, such as the
+/// job's id, is unique and still lets one key be queued twice. Either order of the two
+/// columns keeps a key to one job.
+async fn unique_index(pool: &MySqlPool) -> Result<UniqueIndex> {
+    let (parts, right): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), CAST(COALESCE(SUM(non_unique = 0 AND sub_part IS NULL
+                AND column_name IN ('name', 'unique_slot')), 0) AS SIGNED)
+            FROM information_schema.statistics
+            WHERE table_schema = DATABASE() AND table_name = 'axa_queue'
+              AND index_name = 'axa_queue_unique'",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(match (parts, right) {
+        (0, _) => UniqueIndex::Missing,
+        (2, 2) => UniqueIndex::Holds,
+        _ => UniqueIndex::Wrong,
+    })
+}
+
+/// The refusal of an index that setup will not replace, as it may need jobs settled first.
+fn wrong_unique_index() -> Error {
+    Error::Database(sqlx::Error::Configuration(
+        "the index axa_queue_unique is not a unique index on (name, unique_slot), so one \
+         unique key could be queued twice: the documentation of Queue::check says how to \
+         make it again"
+            .into(),
+    ))
+}
+
 /// Run each of [`SETUP_STATEMENTS`] as plain SQL on `connection`.
 async fn run_setup(connection: &mut MySqlConnection) -> Result<()> {
     for statement in SETUP_STATEMENTS {
@@ -3398,7 +3455,7 @@ mod tests {
             (0, 1),
             (1, 1),
             (most, most),
-            (most.checked_add(1).unwrap(), most),
+            (most.checked_add(1).unwrap_or(usize::MAX), most),
             (usize::MAX, most),
         ] {
             queue.limit("A", jobs);

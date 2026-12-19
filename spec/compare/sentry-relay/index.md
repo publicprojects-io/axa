@@ -15,7 +15,7 @@ catching. Its work behind the handlers runs as actor-style services from its own
 `relay-system` crate, not inside the request. This study looks at backpressure, load
 shedding, request body handling, health, and metrics.
 
-> **Since this was written**, Axa 0.11 added the body limit binds a handler that reads the body itself; `RequestMetrics` measures requests by route template. Those rows below are marked "Done in 0.11", and the rest stand as written.
+> **Since this was written**, Axa 0.11 added the body limit binds a handler that reads the body itself; `RequestMetrics` measures requests by route template. Those rows below are marked "Done in 0.11", and the rest describe Axa as it was on 10 November 2026: [`tasks.md`](../../../tasks.md) says what has been built since.
 
 Links below are to files at that commit, under
 `https://github.com/getsentry/relay/blob/0d47301d73ae3f7a1441d058b7786a24eb3130c0/`.

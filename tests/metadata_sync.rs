@@ -472,6 +472,31 @@ fn tutorial_listings_are_copied_from_the_todo_api_example() {
     );
 }
 
+/// Three guides show a whole service whose behaviour is the point, so each listing is a
+/// file the tests beside it run, word for word.
+#[test]
+fn guide_listings_are_the_services_the_tests_run() {
+    let root = repo_root();
+    for (page, service) in [
+        (
+            "help/security-checklist/index.md",
+            "tests/response_policy/service.rs",
+        ),
+        (
+            "help/idempotency-keys/index.md",
+            "tests/idempotency/one_time.rs",
+        ),
+        ("docs/examples/index.md", "tests/field_budget/service.rs"),
+    ] {
+        let listings = rust_listings(&std::fs::read_to_string(root.join(page)).unwrap());
+        let tested = std::fs::read_to_string(root.join(service)).unwrap();
+        assert!(
+            listings.contains(&tested),
+            "{page} has no listing that is {service}, word for word"
+        );
+    }
+}
+
 /// An operator sets a service up from the configuration page, so every variable that
 /// `Config::settings` reports, which is every one `check` prints, is named on it.
 #[test]

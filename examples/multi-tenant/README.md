@@ -111,9 +111,16 @@ cargo test
 ```
 
 The tests mint tokens with `axa_test::paseto::TestKeys`, a throwaway key, and check that
-a caller with no tenant is refused before the database is asked. The test that one
-tenant never sees another's rows needs Postgres, as a role row-level security applies
-to:
+a caller with no tenant is refused before the database is asked.
+
+`OPERATIONS`, in the tests, is the table above written as code: every method and path, and
+who may call it. One test compares it with `routes().mounted()` both ways, so a route added
+without a row fails, and so does a row whose route is gone. A second sends every operation
+as a caller with no token, a reader, a writer, and an admin. Copy both into your own
+service: they are what makes someone decide who may call a new route.
+
+The test that one tenant never sees or changes another's rows needs Postgres, as a role
+row-level security applies to:
 
 ```sh
 AXA_TEST_DB_URL=postgres://todo_app:todo_app@localhost:5432/multi_tenant_test cargo test -- --ignored

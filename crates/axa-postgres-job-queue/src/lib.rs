@@ -3220,7 +3220,7 @@ mod tests {
             (0, 1),
             (1, 1),
             (most, most),
-            (most.checked_add(1).unwrap(), most),
+            (most.checked_add(1).unwrap_or(usize::MAX), most),
             (usize::MAX, most),
         ] {
             queue.limit("A", jobs);

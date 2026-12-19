@@ -66,8 +66,8 @@ this repository: 3 of the 33 in `docs/examples` built, 3 of the 7 in
 `docs/configuration`, and not the one in `docs/architecture`. The pages named functions
 and types Axa has never had, the token examples were invented, and the configuration
 reference gave wrong defaults and left out four settings. They are corrected against the
-code (T-129), by hand, once. Nothing yet stops them going stale again, and T-141 is the
-check that would.
+code (T-129), by hand, once. Since 0.27.0 `bin/docs-listings` compiles them in CI, so
+they cannot go stale unseen (T-141).
 
 ### No page for an assessor
 
@@ -99,7 +99,7 @@ script, which was in the maintainer's own files, is `bin/publish` (T-133). On 12
 2026 the owner decided that a release is published from CI with crates.io trusted
 publishing, from a tag signed with a key named in `.github/allowed_signers`, after the
 owner approves the run in the `release` environment. No long-lived crates.io token is
-used. The first release made this way is the next one.
+used. The first release made this way was 0.27.0, on 14 December 2026.
 
 ## Open, and why each waits
 
@@ -108,9 +108,7 @@ used. The first release made this way is the next one.
 | Fixes go into the newest minor only | A validated system cannot take a breaking minor to get a security fix. This is the largest barrier to adoption the review found | Decided on 10 December 2026: no support window before 1.0, stated plainly in `SECURITY.md`, the roadmap, and the guide. A second release line for each fix is a standing cost while minors still break. Open again near 1.0 | T-134 |
 | The API documentation page loads its viewer from a public CDN | Clinical networks often block it, and a third-party script on a service's origin needs a justification | Serving the viewer from the service means vendoring its files or a new dependency | T-135 |
 | No FIPS 140 build is documented or tested | Some government buyers require a validated module | [What it takes](../../help/fips-140/index.md) is written down, and one build was made by hand. A build and a CI job wait for a consumer under P-2 | T-136 |
-| A boot refusal prints in Rust's debug form, `Error: Message("...")` | The person reading it at 3 a.m. is an operator, not a Rust programmer | Built after the 0.26.1 release: `cli::exit_code` (CLI-16). The quick start, `examples/basic-service`, and the template take it up when a release carries it | T-137 |
 | The service template has no security policy, hazard log, or threat model to fill in | A team that starts from the template starts without the documents its assessment needs | Which documents, and how much of each, should come from a consumer that has been through an assessment | T-138 |
-| The listings under `docs/` are not built in CI | They were wrong for weeks without a failing check, and a team that copies one loses trust in the rest | Built after the 0.26.1 release: `bin/docs-listings` compiles them in CI. The pages under `help/` are a separate pass | T-141 |
 | Axa is not on the organisation's website | A newcomer who finds the organisation does not find Axa | The site has its own specification: each string needs a translation in every locale, and each number a dated source | T-139 |
 | The standards were not read | The guide's themes are from general knowledge of what assessments ask | It needs someone with the texts, and ideally an assessor's review of the guide | T-140 |
 

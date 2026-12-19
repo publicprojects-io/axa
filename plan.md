@@ -30,6 +30,10 @@ a client sees a refusal.
    validating a collection needs a budget for reporting field errors. Both choices
    belong with the operation.
 
+All seven tasks, T-144 to T-150, were done by 18 December 2026 and are unreleased. A review
+that day added [T-151 to T-157](tasks.md#review-of-18-december-2026): a fault in the MySQL queue and two CI
+steps that missed what they were for, all fixed, and four questions for the owner.
+
 Start with evidence against the existing contracts. The method display change needs
 a P-2 decision and a note for operators who search logs by custom verb. Keep stricter
 browser rules local to session routes. No new dependency or public configuration
@@ -68,8 +72,8 @@ building the listings under `docs/` in CI (T-141), so that they cannot go stale 
 4. **Reach and review** (T-139, T-140): Axa on the organisation's site, and the guide read
    by someone who holds the standards' texts.
 
-**After the 0.26.1 release, the same day.** The work that needed no decision is done,
-and is not yet released:
+**After the 0.26.1 release, the same day.** The work that needed no decision was done,
+and went out in 0.27.0 on 14 December:
 
 - Every Rust listing under `docs/` and `help/` that can stand alone is compiled in CI
   by `bin/docs-listings` (T-141), and a first pass over the guides fixed two errors.
@@ -77,7 +81,7 @@ and is not yet released:
   held to the example by a test (T-142), and a test holds the configuration page to
   the settings the code reports (T-143).
 - `axa::cli::exit_code` writes a refused start as one plain line (T-137). The quick
-  start and the template take it up in the release that carries it.
+  start and the template use it too.
 - [A FIPS 140 build](help/fips-140/index.md) is written down from the libraries'
   sources, and says that only outbound TLS would be inside the module (T-136). Builds
   by hand on macOS and Linux kept the FIPS provider and the post-quantum hybrid.
@@ -87,8 +91,7 @@ On 12 December the owner decided T-122, T-125, and T-133: `mssql` 4 and
 `authentication-verifier` 0.10 are taken, the old Postgres 18 volume is gone, and a
 release is published from CI with trusted publishing under a signed tag.
 
-What is left needs the owner or someone outside: setting up trusted publishing on
-crates.io with `bin/trusted-publishing` before the next release, a consumer for
+0.27.0 was the first release made that way. What is left needs someone outside: a consumer for
 the rest of T-135, T-136, and T-138, the organisation's site (T-139), and a reader who
 holds the standards' texts (T-140).
 

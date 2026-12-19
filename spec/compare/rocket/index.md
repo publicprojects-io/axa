@@ -13,7 +13,7 @@ with its own router, its own request and response types, and its own middleware 
 capabilities and framework-level ideas Axa could offer to Axum services as plain
 library code, and which Axum, Tower, or `axum-extra` already give.
 
-> **Since this was written**, Axa 0.11 added a database that cannot serve answers `503` with `Retry-After`; the stack sends a `permissions-policy`; `server::Shutdown` lets a handler wait for shutdown. Those rows below are marked "Done in 0.11", and the rest stand as written.
+> **Since this was written**, Axa 0.11 added a database that cannot serve answers `503` with `Retry-After`; the stack sends a `permissions-policy`; `server::Shutdown` lets a handler wait for shutdown. Those rows below are marked "Done in 0.11", and the rest describe Axa as it was on 10 November 2026: [`tasks.md`](../../../tasks.md) says what has been built since.
 
 Links below are to files at that commit, under
 `https://github.com/rwf2/Rocket/blob/3a54d079aef060a8f732bd04ea54b0581a604087/`.
@@ -303,7 +303,8 @@ add `tempfile`.
   `SignedCookieJar`, and `axa-web-session` covers signed sessions with keys required in
   production. A second cookie helper would have no second consumer (P-2).
 - **Several template engines.** One engine with enforced escaping and a page CSP is
-  easier to audit than three.
+  easier to audit than three. (Decided otherwise since: Axa has Tera, Maud, and
+  MiniJinja, each a feature of its own with escaping enforced.)
 - **A blocking test client.** `axa-test` is async over `axum-test`, and services test with
   `#[tokio::test]`.
 - **SSE heartbeats and a WebSocket crate.** Axum's `Sse` with `KeepAlive` and

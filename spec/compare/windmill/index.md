@@ -221,6 +221,9 @@ lists 22 threats with the advisories behind each. SSRF, broken authorisation, an
 limits are among the top ones, and it recommends one SSRF-guarded outbound client and one shared
 webhook-signature helper.
 
+> What this page says of Axa, here and below, describes it as it was on 10 November 2026:
+> [`tasks.md`](../../../tasks.md) says what has been built since.
+
 ## Compared with Axa
 
 | Area | Windmill | Axa |

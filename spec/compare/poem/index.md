@@ -13,7 +13,7 @@ asks a different question from the others: which of Poem's built-in capabilities
 `axa` offer to Axum services as plain functions and layers, and which does Axum, Tower, or
 `tower-http` already give them.
 
-> **Since this was written**, Axa 0.11 added `RequestMetrics` measures requests by route template; credential headers are marked sensitive in the standard stack. Those rows below are marked "Done in 0.11", and the rest stand as written.
+> **Since this was written**, Axa 0.11 added `RequestMetrics` measures requests by route template; credential headers are marked sensitive in the standard stack. Those rows below are marked "Done in 0.11", and the rest describe Axa as it was on 10 November 2026: [`tasks.md`](../../../tasks.md) says what has been built since.
 
 Links below are to files at that commit, under
 `https://github.com/poem-web/poem/blob/eddf799728955fa183835ebadd5b834b9ad903d3/`.

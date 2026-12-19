@@ -12,7 +12,7 @@ use `axum::serve`: it runs its own accept loop over `hyper-util`, and terminates
 itself with `rustls`. This study looks at security hardening, auth, sessions, CSRF,
 headers, TLS, and observability.
 
-> **Since this was written**, Axa 0.11 added a response that sets a cookie is `no-store` unless its handler says otherwise; the stack sends `cross-origin-opener-policy`, `cross-origin-resource-policy`, and `permissions-policy`; compression skips a response that sets a cookie or is `no-store`. Those rows below are marked "Done in 0.11", and the rest stand as written.
+> **Since this was written**, Axa 0.11 added a response that sets a cookie is `no-store` unless its handler says otherwise; the stack sends `cross-origin-opener-policy`, `cross-origin-resource-policy`, and `permissions-policy`; compression skips a response that sets a cookie or is `no-store`. Those rows below are marked "Done in 0.11", and the rest describe Axa as it was on 10 November 2026: [`tasks.md`](../../../tasks.md) says what has been built since.
 
 Links below are to files at that commit, under
 `https://github.com/kanidm/kanidm/blob/253e73a56f51347a141fe47a2548faf05d5b9db3/`.
