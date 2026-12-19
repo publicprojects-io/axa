@@ -17,6 +17,10 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `Queue::check` documents how to find keys queued twice and make the index again.
 - CI's checked-arithmetic step had no `rg` to run and passed regardless. The lint job now
   installs it, and the step fails if it cannot search (T-156). No library code was at fault.
+- `bin/mutants-diff`, and so CI's mutation job, looked for mutants in `axa` alone, so a
+  change to a subcrate was never tested, and failed the job when nothing in `axa` changed
+  with it (T-157). It now covers the workspace, and leaves out, with a warning, the crates
+  whose tests need a database or Redis server. A change to tests alone no longer fails.
 
 ### Added
 

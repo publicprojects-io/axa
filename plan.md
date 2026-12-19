@@ -31,8 +31,8 @@ a client sees a refusal.
    belong with the operation.
 
 All seven tasks, T-144 to T-150, were done by 18 December 2026 and are unreleased. A review
-that day added [T-151 to T-156](tasks.md#review-of-18-december-2026): a fault in the MySQL queue and a CI
-step that checked nothing, both fixed, and four questions for the owner.
+that day added [T-151 to T-157](tasks.md#review-of-18-december-2026): a fault in the MySQL queue and two CI
+steps that missed what they were for, all fixed, and four questions for the owner.
 
 Start with evidence against the existing contracts. The method display change needs
 a P-2 decision and a note for operators who search logs by custom verb. Keep stricter

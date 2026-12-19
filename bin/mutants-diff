@@ -4,12 +4,19 @@
 #
 #   bin/mutants-diff [BASE] [-- cargo-mutants arguments]
 #
+# Every workspace crate counts but those whose tests need a database or Redis server,
+# which have a tests/{postgres,mysql,mssql,redis}.rs: without the server their mutants
+# would all seem missed, so they are left out with a warning. To test one, name it, set
+# its AXA_TEST_*_URL, and run its ignored tests too:
+#
+#   bin/mutants-diff origin/main -- -p axa-mysql-job-queue -j 1 -- -- --include-ignored --test-threads=1
+#
 # With MUTANTS_MAX set, a diff of more mutants than that is skipped with a warning.
 #
-# The diff's paths are relative to the workspace root, which `--in-diff` needs: with
-# any other root it matches no file and passes having tested nothing, so a diff that
-# adds Rust code, not only comments, but matches no mutant fails here. cargo-mutants does not make the parent
-# of `--output`, so this makes it first.
+# The diff's paths are relative to the workspace root, which `--in-diff` needs: with any
+# other root, or with the wrong crates chosen, it matches no file and passes having tested
+# nothing. So a diff that matches no mutant fails here, unless cargo-mutants does read one
+# of its files. cargo-mutants does not make the parent of `--output`, so this makes it.
 set -euf
 BASE_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P) && cd "$BASE_DIR"
 base=${1:-origin/main}
@@ -22,7 +29,7 @@ diff="$out/changes.diff"
 # reads, so uncommitted changes count too. The examples, the template, fuzz and
 # benchmarks are projects of their own, outside the workspace cargo-mutants reads,
 # so their Rust is left out.
-git diff "$(git merge-base "$base" HEAD)" -- '*.rs' \
+git diff --src-prefix=a/ --dst-prefix=b/ "$(git merge-base "$base" HEAD)" -- '*.rs' \
   ':!examples' ':!templates' ':!fuzz' ':!benchmarks' > "$diff"
 if [ ! -s "$diff" ]; then
   echo "no workspace Rust changed since $base"
@@ -30,21 +37,59 @@ if [ ! -s "$diff" ]; then
 fi
 feature_flag="--all-features"
 profile_flag="--profile=mutants"
+# The caller's own choice of crates, or empty for the default one.
+packages=""
+package_next=""
 for arg in ${1+"$@"}; do
+  if [ -n "$package_next" ]; then
+    packages="$packages $arg"
+    package_next=""
+    continue
+  fi
   case "$arg" in
+    # What follows is for cargo test.
+    --) break ;;
     --features|--features=*|-F|-F*|--no-default-features|--all-features) feature_flag="" ;;
     --profile|--profile=*) profile_flag="" ;;
+    -p|--package) packages="$packages $arg"; package_next=1 ;;
+    -p*|--package=*|--workspace) packages="$packages $arg" ;;
   esac
 done
-cargo mutants --in-diff "$diff" ${feature_flag:+"$feature_flag"} --list > "$out/mutants.txt"
+workspace_flag=""
+exclude=""
+skipped=""
+if [ -z "$packages" ]; then
+  workspace_flag="--workspace"
+  for crate in $(git ls-files 'crates/*/tests/postgres.rs' 'crates/*/tests/mysql.rs' \
+    'crates/*/tests/mssql.rs' 'crates/*/tests/redis.rs' | cut -d/ -f2 | sort -u); do
+    exclude="$exclude --exclude=crates/$crate/**"
+    if grep -q "^+++ b/crates/$crate/src/" "$diff"; then
+      skipped="$skipped $crate"
+    fi
+  done
+fi
+if [ -n "$skipped" ]; then
+  echo "::warning title=mutation test left crates out::Their tests need a server, so no mutants of these were tested:$skipped. bin/mutants-diff says how to test one."
+fi
+# $packages and $exclude are split into words on purpose, and `set -f` keeps the globs.
+# shellcheck disable=SC2086
+cargo mutants --in-diff "$diff" $workspace_flag $packages $exclude \
+  ${feature_flag:+"$feature_flag"} --list > "$out/mutants.txt"
 count=$(wc -l < "$out/mutants.txt" | tr -d ' ')
 if [ "$count" -eq 0 ]; then
-  # Added comments and blank lines hold no code, so a diff of only those matches none.
-  if grep '^+[^+]' "$diff" | grep -v -q -E '^\+[[:space:]]*(//.*)?$'; then
-    echo "the diff adds Rust code but matched no mutant: are its paths relative to $BASE_DIR?"
-    exit 1
+  # Tests, comments, and types hold nothing to mutate. Tell those from a diff that
+  # cargo-mutants cannot match, by asking which files it reads.
+  sed -n 's|^+++ b/||p' "$diff" | grep -E '(^|/)src/' > "$out/changed.txt" || true
+  if [ -s "$out/changed.txt" ]; then
+    # shellcheck disable=SC2086
+    cargo mutants ${workspace_flag:-$packages} ${feature_flag:+"$feature_flag"} \
+      --list-files > "$out/files.txt"
+    if ! grep -qxFf "$out/changed.txt" "$out/files.txt"; then
+      echo "cargo-mutants reads none of the changed files: are their paths relative to $BASE_DIR, and in the crates chosen?"
+      exit 1
+    fi
   fi
-  echo "the Rust changed since $base holds nothing to mutate"
+  echo "the Rust changed since $base holds nothing to mutate here"
   exit 0
 fi
 echo "$count mutants in the lines changed since $base"
@@ -54,4 +99,6 @@ if [ -n "${MUTANTS_MAX:-}" ] && [ "$count" -gt "$MUTANTS_MAX" ]; then
   echo "::warning title=mutation test skipped::$count mutants is over MUTANTS_MAX=$MUTANTS_MAX, so none were tested. Run bin/mutants-diff $base by hand, with --shard k/n to split it."
   exit 0
 fi
-cargo mutants --in-diff "$diff" --output "$out" ${feature_flag:+"$feature_flag"} ${profile_flag:+"$profile_flag"} ${1+"$@"}
+# shellcheck disable=SC2086
+cargo mutants --in-diff "$diff" --output "$out" $workspace_flag $exclude \
+  ${feature_flag:+"$feature_flag"} ${profile_flag:+"$profile_flag"} ${1+"$@"}

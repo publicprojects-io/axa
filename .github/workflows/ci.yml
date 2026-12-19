@@ -759,7 +759,8 @@ jobs:
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-mutants
-      # The branch's own lines only, and none that need a database server.
+      # The branch's own lines only, in every crate but those whose tests need a database
+      # or Redis server, which are left out with a warning.
       # A branch of more than about 100 mutants does not finish in the hour, so it is
       # skipped with a warning: run `bin/mutants-diff` by hand, in shards if need be.
       - run: bin/mutants-diff "origin/$BASE_REF"
