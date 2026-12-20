@@ -42,10 +42,12 @@ Then replace `service-template` and `service_template` with your service's name,
 ### Customization
 
 Turn on what the service needs as features of `axa` in `Cargo.toml`, such as
-`axa = { version = "0.14", features = ["postgres-sqlx", "paseto"] }`:
+`axa = { version = "0.27", features = ["postgres-sqlx", "paseto"] }`:
 
 1. **A database**: `postgres-sqlx`, `postgres-seaorm`, `postgres-diesel`,
-   `postgres-toasty`, or the `mysql-` forms of each. `AppContext::db` becomes its pool.
+   `postgres-toasty`, the `mysql-` forms of each, or `sqlite-sqlx`, `sqlite-seaorm`,
+   `sqlite-diesel` (plus `mssql` as `axa::mssql`, not `AppContext::db`).
+   `AppContext::db` becomes the chosen database handle.
 2. **Authentication**: `paseto` for PASETO tokens, or `keycloak` for Keycloak and OIDC.
 3. **More**: `queue`, `outbox`, `cursor-pagination`, `prometheus`, `ratelimit`,
    `idempotency`, `versioning`, `tracing`, `opentelemetry`, `redis`, `openapi`, and

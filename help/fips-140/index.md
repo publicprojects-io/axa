@@ -9,7 +9,7 @@ Read this first:
 - **Axa has no FIPS build in CI.** Builds were made by hand, as
   [What the builds showed](#what-the-builds-showed) says. Nothing keeps them working.
 - The steps come from the source of `rustls` 0.23.48 and `aws-lc-rs` 1.19.0, the
-  versions in Axa's `Cargo.lock`.
+  versions in Axa's `Cargo.lock` when this page was written.
 - No FIPS text, certificate, or security policy was read. No cryptographer or assessor
   has reviewed this page.
 

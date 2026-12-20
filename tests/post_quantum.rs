@@ -101,10 +101,14 @@ fn greet(stream: &mut TcpStream, before: Before) -> io::Result<()> {
 }
 
 fn server_config() -> Arc<ServerConfig> {
+    let provider =
+        Arc::clone(rustls::crypto::CryptoProvider::get_default().expect("provider installed"));
     let made = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(made.signing_key.serialize_der()));
     Arc::new(
-        ServerConfig::builder()
+        ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![made.cert.der().clone()], key)
             .unwrap(),
