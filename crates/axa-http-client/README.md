@@ -8,7 +8,7 @@ that is not public, so a chosen URL cannot turn the service against its own netw
 
 ```toml
 [dependencies]
-axa-http-client = "0.1"
+axa-http-client = "0.2"
 ```
 
 ```rust,no_run

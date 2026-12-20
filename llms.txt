@@ -47,6 +47,10 @@
 ### Comparison Documents
 
 - [spec/tenancy](spec/tenancy/index.md): Multi-tenancy study, proposing TN-1 to TN-11
+- [spec/post-quantum-cryptography](spec/post-quantum-cryptography/index.md): Post-quantum cryptography guidance and language-specific notes
+- [spec/regulated-services](spec/regulated-services/index.md): Review of what regulated clinical, hospital, and government services need from Axa
+- [spec/rust-checked-arithmetic](spec/rust-checked-arithmetic/index.md): Checked-arithmetic rules enforced across the workspace
+- [spec/lessons/roadmaps](spec/lessons/roadmaps/index.md): Middleware lessons from the Roadmaps study
 - [spec/compare](spec/compare/index.md): Comparisons with other frameworks
 - [spec/compare/actix-web](spec/compare/actix-web/index.md)
 - [spec/compare/atuin](spec/compare/atuin/index.md)
@@ -106,6 +110,7 @@
 - [Deployment security checklist](help/security-checklist/index.md)
 - [Rotating keys and credentials](help/key-rotation/index.md)
 - [A FIPS 140 build](help/fips-140/index.md): what a validated module would and would not cover in a service on Axa, and what the build takes; built once by hand, not in CI
+- [Post-quantum cryptography in Axa](help/post-quantum-cryptography/index.md): hybrid `X25519MLKEM768` TLS key exchange, what it reaches, where `ring` remains, and the cryptographic crate inventory
 - [Axa in regulated services](help/regulated-services/index.md): for clinical, hospital, and government services: the controls Axa gives, the requirement ids and tests behind each, hazards for a hazard log, and what stays with the service
 - [Health checks](spec/health/index.md)
 

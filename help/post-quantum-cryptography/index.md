@@ -50,9 +50,9 @@ check, and no real server, SQL Server among them, was tried.
 |---|---|---|
 | `keycloak` | `jsonwebtoken` | Checks token signatures |
 | `paseto` | `rusty_paseto` | Checks and makes token signatures |
-| `postgres-toasty`, `mssql` | Toasty's Postgres driver, `mssql` | Built only: connections use the installed provider |
+| `postgres-toasty` | Toasty's Postgres driver | Built only: connections use the installed provider |
 
-None of the four lets a service choose otherwise. Without them, no `ring` is built. This is
+None of the three lets a service choose otherwise. (`mssql` 4 moved to aws-lc-rs in Axa 0.27.0.) Without them, no `ring` is built. This is
 not a FIPS build: that needs the validated module, through the `fips` features of `rustls`
 and `aws-lc-rs`, which Axa does not turn on. [A FIPS 140 build](../fips-140/index.md) says
 what that takes.

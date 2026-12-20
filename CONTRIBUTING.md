@@ -134,13 +134,18 @@ AXA_TEST_S3_URL=http://axatest:axatestsecret@localhost:9000/axa-test \
 ### Property Tests, Fuzzing, Benchmarks, and Mutation Testing
 
 - **Property tests** are `proptest` tests in a `properties` module beside the unit
-  tests, in `axa-cursor-pagination`, `axa-webhooks`, `axa-postgres-sqlx`, and
-  `axa-mysql-sqlx`. They run with `cargo test`, as any other test.
-- **Fuzzing**: `make fuzz` runs each target in [`fuzz/`](fuzz/) for 60 seconds, on
-  nightly, with `cargo install cargo-fuzz` first. `FUZZ_SECONDS=600 make fuzz` runs
-  longer. Each target reads untrusted input: `X-Forwarded-For`, cursor queries, upload
-  file names, `If-Match`, and webhook headers. A crash leaves its input in
-  `fuzz/artifacts/`; turn it into a test before fixing it.
+  tests, in `axa` (`conditional`, `config`, `format`, `middleware`, `operator`) and ten
+  subcrates (`axa-api-tokens`, `axa-cursor-pagination`, `axa-mail`, `axa-mssql`,
+  `axa-mysql-sqlx`, `axa-openapi-docs`, `axa-paseto-auth`, `axa-postgres-sqlx`,
+  `axa-storage-with-apache-arrow-and-aws`, `axa-webhooks`). They run with `cargo test`,
+  as any other test.
+- **Fuzzing**: `make fuzz` runs each of the 12 targets in [`fuzz/`](fuzz/) for 60
+  seconds, on nightly, with `cargo install cargo-fuzz` first. `FUZZ_SECONDS=600 make fuzz`
+  runs longer. The targets read untrusted input: `client_address`, `config_settings`,
+  `cursor_page`, `db_url_privacy`, `file_name`, `if_match`, `mail_address`,
+  `openapi_refs`, `operator_auth`, `paseto_guard_path`, `storage_key`, and
+  `webhook_verify`. A crash leaves its input in `fuzz/artifacts/`; turn it into a test
+  before fixing it.
 - **Coverage**: `make coverage` runs `cargo llvm-cov` through [`bin/llvm-cov`](bin/llvm-cov), with
   `cargo install cargo-llvm-cov` first; it measures both `-p axa` and all 40 workspace
   packages in [`docs/coverage/llvm-cov.json`](docs/coverage/llvm-cov.json) (HTML and
