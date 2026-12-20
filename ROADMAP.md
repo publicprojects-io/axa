@@ -5,11 +5,24 @@ This document outlines the planned development path for axa. See
 
 ---
 
-## Current Version: 0.27.0
+## Current Version: 0.27.1
 
 ---
 
 ## Recently Completed
+
+### Version 0.27.1
+- Refuse mis-shaped `axa_queue_unique` indexes in `axa-mysql-job-queue` (`T-151`, verified
+  live against MySQL 8.4)
+- Fix CI checked-arithmetic step (`T-156`) and workspace coverage in `bin/mutants-diff`
+  (`T-157`)
+- Middleware lessons from the Roadmaps study (`T-144` to `T-150`): `_OTHER` for
+  non-standard methods in logs, body-limit and panic-output tests, multi-tenant route
+  table verification, response-policy, one-time idempotency, and field-budget guides
+- Dependency updates within the 7-day cooldown (`jsonschema` 0.66, `jiff` 1.1.1,
+  `hyper-util` 0.1.22, `rustls` 0.23.49, `aws-lc-rs` 1.20.0, `tokio` 1.54.2, `redis`
+  1.8.5, `croner` 5.0.2), `taiki-e/install-action` 2.91.0, and refreshed benchmarks and
+  coverage
 
 ### Version 0.27.0
 - `mssql` 4 in `axa-mssql` 0.2 and `authentication-verifier` 0.10 in `axa-paseto-auth`

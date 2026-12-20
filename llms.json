@@ -1,6 +1,6 @@
 {
   "name": "axa",
-  "version": "0.27.0",
+  "version": "0.27.1",
   "description": "Accessories library for Axum websites, databases, microservices, and more.",
   "repository": "https://github.com/publicprojects-io/axa/",
   "license": "MIT OR Apache-2.0 OR BSD-3-Clause OR GPL-2.0-only OR GPL-3.0-only OR OGL-UK-3.0 OR CC-BY-SA-4.0",
@@ -440,7 +440,7 @@
     },
     {
       "name": "axa-mysql-job-queue",
-      "version": "0.6.0",
+      "version": "0.6.1",
       "description": "A MySQL job queue, worker pool, and recurring schedules for Axum services.",
       "feature": null,
       "readme": "crates/axa-mysql-job-queue/README.md"
@@ -545,7 +545,7 @@
     },
     {
       "name": "axa-test",
-      "version": "0.18.0",
+      "version": "0.18.1",
       "description": "Request-level test helpers for Axa services, built on axum-test, with boots from given settings, one test in a process of its own, captured logs, the memory mailer's outbox behind its `mail` feature, and a Postgres database per test behind its `postgres-sqlx` feature.",
       "feature": null,
       "readme": "crates/axa-test/README.md"

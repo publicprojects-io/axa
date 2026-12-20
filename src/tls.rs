@@ -50,16 +50,22 @@ mod tests {
     /// provider does, and name the key exchange group the two agreed.
     fn negotiated_group() -> String {
         install_provider();
+        let provider =
+            Arc::clone(rustls::crypto::CryptoProvider::get_default().expect("provider installed"));
         let made =
             rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("certificate");
         let mut roots = RootCertStore::empty();
         roots.add(made.cert.der().clone()).expect("root");
         let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(made.signing_key.serialize_der()));
-        let server = ServerConfig::builder()
+        let server = ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
             .with_no_client_auth()
             .with_single_cert(vec![made.cert.der().clone()], key)
             .expect("server config");
-        let client = ClientConfig::builder()
+        let client = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
             .with_root_certificates(roots)
             .with_no_client_auth();
         let name = ServerName::try_from("localhost").expect("name");

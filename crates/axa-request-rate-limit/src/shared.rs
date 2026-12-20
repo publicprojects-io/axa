@@ -579,8 +579,11 @@ mod redis_tests {
     async fn redis_tls_store_installs_provider_for_rediss_urls() {
         let store = Store::connect_redis("rediss://localhost:6379").unwrap();
         assert!(format!("{store:?}").contains("Redis"));
-        let config =
-            rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13]);
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("connect_redis installs the default rustls provider");
+        let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::clone(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap();
         let _ = config.with_root_certificates(rustls::RootCertStore::empty());
     }
 }

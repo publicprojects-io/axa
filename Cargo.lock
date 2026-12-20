@@ -569,7 +569,7 @@ dependencies = [
 
 [[package]]
 name = "axa"
-version = "0.27.0"
+version = "0.27.1"
 dependencies = [
  "async-trait",
  "axa-accepts-version-negotiation",
@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "axa-mysql-job-queue"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "croner",
  "jiff 1.1.1",
@@ -1065,7 +1065,7 @@ dependencies = [
 
 [[package]]
 name = "axa-test"
-version = "0.18.0"
+version = "0.18.1"
 dependencies = [
  "authentication-verifier",
  "axa",

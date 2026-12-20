@@ -5,8 +5,13 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.27.1] - 2026-12-20
+
+This covers `axa` 0.27.1, `axa-mysql-job-queue` 0.6.1, and `axa-test` 0.18.1. Every other crate keeps its published version. Nothing in `axa`'s public Rust signatures changed: a service upgrades by changing the versions.
+
 ### Fixed
 
+- Docs: [`help/post-quantum-cryptography`](help/post-quantum-cryptography/index.md) no longer lists `mssql` among features that build `ring` (`mssql` 4 moved to `aws-lc-rs` in 0.27.0), matching SRV-24.
 - **`axa-mysql-job-queue`: a unique index of the right name and the wrong shape is refused
   at boot (T-151).** `Queue::check`, and so `connect_existing`, looked only for a unique
   index named `axa_queue_unique`, and setup makes none where that name is taken. One with a
@@ -63,6 +68,12 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the 1,024 warnings ERR-22 remembers so a real one was never written. The handler still
   sees the method as sent. A log query that searched Axa's lines for a custom verb now
   finds `_OTHER`; the verb itself is in a proxy's access log.
+- Dependencies and CI: `axa-test` takes `jsonschema` 0.66; lockfiles updated within the
+  7-day cooldown (including `jiff` 1.1.1, `hyper-util` 0.1.22, `rustls` 0.23.49,
+  `aws-lc-rs` 1.20.0, `tokio` 1.54.2, `redis` 1.8.5, and `croner` 5.0.2); CI and release
+  workflows use `taiki-e/install-action` 2.91.0.
+- Benchmarks and coverage reports refreshed in `docs/benchmarks/` and
+  `docs/coverage/llvm-cov.json`.
 
 ## [0.27.0] - 2026-12-14
 
