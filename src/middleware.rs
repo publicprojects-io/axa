@@ -1,8 +1,8 @@
 //! The standard middleware stack.
 //!
-//! From the outside in: cross-site guard, request id, tracing, client address,
-//! security headers, CORS, timeout, `304`s, compression, refusal shaping,
-//! body limit, panic catching. A panic is caught last in, so that its answer
+//! From the outside in: request id, client address, tracing, security headers, CORS,
+//! cross-site guard, timeout, `304`s, compression, refusal shaping, body limit, panic
+//! catching. A panic is caught last in, so that its answer
 //! gets everything any other answer gets.
 
 use std::{
@@ -492,6 +492,58 @@ fn default_header(name: HeaderName, value: HeaderValue) -> SetResponseHeaderLaye
     SetResponseHeaderLayer::if_not_present(name, value)
 }
 
+/// The codings the compression layer can answer in.
+const CODINGS: &[&str] = &[
+    "gzip",
+    "deflate",
+    "br",
+    #[cfg(feature = "zstd")]
+    "zstd",
+];
+
+/// Whether the `accept-encoding` lines in `headers` leave nothing this service can
+/// answer in, neither a coding of [`CODINGS`] nor the plain body.
+fn refuses_every_encoding(headers: &HeaderMap) -> bool {
+    // An entry's coding, and whether its weight is above zero. One with a weight that is
+    // not a weight is left out, as the compression layer leaves it out.
+    let entries: Vec<(String, bool)> = headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|entry| {
+            let (coding, weight) = entry.split_once(';').unwrap_or((entry, "q=1"));
+            let coding = match coding.trim().to_ascii_lowercase().as_str() {
+                "x-gzip" => "gzip".to_string(),
+                coding => coding.to_string(),
+            };
+            let weight = weight.trim().to_ascii_lowercase();
+            let weight: f32 = weight.strip_prefix("q=")?.parse().ok()?;
+            Some((coding, weight > 0.0_f32))
+        })
+        .collect();
+    let named = |coding: &str| {
+        let mut found = entries.iter().filter(|(name, _)| name == coding).peekable();
+        found.peek()?;
+        Some(found.any(|(_, wanted)| *wanted))
+    };
+    let any = named("*");
+    let coded = CODINGS
+        .iter()
+        .any(|coding| named(coding).or(any).unwrap_or(false));
+    !coded && !named("identity").or(any).unwrap_or(true)
+}
+
+/// Drop an `accept-encoding` that nothing here can meet, as RFC 9110 section 12.5.3
+/// allows. The compression layer would otherwise turn the answer into a `406` once the
+/// handler had run, whatever it had done and said.
+async fn drop_unmeetable_encodings(mut request: Request, next: Next) -> Response {
+    if refuses_every_encoding(request.headers()) {
+        request.headers_mut().remove(header::ACCEPT_ENCODING);
+    }
+    next.run(request).await
+}
+
 /// Apply the standard stack to `router`.
 ///
 /// # Errors
@@ -517,7 +569,9 @@ pub fn apply(router: Router, config: &Http) -> Result<Router> {
         // Never a response holding a secret, which compression can leak (BREACH).
         let predicate = DefaultPredicate::new()
             .and(|_, _, headers: &HeaderMap, _: &Extensions| !holds_a_secret(headers));
-        router = router.layer(CompressionLayer::new().compress_when(predicate));
+        router = router
+            .layer(CompressionLayer::new().compress_when(predicate))
+            .layer(from_fn(drop_unmeetable_encodings));
     }
     // Outside compression, so that a `304` has the `vary` the `200` would have had, and
     // nothing is compressed only to be dropped.
@@ -1222,6 +1276,57 @@ mod tests {
             .header(header::ACCEPT_ENCODING, "gzip")
             .body(Body::empty())
             .unwrap()
+    }
+
+    /// ERR-9, MID-32: every mix of these entries, so that whatever the compression layer
+    /// reads as unmeetable is read so here too.
+    #[tokio::test]
+    async fn no_accept_encoding_turns_an_answer_into_a_406() {
+        let app = apply(Router::new().route("/", get(an_error)), &compressing()).unwrap();
+        let weights = [None, Some("q=0"), Some("q=0.5"), Some("q=x")];
+        let mut tried = 0_usize;
+        for identity in weights {
+            for any in weights {
+                for gzip in weights {
+                    for br in weights {
+                        let accept: Vec<String> = [
+                            ("identity", identity),
+                            ("*", any),
+                            ("gzip", gzip),
+                            ("br", br),
+                        ]
+                        .into_iter()
+                        .filter_map(|(coding, weight)| Some(format!("{coding};{}", weight?)))
+                        .collect();
+                        let accept = accept.join(", ");
+                        let response = app
+                            .clone()
+                            .oneshot(
+                                Request::get("/")
+                                    .header("accept-encoding", &accept)
+                                    .body(Body::empty())
+                                    .unwrap(),
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{accept}");
+                        tried += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(tried, 256);
+        // One that can be met is met.
+        let response = app
+            .oneshot(
+                Request::get("/")
+                    .header("accept-encoding", "identity;q=0, gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["content-encoding"], "gzip");
     }
 
     #[tokio::test]

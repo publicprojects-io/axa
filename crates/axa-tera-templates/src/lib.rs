@@ -94,10 +94,16 @@ impl Templates {
     ///
     /// # Errors
     ///
-    /// Fails when a template does not parse.
+    /// Fails when a template does not parse, or when `glob` matches no file, as it does
+    /// when the directory is missing or the service was started somewhere else.
     pub fn from_glob(glob: &str) -> Result<Self, Error> {
         let mut tera = Tera::new();
         tera.load_from_glob(glob)?;
+        if tera.get_template_names().next().is_none() {
+            return Err(Error(tera::Error::message(format!(
+                "no template matches `{glob}`"
+            ))));
+        }
         Ok(Self { tera })
     }
 
@@ -226,6 +232,20 @@ mod tests {
         let loaded = Templates::from_glob(&glob);
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(loaded.is_err());
+    }
+
+    #[test]
+    fn a_glob_that_matches_no_file_is_refused() {
+        let dir = std::env::temp_dir().join(format!("axa-tera-none-{}", std::process::id()));
+        let glob = format!("{}/**/*.html", dir.display());
+        let missing = Templates::from_glob(&glob);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("notes.txt"), "no page").unwrap();
+        let unmatched = Templates::from_glob(&glob);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(missing.is_err());
+        let error = unmatched.unwrap_err().to_string();
+        assert!(error.contains(&glob), "{error}");
     }
 
     #[test]

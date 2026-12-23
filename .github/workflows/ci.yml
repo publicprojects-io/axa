@@ -95,6 +95,13 @@ jobs:
           cargo tree -p axa-mysql-diesel --all-features -e normal >> diesel-tree.txt
           if grep -E 'pq-sys|libpq|mysqlclient|openssl|native-tls' diesel-tree.txt; then exit 1; fi
 
+      # MSS-1. `openssl-probe` only finds the system's certificates, and links nothing.
+      - name: No other TLS stack or ODBC in the SQL Server crate
+        run: |
+          cargo tree -p axa-mssql --all-features -e normal > mssql-tree.txt
+          grep -q '^axa-mssql v' mssql-tree.txt
+          if grep -v 'openssl-probe' mssql-tree.txt | grep -E 'openssl|native-tls|odbc'; then exit 1; fi
+
       - name: No chrono for a service on Postgres
         run: |
           cargo tree -e normal -p axa --features queue,postgres-sqlx,outbox,idempotency,ratelimit,cursor-pagination,openapi > chrono-tree.txt
@@ -125,7 +132,10 @@ jobs:
       # dev-dependencies can hide a missing tokio feature, as one did for `upload`.
       - name: Each feature alone, without dev-dependencies
         run: |
-          for feature in $(sed -n '/^\[features\]/,/^\[dependencies\]/p' Cargo.toml | grep -oE '^[a-z][a-z0-9-]* =' | tr -d ' ='); do
+          features=$(sed -n '/^\[features\]/,/^\[dependencies\]/p' Cargo.toml | grep -oE '^[a-z][a-z0-9-]* =' | tr -d ' =')
+          # An empty list would check nothing and pass.
+          [ -n "$features" ]
+          for feature in $features; do
             echo "::group::$feature"
             cargo check --lib -p axa --features "$feature"
             echo "::endgroup::"
@@ -171,6 +181,7 @@ jobs:
       # alone, so no dev-dependency turns on what it forgot to.
       - name: Clippy, each subcrate feature alone
         run: |
+          checked=0
           for manifest in crates/*/Cargo.toml; do
             crate=$(basename "$(dirname "$manifest")")
             for feature in $(sed -n '/^\[features\]/,/^\[/p' "$manifest" | grep -oE '^[a-z][a-z0-9_-]* =' | tr -d ' =' | grep -vx default); do
@@ -178,8 +189,12 @@ jobs:
               cargo clippy -p "$crate" --all-targets --features "$feature" -- -D warnings
               cargo check --lib -p "$crate" --features "$feature"
               echo "::endgroup::"
+              checked=$((checked + 1))
             done
           done
+          # Most crates have no feature. None having one means the list was not read.
+          echo "$checked features checked"
+          [ "$checked" -gt 0 ]
 
   test:
     name: tests that need no server (default features, queue, sqlx)
@@ -255,6 +270,8 @@ jobs:
       - name: No ring without keycloak, paseto, or postgres-toasty
         run: |
           features=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "axa") | .features | keys[] | select(IN("keycloak", "paseto", "postgres-toasty") | not) | "axa/" + .' | paste -sd, -)
+          # An empty list would look at no feature and pass.
+          [ -n "$features" ]
           cargo tree -p axa --features "$features" --target all -e normal,build > ring-tree.txt
           if grep -E ' ring v' ring-tree.txt; then exit 1; fi
           # sqlx takes ring over aws-lc-rs when any crate in the workspace asks for both.
@@ -787,7 +804,7 @@ jobs:
           tool: cargo-audit,cargo-deny,cargo-cyclonedx
       - run: cargo audit
       - run: cargo deny --all-features check advisories bans licenses sources
-      # The same document that .github/workflows/release.yml attaches to a release, so
+      # The same document that .github/workflows/publish.yml attaches to a release, so
       # that a change which stops it being made fails here and not on the tag.
       - name: Bill of materials
         run: bin/sbom
@@ -808,7 +825,8 @@ jobs:
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: zizmor
-      - run: zizmor --offline .github
+      # The service template's workflow too, which a new service starts from.
+      - run: zizmor --offline .github templates/service-template/.github
 
   secrets:
     name: secret scan (gitleaks, whole history)

@@ -279,6 +279,35 @@ async fn the_service_chooses_what_a_store_outage_does() {
     assert!(body.contains("rate_limit_unavailable"), "{body}");
 }
 
+/// A store that is down, or that takes a connection and never answers, with its client's
+/// own time limits as they come.
+#[tokio::test]
+async fn a_store_that_does_not_answer_holds_a_request_a_second() {
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let lazy =
+        |port: u16| sqlx::PgPool::connect_lazy(&format!("postgres://axa@127.0.0.1:{port}/axa"));
+    for (what, store) in [
+        (
+            "redis down",
+            Store::connect_redis("redis://127.0.0.1:1").unwrap(),
+        ),
+        (
+            "redis silent",
+            Store::connect_redis(&format!("redis://127.0.0.1:{port}")).unwrap(),
+        ),
+        ("postgres down", Store::Postgres(lazy(1).unwrap())),
+        ("postgres silent", Store::Postgres(lazy(port).unwrap())),
+    ] {
+        let limiter =
+            SharedLimiter::new(store, "api", n(3), n(60), &SECRET, WhenDown::Allow).unwrap();
+        let began = std::time::Instant::now();
+        assert!(limiter.check("k").await.is_err(), "{what}");
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(3), "{what} took {took:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_short_secret_or_a_bad_name_is_refused() {
     let short = SharedLimiter::new(
@@ -323,14 +352,22 @@ async fn a_count_that_waited_for_its_row_does_not_reset_the_next_window() {
         .fetch_one(&mut *held)
         .await
         .unwrap();
-    let late = tokio::spawn(async move { limiter.check("k").await.unwrap() });
-    // Let go once that window is open.
-    sqlx::query("SELECT pg_sleep(greatest($1 - extract(epoch FROM clock_timestamp()), 0) + 0.2)")
-        .bind(ends)
-        .execute(&mut *held)
-        .await
-        .unwrap();
+    // Ask just before that window opens, as a count waits a second at most, and let go once
+    // it is open.
+    let until = "SELECT pg_sleep(greatest($1 - extract(epoch FROM clock_timestamp()), 0) + $2)";
+    let mut late = None;
+    for past in [-0.3_f64, 0.2_f64] {
+        sqlx::query(until)
+            .bind(ends)
+            .bind(past)
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let limiter = limiter.clone();
+        late.get_or_insert_with(|| tokio::spawn(async move { limiter.check("k").await.unwrap() }));
+    }
     held.commit().await.unwrap();
+    let late = late.unwrap();
     let verdict = late.await.unwrap();
     assert_eq!(verdict.remaining, 49, "{verdict:?}");
     assert!((1..=2).contains(&verdict.reset_seconds), "{verdict:?}");

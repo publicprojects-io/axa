@@ -1,6 +1,6 @@
 [package]
 name = "axa-mail"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 rust-version.workspace = true
 authors = ["Joel Parker Henderson <joel@joelparkerhenderson.com>"]
@@ -13,11 +13,13 @@ categories = ["email"]
 
 [dependencies]
 lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "pool", "tokio1-rustls", "aws-lc-rs", "webpki-roots", "file-transport"] }
+# `rt`, to finish a conversation with the server, whoever stops waiting for it.
+tokio = { version = "1", default-features = false, features = ["rt"] }
 
 [dev-dependencies]
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time"] }
 
 [lints]
 workspace = true

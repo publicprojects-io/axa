@@ -74,7 +74,8 @@ pub struct PoolConfig {
     pub max_connections: u32,
     /// How long to wait for a connection, in milliseconds.
     pub connect_timeout_ms: u64,
-    /// How long an idle connection stays open, in milliseconds.
+    /// How long an idle connection stays open, in milliseconds. An in-memory database's
+    /// connections stay open whatever this says.
     pub idle_timeout_ms: u64,
     /// How long a connection waits for another's write lock, in milliseconds.
     pub busy_timeout_ms: u64,
@@ -108,14 +109,24 @@ impl PoolConfig {
         }
     }
 
-    /// The sqlx pool options these settings describe.
+    /// Whether the URL names an in-memory database rather than a file.
+    fn is_memory(&self) -> bool {
+        self.uri.contains(":memory:") || self.uri.contains("mode=memory")
+    }
+
+    /// The sqlx pool options these settings describe. An in-memory database goes with
+    /// its last connection, so its connections are kept, however idle or old.
     #[must_use]
     pub fn options(&self) -> SqlitePoolOptions {
-        SqlitePoolOptions::new()
+        let options = SqlitePoolOptions::new()
             .min_connections(self.min_connections)
             .max_connections(self.max_connections)
-            .acquire_timeout(Duration::from_millis(self.connect_timeout_ms))
-            .idle_timeout(Duration::from_millis(self.idle_timeout_ms))
+            .acquire_timeout(Duration::from_millis(self.connect_timeout_ms));
+        if self.is_memory() {
+            options.idle_timeout(None).max_lifetime(None)
+        } else {
+            options.idle_timeout(Duration::from_millis(self.idle_timeout_ms))
+        }
     }
 
     /// The options each connection is opened with: the URL, with foreign
@@ -512,13 +523,45 @@ mod tests {
             max_connections: 7,
             connect_timeout_ms: 1_500,
             idle_timeout_ms: 9_000,
-            ..PoolConfig::new("sqlite::memory:")
+            ..PoolConfig::new("sqlite://app.db")
         };
         let options = config.options();
         assert_eq!(options.get_min_connections(), 2);
         assert_eq!(options.get_max_connections(), 7);
         assert_eq!(options.get_acquire_timeout(), Duration::from_millis(1_500));
         assert_eq!(options.get_idle_timeout(), Some(Duration::from_secs(9)));
+    }
+
+    #[tokio::test]
+    async fn an_idle_in_memory_database_keeps_its_tables() {
+        for uri in [
+            "sqlite::memory:",
+            "sqlite://app.db?mode=memory&cache=shared",
+        ] {
+            let config = PoolConfig {
+                min_connections: 0,
+                idle_timeout_ms: 1,
+                ..PoolConfig::new(uri)
+            };
+            assert_eq!(config.options().get_idle_timeout(), None);
+            assert_eq!(config.options().get_max_lifetime(), None);
+        }
+        let config = PoolConfig {
+            min_connections: 0,
+            idle_timeout_ms: 1,
+            ..PoolConfig::new("sqlite::memory:")
+        };
+        let pool = connect(&config).await.unwrap();
+        sqlx::query("CREATE TABLE kept (id INTEGER)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // The pool looks for idle connections about once a second.
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        sqlx::query("SELECT id FROM kept")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
     }
 
     #[test]

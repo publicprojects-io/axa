@@ -47,6 +47,7 @@
 //! | The key is not 1 to 255 visible ASCII characters | `400` `idempotency_key_invalid` |
 //! | No caller could be named | `401` `idempotency_no_caller` |
 //! | The body is over [`Idempotency::max_request_bytes`] | `413` `idempotency_body_too_large` |
+//! | The body could not be read, as when the client hung up | `400` `idempotency_body_unreadable` |
 //! | The store cannot be reached | `503` `idempotency_unavailable`, and nothing runs |
 //!
 //! # The caller

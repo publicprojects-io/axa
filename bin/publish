@@ -14,8 +14,8 @@
 #      same file, that the tag names the version in Cargo.toml, that the commit is on main,
 #      and that CI's `check` passed on it. It then takes a short-lived crates.io token
 #      from GitHub's OIDC identity and runs `bin/publish --ci`. No long-lived crates.io
-#      token exists for a release. The same tag starts release.yml, which attaches the
-#      bill of materials.
+#      token exists for a release. Once every crate is published, the workflow
+#      makes the GitHub release, with the bill of materials attached.
 #   3. `bin/publish --ci` publishes axa-problem, which five subcrates depend on, then
 #      every other subcrate under crates/ by name, one at a time, with --locked, then
 #      dry-runs and publishes `axa`, then `axa-test`, which waits for the index to have

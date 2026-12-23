@@ -186,13 +186,17 @@ fn full_key(prefix: &str, key: &str) -> String {
     }
 }
 
-/// A TTL in whole milliseconds, refusing one that rounds to nothing.
+/// The longest TTL sent to Redis, about 146 million years. Redis adds the TTL to the
+/// time in a signed 64-bit count of milliseconds, and refuses one that does not fit.
+const REDIS_MAX_TTL_MILLIS: u64 = 1 << 62;
+
+/// A TTL in whole milliseconds, refusing one that rounds to nothing, and holding one
+/// past what Redis takes to the longest it does.
 fn ttl_millis(ttl: Duration) -> Result<u64, Error> {
     match u64::try_from(ttl.as_millis()) {
         Ok(0) => Err(Error::InvalidTtl),
-        Ok(millis) => Ok(millis),
-        // A TTL past `u64` milliseconds is hundreds of millions of years.
-        Err(_) => Ok(u64::MAX),
+        Ok(millis) => Ok(millis.min(REDIS_MAX_TTL_MILLIS)),
+        Err(_) => Ok(REDIS_MAX_TTL_MILLIS),
     }
 }
 
@@ -784,8 +788,13 @@ mod tests {
     }
 
     #[test]
-    fn a_huge_ttl_saturates() {
-        assert_eq!(ttl_millis(Duration::MAX).unwrap(), u64::MAX);
+    fn a_huge_ttl_is_the_longest_redis_takes() {
+        assert_eq!(REDIS_MAX_TTL_MILLIS, 4_611_686_018_427_387_904);
+        assert_eq!(ttl_millis(Duration::MAX).unwrap(), REDIS_MAX_TTL_MILLIS);
+        let past = Duration::from_millis(REDIS_MAX_TTL_MILLIS + 1);
+        assert_eq!(ttl_millis(past).unwrap(), REDIS_MAX_TTL_MILLIS);
+        let under = Duration::from_millis(REDIS_MAX_TTL_MILLIS - 1);
+        assert_eq!(ttl_millis(under).unwrap(), REDIS_MAX_TTL_MILLIS - 1);
     }
 
     #[test]

@@ -5,11 +5,17 @@ This document outlines the planned development path for axa. See
 
 ---
 
-## Current Version: 0.28.0
+## Current Version: 0.28.1
 
 ---
 
 ## Recently Completed
+
+### Version 0.28.1
+- The public findings of the 22 December audit, A1 to A22 and ten of the Low ones, in `axa`
+  and 20 subcrates. The changelog lists them, and the
+  [audit](docs/audits/2026-12-22.md#status) says which are still open
+- The GitHub release is made only once every crate is published
 
 ### Version 0.28.0
 - Security release: the findings of the 22 December audit, in `axa` and nine subcrates.

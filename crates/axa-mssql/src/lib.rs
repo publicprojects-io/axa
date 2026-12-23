@@ -713,13 +713,25 @@ const UNLOCK_MIGRATIONS: &str =
     "EXEC sp_releaseapplock @Resource = N'axa_migrations', @LockOwner = 'Session'";
 
 /// Run `work` on one connection holding the migration lock, and let the lock go
-/// after. The connection is detached from the pool before taking the session lock so
-/// dropping the future mid-migration closes the connection and releases the lock.
+/// after. The connection is one of its own, beside the pool's, so that dropping the
+/// future mid-migration closes it and releases the lock, and so that it has no command
+/// timeout: a long index build, or the wait for another process's migrations, would
+/// otherwise be cut off at a limit meant for requests.
 async fn with_migration_lock<T>(
     pool: &Pool,
     work: impl AsyncFnOnce(&mut Client) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    let mut client = Object::take(pool.get().await?);
+    if pool.is_closed() {
+        // Fails, with the pool's own error.
+        let _ = pool.get().await?;
+    }
+    let manager = pool.manager();
+    let mut config = manager.config.clone();
+    config.command_timeout(None);
+    let mut client = open(&config).await?;
+    if let Some(setup) = &manager.setup {
+        run(&mut client, setup).await?;
+    }
     lock_migrations(&mut client).await?;
     let outcome = work(&mut client).await;
     let _ = run(&mut client, UNLOCK_MIGRATIONS).await;

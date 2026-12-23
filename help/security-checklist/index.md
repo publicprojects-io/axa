@@ -25,7 +25,8 @@ runs as one.
       front, and nothing else can reach the service's port.
 - [ ] `DB_URL` checks the server's certificate: `sslmode=verify-full` on Postgres,
       `ssl-mode=VERIFY_IDENTITY` on MySQL. `require` is accepted, and encrypts
-      without checking who answers.
+      without checking who answers. `postgres-toasty` needs `sslrootcert` beside
+      `verify-full`: the authority's file, or `system` for this machine's own list.
 - [ ] `DB_ALLOW_INSECURE` is unset.
 - [ ] Redis is reached with `rediss://` across any network. Production does not
       refuse `redis://`.

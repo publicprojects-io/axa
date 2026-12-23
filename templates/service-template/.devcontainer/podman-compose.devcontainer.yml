@@ -1,24 +1,24 @@
-version: '3.8'
+# The service's own container, beside Postgres and Redis from ../podman-compose.yml.
+# Paths here are relative to that first file's directory, the project's root.
 
 services:
   app:
-    image: ghcr.io/devcontainers/rust:1.98
-    user: vscode
+    # Rust, Git, and a `vscode` user. The `2-1` tag is version 2 of the image with the
+    # latest Rust 1: there is no tag for each Rust version.
+    image: mcr.microsoft.com/devcontainers/rust:2-1-trixie
     volumes:
-      - ..:/workspace:cached
-      - vscode-extensions:/home/vscode/.vscode-server/extensions
-      - vscode-extensions-insiders:/home/vscode/.vscode-server-insiders/extensions
-    command: sleep infinity
+      - .:/workspace:cached
     working_dir: /workspace
+    command: sleep infinity
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     environment:
-      - RUST_VERSION=1.98.0
-      - CARGO_HOME=/home/vscode/.cargo
-      - PATH=/home/vscode/.cargo/bin:${PATH}
-    
-    # Overrides default command so things don't shut down after the process ends
-    # Also ensures the container stays running for development
-    entrypoint: /bin/sh -c "while sleep 1000; do :; done"
-
-volumes:
-  vscode-extensions:
-  vscode-extensions-insiders:
+      # Reachable from the forwarded port, and not only from inside the container.
+      BINDING: 0.0.0.0
+      # Apart from the host's own `target`, which another system's builds fill.
+      CARGO_TARGET_DIR: /home/vscode/target
+      DB_URL: postgres://service:service@postgres:5432/service_dev
+      REDIS_URL: redis://redis:6379

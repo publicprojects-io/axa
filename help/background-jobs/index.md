@@ -95,16 +95,27 @@ hundred jobs that failed in the same outage do not all come back in the same sec
 
 A job told when to come back, such as by a `429` or `503` with `Retry-After`, says so:
 
-```rust,ignore
+```rust
+# use std::time::Duration;
+# use axa::{Error, Result};
 use axa::queue::RetryAfter;
 
-if response.status() == 429 {
-    let delay = retry_after(&response).unwrap_or(Duration::from_secs(60));
-    return Err(Error::RetryAfter(RetryAfter::new(delay, "the receiver is rate limiting")));
+# fn example(status: u16, asked: Option<Duration>) -> Result<()> {
+// `asked` is what the answer's `Retry-After` said, if it had one.
+if status == 429 {
+    let delay = asked
+        .unwrap_or(Duration::from_secs(60))
+        .max(Duration::from_secs(1))
+        .min(Duration::from_hours(1));
+    let later = RetryAfter::new(delay, "the receiver is rate limiting")?;
+    return Err(Error::RetryAfter(later));
 }
+# Ok(())
+# }
 ```
 
-The delay is held between a second and an hour. It still counts as an attempt, so a job
+`RetryAfter::new` refuses a delay under a second or over an hour, so hold one that another
+service chose within that, as here, or the job fails with that mistake. It still counts as an attempt, so a job
 with none left fails as any other.
 
 ## How many at once
@@ -305,7 +316,7 @@ Two jobs that every service with these crates should schedule:
 
 - **`axa-idempotency-key`'s sweep.** Expired answers stay on disk until it runs. A
   `SweepWorker` whose `perform` calls `keys.sweep().await` every hour does it.
-- **Retention of a service's own tables**, the way `axa-transactional-outbox` sweeps sent rows after
+- **Retention of a service's own tables**, as the queue deletes its finished rows after
   `retention_days`: a worker that runs one `DELETE ... WHERE created_at < now() - ...`.
 
 Each due time becomes one job, so its retries, status, time limit, and recovery are the
@@ -353,13 +364,16 @@ queue.cron::<_, ReportWorker>("weekday-digest", "0 9 * * MON-FRI", &())?;
 # }
 ```
 
-A pattern has five fields, minute, hour, day of month, month, and day of week, or six
-with seconds first. Its first time is the pattern's next after the row is made. The rules
-above hold: each due time is queued once across processes, times missed while every
-process was down queue one job and the next time is the pattern's next after now, and a
-due time is skipped while the last job is queued or running. A changed pattern takes its
-next time from the new pattern. A pattern that does not parse, or names no time to come,
-is an error at boot, from `Schedule::cron`. Times are UTC: a schedule for 09:00 in a zone
+A pattern has five fields, minute, hour, day of month, month, and day of week, six with
+seconds first, or seven with a year last. Its first time is the pattern's next after the
+row is made. The rules above hold: each due time is queued once across processes, times
+missed while every process was down queue one job and the next time is the pattern's
+next after now, and a due time is skipped while the last job is queued or running. A
+changed pattern takes its next time from the new pattern. A pattern that does not parse,
+or can never match, such as the 30th of February, is an error at boot, from
+`Schedule::cron`. With a year as a seventh field, as in `0 0 9 1 4 * 2027`, a schedule
+ends after its last time. The service still starts once it has, logging a warning that
+names the schedule, until you remove it. Times are UTC: a schedule for 09:00 in a zone
 with daylight saving moves by an hour twice a year.
 
 A job queued wakes an idle worker at once, through `LISTEN` and `NOTIFY` on the

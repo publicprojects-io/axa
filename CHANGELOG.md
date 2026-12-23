@@ -5,6 +5,109 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.28.1] - 2026-12-23
+
+Fixes for findings of the [22 December audit](docs/audits/2026-12-22.md), named by their
+numbers there. A service upgrades by changing the version, or with `cargo update`.
+
+Two things that started before are now refused at boot: `--environment development` or
+`test` where `APP_ENV` names a deployment (A19), and a Tera glob that matches no template
+(A30).
+
+This covers `axa` 0.28.1, `axa-mail` 0.1.8, `axa-mssql` 0.2.1, `axa-mysql-job-queue`
+0.6.2, `axa-mysql-toasty` 0.4.2, `axa-openapi-docs` 0.1.5, `axa-opentelemetry` 0.1.4,
+`axa-postgres-diesel` 0.4.4, `axa-postgres-job-queue` 0.7.4, `axa-postgres-sqlx` 0.2.4,
+`axa-prometheus-metrics` 0.1.5, `axa-redis-cache` 0.3.5, `axa-request-rate-limit` 0.3.9,
+`axa-sqlite-job-queue` 0.4.1, `axa-sqlite-seaorm` 0.1.2, `axa-sqlite-sqlx` 0.1.2,
+`axa-storage-with-apache-arrow-and-aws` 0.1.5, `axa-tera-templates` 0.2.4,
+`axa-transactional-outbox` 0.5.4, `axa-webhooks` 0.1.6, and `axa-test` 0.19.1. Every other
+crate keeps its published version.
+
+### Fixed
+
+- **Job queues: a finished job's result is not lost to a database error that passes (A1).**
+  It was written once, so a job that had finished while the database was busy stayed
+  `running`, and was later marked for review or run again. It is now written until the
+  database takes it, so `run_one` can wait as long as the database is away (WRK-47).
+- **`axa-transactional-outbox`: one event that cannot be recorded no longer stops the relay
+  (A2, A4).** A lost claim whose `record` failed was retried for ever ahead of every other
+  event. When marking a publish as started failed, the rest of the batch stayed claimed and
+  was charged an attempt (OBX-43).
+- **Job queues: a job error holding a NUL byte is kept (A13)**, with U+FFFD in its place.
+  Postgres refused it, and the job stayed `running` (WRK-47).
+- **Job queues: a schedule that fails holds up no other (A14)**, and one whose job could never
+  be queued is refused at boot (WRK-22, WRK-48).
+- **Job queues: a service starts with a cron schedule that has run out (A15).** One limited to
+  a year was refused at the first restart after its last time. It is now taken with a warning,
+  and only a pattern that can never match is refused (WRK-39).
+- **Job queues: a job claimed just as the process is told to stop is given back and not
+  started (A41)** (WRK-49).
+- **`axa-postgres-job-queue`: a booting replica cannot stop the queue (A12).** `connect` ran its
+  DDL at every boot, and behind an open transaction it made every claim wait too. It now runs
+  only where the setup changed, and never waits long for a lock (WRK-50).
+- **`axa`: an `accept-encoding` nothing can meet no longer turns an answer into a `406` (A6)**
+  after its handler ran (MID-32).
+- **`axa`: a connection lost through Diesel answers `503`, not `500` (A7)** (DB-7).
+- **`axa-mssql`: `command_timeout` no longer cuts off a migration (A8)**, which has a connection
+  of its own, so the server must allow one beside the pool's (MSS-7).
+- **`axa-postgres-sqlx`: `statement_timeout_ms` no longer cancels a background migration (A9)**
+  (SQX-13).
+- **`axa-sqlite-sqlx`, `axa-sqlite-seaorm`, `axa-sqlite-job-queue`: an idle in-memory database
+  keeps its tables (A10)** (SLX-4, SLO-3).
+- **`axa-postgres-diesel`: `sslmode=verify-full` and `verify-ca` connect (A11)** (DSL-9).
+- **`axa-mail`: a conversation that breaks off part way is transient (A5)**, so a job tries
+  again and does not drop the message (MAIL-9). A send the caller stops waiting for now runs
+  to its end, where it could make the next message fail (MAIL-11). There is a new
+  `Error::Stopped`, for one the runtime's shutdown cut off.
+- **`axa-request-rate-limit`: a shared limit waits a second at most for its store (A3).** With
+  Redis down, `WhenDown::Allow` held a request for over nine seconds. A store slower than
+  `COUNT_TIMEOUT` now counts as down (RAT-19).
+- **`axa-mysql-toasty`: the first TLS connection does not panic (A21)** in a build with both
+  `ring` and `aws-lc-rs` (MYT-9).
+- **`axa-test`: `Logs::assert_absent` finds a secret it used to miss (A18)**: one with a quote,
+  a backslash, or a line break in it, and one on an outer span. A test may now fail that
+  passed wrongly. Captured lines have a `spans` list (TST-8).
+- **The background jobs guide and the skill said a `RetryAfter` delay is held in range (A20).**
+  It is refused.
+- **`axa`: a worker held back by a migrations check that keeps timing out says so (A24)**, once,
+  as `migrations_check_timed_out`. It logged nothing (HLT-13).
+- **`axa`: an `X-Forwarded-For` entry with a port is read (A28)**, as `203.0.113.9:51234` or
+  `[2001:db8::1]:51234`. Every client behind a proxy that writes one shared the proxy's
+  address, and so its rate limit (CLT-2).
+- **`axa-redis-cache`: a very large TTL is stored (A31)**, for the longest Redis takes. It was
+  accepted, and then every write failed (RDS-1).
+- **`axa-openapi-docs`: `drift` does not report an `x-` extension as a route (A32)** (OAP-7).
+- **`axa-storage-with-apache-arrow-and-aws`: local storage syncs a file to the disk before it
+  takes the object's name (A37)**, so a power cut cannot leave an empty object. A `put` waits
+  for the disk (STO-3).
+- **`axa-webhooks`: the error for an id says that it may not hold a `.`** (WHK-1).
+- **The service template's CI and dev container work (A22).** Its release job may write the
+  release, its actions are pinned to a commit, `Cargo.lock` is committed and held to, and the
+  dev container has an image that exists. A service made from the template should copy
+  `.github/`, `.devcontainer/`, and `.gitignore` again. Axa's own dev container builds too.
+- CI: a step that reads a list of features fails when the list is empty (A38), `axa-mssql`'s
+  dependencies are checked for another TLS stack (MSS-1), and `zizmor` checks the service
+  template's workflow.
+- A GitHub release is made only once every crate is on crates.io (A39).
+- `just` has the recipes the maintainer skill says it has (A40).
+
+### Changed
+
+- **`axa-tera-templates`: `Templates::from_glob` refuses a glob that matches no file (A30)**, as
+  it does when the directory is missing, where every page then failed to render (TRA-6).
+- Dependencies: the lockfile is updated within the two-day publish age, including `tokio`
+  1.55.0, `mssql` 4.1.0, `object_store` 0.14.3, and `croner` 5.1.0. `humantime` is gone, and
+  with it the exception for RUSTSEC-2026-0542.
+- **`axa`: `--environment development` or `test` is refused where `APP_ENV` names a deployment
+  (A19)**, such as `production` or `staging`, for `start`, `db`, `task`, and `check`. The flag
+  turned off production's rules, such as TLS to the database. The message says what
+  disagrees and how to fix it. Set `APP_ENV` itself to run such a build as a test (CLI-17).
+- **`axa-prometheus-metrics`: requests with no answer are counted (A16)**, with a `status` of
+  `cancelled` or `panic`. A query that adds up every status now includes them (PRM-2).
+- **`axa-opentelemetry`: the request duration histogram has bounds in seconds (A17)**, from 0.005
+  to 10. Its own were for milliseconds, so every request under five seconds fell in one
+  bucket. A dashboard that names bucket bounds needs the new ones (OTL-6).
+
 ## [0.28.0] - 2026-12-23
 
 This is a security release, and every service should take it. It covers `axa` 0.28.0,

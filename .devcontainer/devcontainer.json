@@ -6,7 +6,6 @@
     "shutdownAction": "stopCompose",
     
     "features": {
-        "ghcr.io/devcontainers/features/git:1": {},
         "ghcr.io/devcontainers/features/github-cli:1": {}
     },
     
@@ -15,7 +14,6 @@
             "extensions": [
                 "rust-lang.rust-analyzer",
                 "tamasfe.even-better-toml",
-                "ms-vscode.cpptools",
                 "redhat.vscode-yaml",
                 "esbenp.prettier-vscode"
             ],
@@ -24,7 +22,7 @@
                     "editor.defaultFormatter": "rust-lang.rust-analyzer"
                 },
                 "editor.formatOnSave": true,
-                "rust-analyzer.checkOnSave.command": "clippy"
+                "rust-analyzer.check.command": "clippy"
             }
         }
     },
@@ -54,8 +52,5 @@
     },
     
     "postCreateCommand": "cargo build --workspace",
-    "postStartCommand": "echo 'Dev container started. Run: cargo run --bin example_service'",
-    
-    "remoteUser": "vscode",
-    "containerUser": "vscode"
+    "remoteUser": "vscode"
 }

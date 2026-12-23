@@ -17,7 +17,7 @@
 use std::{
     convert::Infallible,
     fmt,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     str::FromStr,
 };
 
@@ -119,11 +119,26 @@ impl fmt::Display for ProxyNet {
     }
 }
 
+/// The address in one `X-Forwarded-For` entry. Some proxies add the port they saw, as
+/// `203.0.113.9:51234` or `[2001:db8::1]:51234`, and some write the brackets alone.
+fn entry_address(entry: &str) -> Option<IpAddr> {
+    let entry = entry.trim();
+    entry
+        .parse::<IpAddr>()
+        .ok()
+        .or_else(|| entry.parse::<SocketAddr>().ok().map(|socket| socket.ip()))
+        .or_else(|| {
+            let inside = entry.strip_prefix('[')?.strip_suffix(']')?;
+            inside.parse::<Ipv6Addr>().ok().map(IpAddr::V6)
+        })
+}
+
 /// The client's address, given the machine that connected.
 ///
 /// An untrusted `peer` is the answer, whatever its headers say. A trusted one vouches
 /// for the rightmost entry, and so on leftwards while each entry is trusted. An entry
-/// that cannot be read ends the walk at the last address known to be good.
+/// that cannot be read ends the walk at the last address known to be good. A port after
+/// an address is passed over.
 #[must_use]
 pub fn resolve(peer: IpAddr, headers: &HeaderMap, trusted: &[ProxyNet]) -> IpAddr {
     let is_trusted = |address: IpAddr| trusted.iter().any(|net| net.contains(address));
@@ -140,7 +155,7 @@ pub fn resolve(peer: IpAddr, headers: &HeaderMap, trusted: &[ProxyNet]) -> IpAdd
         .map(|value| value.to_str().unwrap_or(""))
         .flat_map(|value| value.rsplit(','));
     for entry in entries.take(MAX_HOPS) {
-        let Ok(address) = entry.trim().parse::<IpAddr>() else {
+        let Some(address) = entry_address(entry) else {
             break;
         };
         client = address.to_canonical();
@@ -250,6 +265,24 @@ mod tests {
         assert_eq!(resolved(PEER, &["1.2.3.4, junk, 10.0.0.2"]), "10.0.0.2");
         assert_eq!(resolved(PEER, &["junk"]), PEER);
         assert_eq!(resolved(PEER, &[""]), PEER);
+    }
+
+    #[test]
+    fn an_entry_with_a_port_is_its_address() {
+        assert_eq!(resolved(PEER, &["198.51.100.7:51234"]), "198.51.100.7");
+        assert_eq!(resolved(PEER, &["[2001:db8::7]:51234"]), "2001:db8::7");
+        assert_eq!(resolved(PEER, &["[2001:db8::7]"]), "2001:db8::7");
+        // A proxy's own entry is still passed over, and a forged one still not reached.
+        let behind_two = "1.2.3.4, 198.51.100.7:51234, 10.0.0.2:443";
+        assert_eq!(resolved(PEER, &[behind_two]), "198.51.100.7");
+        for unreadable in [
+            "198.51.100.7:",
+            "198.51.100.7:99999",
+            "[198.51.100.7]",
+            "[]",
+        ] {
+            assert_eq!(resolved(PEER, &[unreadable]), PEER, "{unreadable}");
+        }
     }
 
     #[test]

@@ -18,7 +18,9 @@
 //! Connections negotiate TLS with `Rustls`, trusting the standard web roots.
 //! The connection string's `sslmode` decides how strict that is, and in
 //! production it should say `sslmode=require`, because the `prefer` default
-//! falls back to plain text when a server offers no TLS.
+//! falls back to plain text when a server offers no TLS. Every TLS connection has
+//! its certificate's chain and host name checked, so `verify-ca` and `verify-full`
+//! are taken, and do the same as `require`.
 //!
 //! A database behind a private certificate authority needs a custom connection
 //! setup, which [`pool_with_tls`] accepts.
@@ -149,11 +151,38 @@ pub fn web_tls() -> Result<rustls::ClientConfig, rustls::Error> {
     )
 }
 
+/// `uri` with an `sslmode` of `verify-ca` or `verify-full` as `require`, the strictest
+/// that `tokio-postgres` reads. Nothing is lost by it: `tls` decides what is checked, and
+/// [`web_tls`] checks the certificate's chain and its host name for every connection.
+fn driver_uri(uri: &str) -> String {
+    let (base, fragment) = uri
+        .split_once('#')
+        .map_or((uri, None), |(base, fragment)| (base, Some(fragment)));
+    let Some((address, query)) = base.split_once('?') else {
+        return uri.to_string();
+    };
+    let query: Vec<&str> = query
+        .split('&')
+        .map(|pair| {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let strict = decode_param_name(name).as_deref() == Some("sslmode")
+                && matches!(
+                    decode_param_name(value).as_deref(),
+                    Some("verify-ca" | "verify-full")
+                );
+            if strict { "sslmode=require" } else { pair }
+        })
+        .collect();
+    let fragment = fragment.map_or(String::new(), |fragment| format!("#{fragment}"));
+    format!("{address}?{}{fragment}", query.join("&"))
+}
+
 /// Open one connection using `tls`.
 async fn establish(uri: String, tls: rustls::ClientConfig) -> ConnectionResult<AsyncPgConnection> {
-    let (client, connection) = tokio_postgres::connect(&uri, MakeRustlsConnect::new(tls))
-        .await
-        .map_err(|error| ConnectionError::BadConnection(error.to_string()))?;
+    let (client, connection) =
+        tokio_postgres::connect(&driver_uri(&uri), MakeRustlsConnect::new(tls))
+            .await
+            .map_err(|error| ConnectionError::BadConnection(error.to_string()))?;
     AsyncPgConnection::try_from_client_and_connection(client, connection).await
 }
 
@@ -235,7 +264,7 @@ fn session_uri(
     }
 }
 
-/// Decode percent-escapes in a parameter name, failing closed (`None`) on invalid `%`.
+/// Decode percent-escapes in a parameter's name or value, failing closed (`None`) on invalid `%`.
 fn decode_param_name(raw: &str) -> Option<String> {
     if !raw.contains('%') {
         return Some(raw.to_string());
@@ -773,6 +802,32 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_strict_sslmode_reaches_the_driver_as_the_strictest_it_reads() {
+        for (uri, want) in [
+            ("postgres://h/d", "postgres://h/d"),
+            (
+                "postgres://h/d?sslmode=prefer",
+                "postgres://h/d?sslmode=prefer",
+            ),
+            (
+                "postgres://h/d?sslmode=verify-full",
+                "postgres://h/d?sslmode=require",
+            ),
+            (
+                "postgres://h/d?a=b&ssl%6Dode=verify%2Dca&application_name=verify-full#f",
+                "postgres://h/d?a=b&sslmode=require&application_name=verify-full#f",
+            ),
+        ] {
+            assert_eq!(driver_uri(uri), want);
+        }
+        assert!(
+            driver_uri("postgres://h/d?sslmode=verify-full")
+                .parse::<tokio_postgres::Config>()
+                .is_ok()
+        );
+    }
 
     #[test]
     fn session_settings_become_connection_parameters() {

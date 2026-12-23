@@ -78,6 +78,8 @@ pub enum Error {
     Smtp(lettre::transport::smtp::Error),
     /// The file transport could not write the message.
     File(lettre::transport::file::Error),
+    /// The runtime shut down before the server answered, so the message may have gone.
+    Stopped,
 }
 
 impl fmt::Display for Error {
@@ -90,6 +92,7 @@ impl fmt::Display for Error {
             Self::Message(text) => write!(f, "the message could not be built: {text}"),
             Self::Smtp(error) => write!(f, "the mail server: {}", smtp_text(error)),
             Self::File(error) => write!(f, "the mail file: {error}"),
+            Self::Stopped => f.write_str("the service stopped before the mail server answered"),
         }
     }
 }
@@ -97,6 +100,18 @@ impl fmt::Display for Error {
 /// Whether `error` holds text a mail server sent.
 fn quotes_the_server(error: &lettre::transport::smtp::Error) -> bool {
     error.status().is_some() || error.is_response()
+}
+
+/// Whether the conversation broke off or lost its place, which says nothing about the
+/// message: the server hung up before its reply was whole, or sent one that belongs to
+/// another command. `lettre` has no kind for either, so its own fixed words are matched.
+fn broke_off(error: &lettre::transport::smtp::Error) -> bool {
+    use std::error::Error as _;
+    error.is_response()
+        && error.source().is_some_and(|words| {
+            let words = words.to_string();
+            words == "incomplete response" || words.starts_with("unexpected reply code")
+        })
 }
 
 /// What went wrong, in no words of the server's.
@@ -116,6 +131,7 @@ impl fmt::Debug for Error {
             Self::Message(text) => f.debug_tuple("Message").field(text).finish(),
             Self::Smtp(error) => f.debug_tuple("Smtp").field(&smtp_text(error)).finish(),
             Self::File(error) => f.debug_tuple("File").field(error).finish(),
+            Self::Stopped => f.write_str("Stopped"),
         }
     }
 }
@@ -127,15 +143,16 @@ impl std::error::Error for Error {
             Self::Smtp(error) if quotes_the_server(error) => None,
             Self::Smtp(error) => Some(error),
             Self::File(error) => Some(error),
-            Self::Url | Self::Refused(_) | Self::Message(_) => None,
+            Self::Url | Self::Refused(_) | Self::Message(_) | Self::Stopped => None,
         }
     }
 }
 
 impl Error {
     /// Whether the same message may go if sent again later, as a job retries it: the
-    /// server answered "try later" (a `4xx`), timed out, or could not be reached. A
-    /// refusal for good (a `5xx`), a TLS failure, a message that cannot be built, and
+    /// server answered "try later" (a `4xx`), timed out, could not be reached, hung up
+    /// in the middle, or sent a reply that belongs to another step, or the service stopped
+    /// before it answered. A refusal for good (a `5xx`), a TLS failure, a message that cannot be built, and
     /// the file transport's failures are not, as sending again would fail the same way.
     #[must_use]
     pub fn is_transient(&self) -> bool {
@@ -143,12 +160,14 @@ impl Error {
             Self::Smtp(error) => {
                 error.is_transient()
                     || error.is_timeout()
+                    || broke_off(error)
                     || !(error.is_permanent()
                         || error.is_client()
                         || error.is_response()
                         || error.is_tls()
                         || error.is_transport_shutdown())
             }
+            Self::Stopped => true,
             Self::Url | Self::Refused(_) | Self::Message(_) | Self::File(_) => false,
         }
     }
@@ -261,6 +280,21 @@ impl Outbox {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(sent);
+    }
+}
+
+/// Run `talk`, a conversation with the mail server, to its end, whoever stops waiting. One
+/// dropped part way would go back to the pool, and the next message on that connection
+/// would read its answers.
+async fn to_the_end<T: Send + 'static>(
+    talk: impl Future<Output = Result<T, lettre::transport::smtp::Error>> + Send + 'static,
+) -> Result<T, Error> {
+    match tokio::spawn(talk).await {
+        Ok(done) => done.map_err(Error::Smtp),
+        Err(stopped) => match stopped.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(_) => Err(Error::Stopped),
+        },
     }
 }
 
@@ -463,7 +497,8 @@ impl Mailer {
     pub async fn ping(&self) -> Result<(), Error> {
         match &self.transport {
             Transport::Smtp(smtp) => {
-                if smtp.test_connection().await.map_err(Error::Smtp)? {
+                let smtp = smtp.clone();
+                if to_the_end(async move { smtp.test_connection().await }).await? {
                     Ok(())
                 } else {
                     Err(Error::Refused("the mail server did not answer NOOP"))
@@ -475,6 +510,10 @@ impl Mailer {
 
     /// Send `message`, waiting for the server to take it.
     ///
+    /// Over SMTP, a send once started runs to its end in a task of its own, even if the
+    /// caller stops waiting, as at a request's timeout. So the message may still go, and
+    /// the connection is not left part way for the next message to fail on.
+    ///
     /// # Errors
     ///
     /// Fails when the server refuses the message or cannot be reached, or the file
@@ -482,9 +521,9 @@ impl Mailer {
     pub async fn send(&self, message: &Message) -> Result<(), Error> {
         match &self.transport {
             Transport::Smtp(smtp) => {
-                smtp.send_raw(message.envelope(), &message.formatted())
-                    .await
-                    .map_err(Error::Smtp)?;
+                let smtp = smtp.clone();
+                let (envelope, text) = (message.envelope().clone(), message.formatted());
+                to_the_end(async move { smtp.send_raw(&envelope, &text).await }).await?;
             }
             Transport::File(file) => {
                 file.send_raw(message.envelope(), &message.formatted())

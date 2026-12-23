@@ -81,7 +81,7 @@ of them.
 | `internal_port` | `INTERNAL_PORT` | Unset | A second port for the health routes and `/metrics.prom` alone, which the main port then refuses. It must differ from `PORT` |
 | `proxy_protocol_from` | `PROXY_PROTOCOL_FROM` | Empty | Addresses or CIDR ranges of load balancers whose connections start with a PROXY protocol header, version 1 or 2, naming the client |
 
-The request timeout counts from the end of the drain: with `SHUTDOWN_DRAIN_SECONDS=10`
+The shutdown timeout counts from the end of the drain: with `SHUTDOWN_DRAIN_SECONDS=10`
 and `SHUTDOWN_TIMEOUT_SECONDS=25`, a process may take 35 seconds to stop, so give the
 orchestrator a longer grace period than that.
 

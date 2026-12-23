@@ -291,13 +291,13 @@ fn now() -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SignError {
-    /// The id is not 1 to 256 bytes of visible ASCII.
+    /// The id is not 1 to 256 bytes of visible ASCII, or holds a `.`.
     InvalidId,
 }
 
 impl fmt::Display for SignError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a webhook id is 1 to 256 bytes of visible ASCII")
+        f.write_str("a webhook id is 1 to 256 bytes of visible ASCII with no `.`")
     }
 }
 
@@ -327,7 +327,7 @@ impl Signer {
     ///
     /// # Errors
     ///
-    /// Fails when `id` is not 1 to 256 bytes of visible ASCII.
+    /// Fails when `id` is not 1 to 256 bytes of visible ASCII, or holds a `.`.
     pub fn signature(&self, id: &str, timestamp: u64, body: &[u8]) -> Result<String, SignError> {
         if !is_id(id) {
             return Err(SignError::InvalidId);
@@ -882,7 +882,7 @@ mod tests {
     #[test]
     fn an_id_that_is_not_visible_ascii_cannot_be_signed() {
         let signer = Signer::new(key(SECRET));
-        for id in ["", "a b", "naïve", &"x".repeat(MAX_ID_BYTES + 1)] {
+        for id in ["", "a b", "a.b", "naïve", &"x".repeat(MAX_ID_BYTES + 1)] {
             assert_eq!(
                 signer.signature(id, 1, b""),
                 Err(SignError::InvalidId),

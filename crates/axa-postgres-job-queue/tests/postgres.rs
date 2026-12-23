@@ -2044,11 +2044,66 @@ async fn replicas_ticking_a_cron_schedule_queue_each_due_time_once() {
     );
 }
 
+/// The restart that used to fail: the pattern's last time passed while the service was
+/// stopped, and then is long over.
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_service_boots_with_a_cron_schedule_that_has_run_out() {
+    let mut queue = fresh(quick()).await;
+    // By the database's clock, as the queue goes by it and it may not be this machine's.
+    let now: i64 =
+        sqlx::query_scalar("SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::bigint")
+            .fetch_one(queue.pool())
+            .await
+            .unwrap();
+    let target_ts = Timestamp::from_microsecond(now)
+        .unwrap()
+        .checked_add(SignedDuration::from_secs(2))
+        .unwrap();
+    let target = TimeZone::UTC.to_datetime(target_ts);
+    let final_pattern = format!(
+        "{} {} {} {} {} * {}",
+        target.second(),
+        target.minute(),
+        target.hour(),
+        target.day(),
+        target.month(),
+        target.year()
+    );
+    cron(&mut queue, "final", &final_pattern);
+    assert_eq!(queue.tick_schedules().await.unwrap(), 0);
+    tokio::time::sleep(Duration::from_millis(3_200)).await;
+
+    let mut restarted = replica(quick()).await;
+    cron(&mut restarted, "final", &final_pattern);
+    cron(&mut restarted, "over", "0 0 9 1 4 * 2025");
+    every(&mut restarted, "ongoing", Duration::from_secs(5));
+    // The last time, missed while it was stopped, and the schedule beside them.
+    assert_eq!(restarted.tick_schedules().await.unwrap(), 2);
+
+    let mut again = replica(quick()).await;
+    cron(&mut again, "final", &final_pattern);
+    cron(&mut again, "over", "0 0 9 1 4 * 2025");
+    assert_eq!(again.tick_schedules().await.unwrap(), 0);
+    for name in ["final", "over"] {
+        let infos = again.schedules().await.unwrap();
+        let info = infos.iter().find(|s| s.name == name).unwrap();
+        assert!(info.ended_at.is_some(), "{name}");
+    }
+}
+
 #[tokio::test]
 #[ignore = "needs AXA_TEST_DB_URL"]
 async fn an_exhausted_cron_schedule_commits_its_final_job_ends_and_can_reactivate() {
     let mut queue = fresh(quick()).await;
-    let target_ts = Timestamp::now()
+    // By the database's clock, as the queue goes by it and it may not be this machine's.
+    let now: i64 =
+        sqlx::query_scalar("SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::bigint")
+            .fetch_one(queue.pool())
+            .await
+            .unwrap();
+    let target_ts = Timestamp::from_microsecond(now)
+        .unwrap()
         .checked_add(SignedDuration::from_secs(2))
         .unwrap();
     let target = TimeZone::UTC.to_datetime(target_ts);
@@ -2367,4 +2422,240 @@ async fn a_shutdown_does_not_give_up_marking_a_lost_job_for_review() {
     assert_eq!(queue.requeue_stale().await.unwrap(), 0);
     assert!(!queue.run_one().await.unwrap());
     assert_eq!(started.load(Ordering::SeqCst), 1);
+}
+
+// WRK-47: what a run came to is not lost to a database error that passes.
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_result_the_database_refuses_is_written_once_it_takes_it() {
+    let mut queue = fresh(quick()).await;
+    for statement in [
+        "DROP TABLE IF EXISTS axa_test_refusing",
+        "CREATE TABLE axa_test_refusing AS SELECT 1 AS one",
+        "CREATE OR REPLACE FUNCTION axa_test_refuse() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF NEW.name = 'Refused' AND NEW.status = 'completed'
+                 AND EXISTS (SELECT 1 FROM axa_test_refusing) THEN
+                 RAISE EXCEPTION 'refused for now';
+             END IF;
+             RETURN NEW;
+         END $$",
+        "CREATE OR REPLACE TRIGGER axa_test_refuse BEFORE UPDATE ON axa_queue
+         FOR EACH ROW EXECUTE FUNCTION axa_test_refuse()",
+    ] {
+        sqlx::query(statement).execute(queue.pool()).await.unwrap();
+    }
+    let ran = Arc::new(AtomicUsize::new(0));
+    let told = ran.clone();
+    queue.handle("Refused", move |_| {
+        told.fetch_add(1, Ordering::SeqCst);
+        async { Ok::<(), String>(()) }
+    });
+    let id = queue
+        .enqueue("Refused", serde_json::Value::Null)
+        .await
+        .unwrap();
+    let queue = Arc::new(queue);
+    let run = {
+        let queue = queue.clone();
+        tokio::spawn(async move { queue.run_one().await })
+    };
+    until(async || ran.load(Ordering::SeqCst) == 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!run.is_finished());
+    assert_eq!(state(&queue, id).await, JobState::Running);
+    sqlx::query("DELETE FROM axa_test_refusing")
+        .execute(queue.pool())
+        .await
+        .unwrap();
+    assert!(run.await.unwrap().unwrap());
+    assert_eq!(state(&queue, id).await, JobState::Completed);
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    for statement in [
+        "DROP TRIGGER axa_test_refuse ON axa_queue",
+        "DROP TABLE axa_test_refusing",
+    ] {
+        sqlx::query(statement).execute(queue.pool()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_result_written_but_not_heard_of_is_not_taken_for_a_lost_claim() {
+    let mut queue = fresh(QueueOptions {
+        heartbeat_interval: Duration::from_millis(100),
+        max_attempts: 1,
+        ..quick()
+    })
+    .await;
+    // The first try is given up on after five seconds, and is written a second later.
+    for statement in [
+        "CREATE OR REPLACE FUNCTION axa_test_slow() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF NEW.name = 'Slow' AND NEW.status = 'failed' THEN
+                 PERFORM pg_sleep(6);
+             END IF;
+             RETURN NEW;
+         END $$",
+        "CREATE OR REPLACE TRIGGER axa_test_slow BEFORE UPDATE ON axa_queue
+         FOR EACH ROW EXECUTE FUNCTION axa_test_slow()",
+    ] {
+        sqlx::query(statement).execute(queue.pool()).await.unwrap();
+    }
+    queue.handle("Slow", |_| async { Err::<(), _>("no") });
+    let id = queue
+        .enqueue("Slow", serde_json::Value::Null)
+        .await
+        .unwrap();
+    let began = Instant::now();
+    assert!(queue.run_one().await.unwrap());
+    assert!(began.elapsed() >= Duration::from_secs(5));
+    let job = queue.job(id).await.unwrap().unwrap();
+    assert_eq!(job.state, JobState::Failed);
+    assert_eq!(job.error.as_deref(), Some("no"));
+    sqlx::query("DROP TRIGGER axa_test_slow ON axa_queue")
+        .execute(queue.pool())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_job_error_with_a_nul_in_it_is_kept() {
+    let mut queue = fresh(QueueOptions {
+        max_attempts: 1,
+        ..quick()
+    })
+    .await;
+    queue.handle("Nul", |_| async { Err::<(), _>("a\0b") });
+    let id = queue.enqueue("Nul", serde_json::Value::Null).await.unwrap();
+    assert!(queue.run_one().await.unwrap());
+    let job = queue.job(id).await.unwrap().unwrap();
+    assert_eq!(job.state, JobState::Failed);
+    assert_eq!(job.error.as_deref(), Some("a\u{FFFD}b"));
+}
+
+// WRK-48: a schedule that fails holds up no other.
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_schedule_that_fails_holds_up_no_other() {
+    let mut queue = fresh(quick()).await;
+    // The table refuses this name, which nothing before it does.
+    let bad = NewJob::new("Bad\0".to_string(), serde_json::Value::Null);
+    queue
+        .schedule(Schedule::every("bad", Duration::from_hours(1), bad).unwrap())
+        .unwrap();
+    every(&mut queue, "good", Duration::from_hours(1));
+    assert!(queue.tick_schedules().await.is_err());
+    assert_eq!(jobs_named(queue.pool(), "Tick").await, 1);
+    // The one that failed is still due, and the other is not queued twice.
+    assert!(queue.tick_schedules().await.is_err());
+    assert_eq!(jobs_named(queue.pool(), "Tick").await, 1);
+}
+
+// WRK-49: no job starts once the process is told to stop, even one claimed by then.
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_job_claimed_as_the_process_stops_is_given_back() {
+    let first = fresh(quick()).await;
+    let id = first
+        .enqueue("Late", serde_json::Value::Null)
+        .await
+        .unwrap();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&uri())
+        .await
+        .unwrap();
+    let mut queue = Queue::from_pool(
+        pool.clone(),
+        QueueOptions {
+            workers: 1,
+            ..quick()
+        },
+    )
+    .unwrap();
+    let ran = Arc::new(AtomicUsize::new(0));
+    let told = ran.clone();
+    queue.handle("Late", move |_| {
+        told.fetch_add(1, Ordering::SeqCst);
+        async { Ok::<(), String>(()) }
+    });
+    // With every connection taken, the loop's claim waits for one.
+    let mut held = Vec::new();
+    for _ in 0_i32..4_i32 {
+        held.push(pool.acquire().await.unwrap());
+    }
+    let (_, stop, run) = start(queue);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    stop.send(true).unwrap();
+    drop(held);
+    run.await.unwrap();
+    let job = first.job(id).await.unwrap().unwrap();
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+    assert_eq!(job.state, JobState::Queued);
+    // It was claimed, and keeps every try it had.
+    assert_eq!(job.attempts, 1_i32);
+    assert_eq!(job.max_attempts, Some(quick().max_attempts + 1_i32));
+}
+
+// WRK-50: setup does not hold up the queue behind a transaction left open.
+
+/// How long the longest of many small writes to the queue took, over `span`.
+async fn slowest_enqueue(queue: &Queue, span: Duration) -> Duration {
+    let until = Instant::now() + span;
+    let mut slowest = Duration::ZERO;
+    while Instant::now() < until {
+        let began = Instant::now();
+        queue
+            .enqueue("Other", serde_json::Value::Null)
+            .await
+            .unwrap();
+        slowest = slowest.max(began.elapsed());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    slowest
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_booting_replica_does_not_stop_the_queue() {
+    let queue = fresh(quick()).await;
+    let mut open = queue.pool().begin().await.unwrap();
+    sqlx::query("SELECT count(*) FROM axa_queue")
+        .execute(&mut *open)
+        .await
+        .unwrap();
+    // Set up already, so there is nothing to wait for.
+    tokio::time::timeout(Duration::from_secs(5), Queue::connect(&uri(), quick()))
+        .await
+        .expect("connect waited for the open transaction")
+        .unwrap();
+    // Set up by another version, so setup must wait, and the queue must not.
+    sqlx::query("COMMENT ON FUNCTION axa_queue_notify() IS NULL")
+        .execute(queue.pool())
+        .await
+        .unwrap();
+    let booting = tokio::spawn(async { Queue::connect(&uri(), quick()).await });
+    let slowest = slowest_enqueue(&queue, Duration::from_secs(5)).await;
+    assert!(!booting.is_finished());
+    assert!(slowest < Duration::from_secs(3), "{slowest:?}");
+    open.commit().await.unwrap();
+    booting.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_dropped_index_is_made_again_at_boot() {
+    let queue = fresh(quick()).await;
+    sqlx::query("DROP INDEX axa_queue_claim")
+        .execute(queue.pool())
+        .await
+        .unwrap();
+    Queue::connect(&uri(), quick()).await.unwrap();
+    let found = "SELECT count(*) FROM pg_indexes WHERE indexname = 'axa_queue_claim'";
+    assert_eq!(count(queue.pool(), found).await, 1);
 }
