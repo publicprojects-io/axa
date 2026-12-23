@@ -12,9 +12,9 @@ license = "MIT OR Apache-2.0 OR BSD-3-Clause OR GPL-2.0-only OR GPL-3.0-only OR 
 [features]
 default = []
 # A limit shared across replicas, counted in Postgres.
-postgres = ["dep:sqlx", "dep:thiserror", "dep:hmac", "dep:sha2"]
+postgres = ["dep:sqlx", "dep:tokio", "dep:thiserror", "dep:hmac", "dep:sha2"]
 # A limit shared across replicas, counted in Redis.
-redis = ["dep:redis", "dep:rustls", "dep:thiserror", "dep:hmac", "dep:sha2"]
+redis = ["dep:redis", "dep:tokio", "dep:rustls", "dep:thiserror", "dep:hmac", "dep:sha2"]
 # TLS key exchange prefers the hybrid `X25519MLKEM768`, offering it first.
 post-quantum-cryptography = ["rustls?/prefer-post-quantum"]
 
@@ -28,9 +28,12 @@ thiserror = { version = "2", optional = true }
 # HMAC-SHA256, which every build computes alike, for the key a client is counted under.
 hmac = { version = "0.13", optional = true }
 sha2 = { version = "0.11", optional = true }
+# To bound how long a request waits for the store.
+tokio = { version = "1", default-features = false, features = ["time"], optional = true }
 sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-aws-lc-rs"], optional = true }
 redis = { version = "1.8", default-features = false, features = ["tokio-comp", "tokio-rustls-comp", "connection-manager", "tls-rustls-webpki-roots"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"], optional = true }
+
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-aws-lc-rs"] }

@@ -122,6 +122,19 @@ fn parent() {
             assert!(text(&output.stdout).contains("read"), "{role}");
         }
     }
+    // A flag that would turn off production's rules is refused with 1, before anything
+    // runs, telling whoever started it why and what to do.
+    for role in ["parse", "trait"] {
+        let output = child(role, &["start", "--environment", "test"], "production");
+        assert_eq!(output.status.code(), Some(1_i32), "{role}");
+        let stderr = text(&output.stderr);
+        assert!(
+            stderr.starts_with("refused: `start` did not run"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("To fix this, do one of these:"), "{stderr}");
+        assert!(!text(&output.stdout).contains("read"), "{role}");
+    }
     // A refused start, handed to `cli::exit_code`, exits 1 with the message alone on
     // stderr: one line, and none of Rust's debug form. An accepted one exits 0, silent.
     let output = child("exit_code", &[], "production");

@@ -110,6 +110,29 @@ async fn empty() -> Pool {
     pool
 }
 
+const SLOW: &[Migration] = &[Migration::new(
+    1,
+    "slow",
+    "WAITFOR DELAY '00:00:03'; CREATE TABLE slow (id BIGINT PRIMARY KEY)",
+)];
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MSSQL_URL and drops every table in it"]
+async fn a_migration_outlasts_the_command_timeout() {
+    empty().await;
+    let pool = connect(&PoolConfig {
+        command_timeout: Some(Duration::from_secs(1)),
+        ..PoolConfig::new(uri())
+    })
+    .await
+    .unwrap();
+    assert_eq!(migrate(&pool, SLOW).await.unwrap(), 1);
+    assert!(table_exists(&pool, "slow").await);
+    // A closed pool migrates nothing.
+    pool.close();
+    assert!(migrate(&pool, SLOW).await.is_err());
+}
+
 #[tokio::test]
 #[ignore = "needs AXA_TEST_MSSQL_URL and drops every table in it"]
 async fn migrations_apply_revert_and_list_what_is_pending() {

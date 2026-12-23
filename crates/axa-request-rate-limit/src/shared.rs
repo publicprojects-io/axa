@@ -24,6 +24,7 @@ use std::{
     net::IpAddr,
     num::NonZeroU32,
     sync::Arc,
+    time::Duration,
 };
 
 use axa_problem::Problem;
@@ -44,6 +45,10 @@ pub const MIN_SECRET_BYTES: usize = 32;
 
 /// How long a client is told to wait when the store is down and requests are refused.
 pub const DOWN_RETRY_SECONDS: u64 = 5;
+
+/// How long a request waits for the store to count it. One that has not answered by then
+/// is down, and [`WhenDown`] says what happens.
+pub const COUNT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// What happens to a request while the store cannot be reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,8 +185,15 @@ impl Store {
     }
 
     /// Count one request for `key` in a window of `window` seconds, answering the count
-    /// so far and the seconds until the window ends.
+    /// so far and the seconds until the window ends, or failing after [`COUNT_TIMEOUT`].
     async fn count(&self, key: &str, window: u32) -> Result<(u64, u64), String> {
+        tokio::time::timeout(COUNT_TIMEOUT, self.count_unbounded(key, window))
+            .await
+            .unwrap_or_else(|_| Err("the store did not answer in time".to_string()))
+    }
+
+    /// [`Store::count`], waiting as long as the store's own client does.
+    async fn count_unbounded(&self, key: &str, window: u32) -> Result<(u64, u64), String> {
         match self {
             #[cfg(feature = "postgres")]
             Self::Postgres(pool) => {

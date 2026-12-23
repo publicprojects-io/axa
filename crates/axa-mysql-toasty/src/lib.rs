@@ -161,6 +161,9 @@ impl PoolConfig {
 ///
 /// Fails when the URL is not one Toasty reads, or the database cannot be reached.
 pub async fn connect(config: &PoolConfig, models: ModelSet) -> Result<Pool, Error> {
+    // The driver takes the process's rustls provider, and would panic where rustls could
+    // not pick one by itself.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let builder = &mut config.builder(models)?;
     let driver = toasty::db::Connect::new(&config.uri).await?;
     let db = builder

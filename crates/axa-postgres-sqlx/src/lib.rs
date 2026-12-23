@@ -727,7 +727,8 @@ async fn background_done(
 /// [`BACKGROUND_LOCK`], so replicas booting together do not run one twice: a process
 /// that cannot take it answers `None` at once, and the one that holds it answers the
 /// names it ran. A failure stops the run, leaves that migration unrecorded, so the next
-/// run tries it again, and releases the lock.
+/// run tries it again, and releases the lock. No statement here has a time limit, whatever
+/// [`PoolConfig::statement_timeout_ms`] says; one run by [`migrate`] has the pool's.
 ///
 /// # Errors
 ///
@@ -748,6 +749,11 @@ pub async fn run_background(
     if !locked {
         return Ok(None);
     }
+    // A limit meant for requests would cancel a long index build, and leave the index
+    // invalid. This connection is closed after, so nothing else runs without the limit.
+    sqlx::query("SET statement_timeout = 0")
+        .execute(&mut connection)
+        .await?;
     let ran = run_background_locked(&mut connection, migrations).await;
     let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
         .bind(BACKGROUND_LOCK)

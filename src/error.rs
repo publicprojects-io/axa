@@ -767,7 +767,43 @@ fn diesel_unavailable(error: &DieselError) -> bool {
                 DatabaseErrorKind::ReadOnlyTransaction | DatabaseErrorKind::ClosedConnection,
                 _
             ))
+    ) || matches!(
+        error,
+        DieselError::Query(QueryError::DatabaseError(
+            DatabaseErrorKind::UnableToSendCommand | DatabaseErrorKind::Unknown,
+            said
+        )) if diesel_unnamed_unavailable(said.as_ref())
     )
+}
+
+/// Whether an error Diesel has no kind for is a database that cannot serve for now: by
+/// the server's own code where it sent one, and otherwise by the fixed words with which
+/// `tokio-postgres`, `mysql_async`, and SQLite begin such an error. The rest of those
+/// kinds are a caller's own faults, such as a parameter that cannot be sent.
+#[cfg(has_diesel)]
+fn diesel_unnamed_unavailable(
+    said: &(dyn diesel_crates::diesel::result::DatabaseErrorInformation + Send + Sync),
+) -> bool {
+    if let Some(state) = said.sqlstate() {
+        let state = state.as_str();
+        // 53300 is too many connections, 25006 read-only, 08 a lost connection, and 57P a
+        // server shutting down, starting up, or ending the session.
+        return matches!(state, "53300" | "25006")
+            || state.starts_with("08")
+            || state.starts_with("57P");
+    }
+    let message = said.message();
+    [
+        "connection closed",
+        "error communicating with the server",
+        "Input/output error",
+        "Driver error: `Connection to the server is closed",
+        "database is locked",
+        "database table is locked",
+        "database or disk is full",
+    ]
+    .iter()
+    .any(|words| message.starts_with(words))
 }
 
 /// What a Diesel error that broke a constraint answers. Diesel reads each database's own
@@ -1257,6 +1293,77 @@ mod tests {
         ] {
             let error = QueryError::DatabaseError(kind, Box::new("secret".to_string()));
             assert_unavailable(error.into()).await;
+        }
+    }
+
+    /// DB-7: what a lost connection or a busy server is called by the drivers under Diesel,
+    /// which has no kind of its own for either.
+    #[cfg(has_diesel)]
+    #[tokio::test]
+    async fn a_connection_diesel_has_no_kind_for_losing_is_unavailable() {
+        use super::diesel_crates::diesel::result::{
+            DatabaseErrorInformation, DatabaseErrorKind, Error as QueryError, SqlState,
+        };
+        struct Coded(&'static str);
+        impl DatabaseErrorInformation for Coded {
+            fn message(&self) -> &'static str {
+                "secret"
+            }
+            fn details(&self) -> Option<&str> {
+                None
+            }
+            fn hint(&self) -> Option<&str> {
+                None
+            }
+            fn table_name(&self) -> Option<&str> {
+                None
+            }
+            fn column_name(&self) -> Option<&str> {
+                None
+            }
+            fn constraint_name(&self) -> Option<&str> {
+                None
+            }
+            fn statement_position(&self) -> Option<i32> {
+                None
+            }
+            fn sqlstate(&self) -> Option<SqlState> {
+                self.0.parse().ok()
+            }
+        }
+        for state in ["57P01", "57P03", "53300", "08S01", "25006"] {
+            let error =
+                QueryError::DatabaseError(DatabaseErrorKind::Unknown, Box::new(Coded(state)));
+            assert_unavailable(error.into()).await;
+        }
+        for words in [
+            "connection closed",
+            "error communicating with the server: Broken pipe (os error 32)",
+            "Input/output error: Input/output error: Connection reset by peer",
+            "Driver error: `Connection to the server is closed.'",
+            "database is locked",
+        ] {
+            for kind in [
+                DatabaseErrorKind::UnableToSendCommand,
+                DatabaseErrorKind::Unknown,
+            ] {
+                let error = QueryError::DatabaseError(kind, Box::new(words.to_string()));
+                assert_unavailable(error.into()).await;
+            }
+        }
+        // A caller's own fault, and any other failure, is still a `500`.
+        for error in [
+            QueryError::DatabaseError(DatabaseErrorKind::Unknown, Box::new(Coded("42P01"))),
+            QueryError::DatabaseError(
+                DatabaseErrorKind::UnableToSendCommand,
+                Box::new("error serializing parameter 0".to_string()),
+            ),
+        ] {
+            let error = Error::from(error);
+            assert_eq!(
+                error.into_response().status(),
+                StatusCode::INTERNAL_SERVER_ERROR
+            );
         }
     }
 

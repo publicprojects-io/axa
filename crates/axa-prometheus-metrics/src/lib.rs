@@ -81,12 +81,37 @@ impl RequestMetrics {
         registry.register(Box::new(duration.clone()))?;
         Ok(Self { duration })
     }
+}
 
-    /// Record one request.
-    fn observe(&self, method: &Method, route: &str, status: StatusCode, seconds: f64) {
-        self.duration
-            .with_label_values(&[method_label(method), route, status.as_str()])
-            .observe(seconds);
+/// A request being timed, which records it once: with its status when it is answered, or
+/// else when this is dropped, as `cancelled` or `panic`.
+struct Recording {
+    metrics: RequestMetrics,
+    method: &'static str,
+    route: String,
+    started: Instant,
+    done: bool,
+}
+
+impl Recording {
+    fn record(&mut self, status: &str) {
+        self.done = true;
+        self.metrics
+            .duration
+            .with_label_values(&[self.method, &self.route, status])
+            .observe(self.started.elapsed().as_secs_f64());
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        if !self.done {
+            self.record(if std::thread::panicking() {
+                "panic"
+            } else {
+                "cancelled"
+            });
+        }
     }
 }
 
@@ -106,25 +131,28 @@ fn method_label(method: &Method) -> &'static str {
 }
 
 /// Record how long each request took, for `axum::middleware::from_fn_with_state`. The
-/// route is the template the request matched, or [`UNMATCHED`].
+/// route is the template the request matched, or [`UNMATCHED`]. A request that had no
+/// answer here is recorded too, with a status of `cancelled`, as when its client hung up or
+/// an outer timeout cut it off, or `panic`: leave them out, and an outage looks healthy.
 pub async fn record(
     State(metrics): State<RequestMetrics>,
     request: Request,
     next: Next,
 ) -> Response {
-    let method = request.method().clone();
+    let method = method_label(request.method());
     let route = request
         .extensions()
         .get::<MatchedPath>()
         .map_or_else(|| UNMATCHED.to_string(), |route| route.as_str().to_string());
-    let started = Instant::now();
+    let mut recording = Recording {
+        metrics,
+        method,
+        route,
+        started: Instant::now(),
+        done: false,
+    };
     let response = next.run(request).await;
-    metrics.observe(
-        &method,
-        &route,
-        response.status(),
-        started.elapsed().as_secs_f64(),
-    );
+    recording.record(response.status().as_str());
     response
 }
 
@@ -217,6 +245,39 @@ mod tests {
         );
         assert!(!text.contains("wp-admin"), "{text}");
         assert!(!text.contains("/places/1"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_request_with_no_answer_is_counted_too() {
+        let registry = Registry::new();
+        let metrics = RequestMetrics::register(&registry).unwrap();
+        let router = Router::new()
+            .route("/slow", get(std::future::pending::<&'static str>))
+            .route(
+                "/panics",
+                get(|| async {
+                    assert!(std::hint::black_box(false), "no");
+                    "ok"
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(metrics, record));
+        // As an outer timeout, or a client that hangs up, drops it.
+        let slow = call(&router, "GET", "/slow");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), slow)
+                .await
+                .is_err()
+        );
+        let panics = router.clone();
+        let panicked = tokio::spawn(async move { call(&panics, "GET", "/panics").await }).await;
+        assert!(panicked.is_err());
+        let text = render(&registry);
+        for (route, status) in [("/slow", "cancelled"), ("/panics", "panic")] {
+            let line = format!(
+                "http_server_request_duration_seconds_count{{method=\"GET\",route=\"{route}\",status=\"{status}\"}} 1"
+            );
+            assert!(text.contains(&line), "no {line} in\n{text}");
+        }
     }
 
     #[tokio::test]

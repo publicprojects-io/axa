@@ -133,7 +133,6 @@ impl PoolConfig {
             .min_connections(self.min_connections)
             .max_connections(self.max_connections)
             .connect_timeout(Duration::from_millis(self.connect_timeout_ms))
-            .idle_timeout(Duration::from_millis(self.idle_timeout_ms))
             .sqlx_logging(self.enable_logging)
             .map_sqlx_sqlite_opts(move |sqlite| {
                 let sqlite = sqlite.foreign_keys(true).busy_timeout(busy_timeout);
@@ -143,6 +142,13 @@ impl PoolConfig {
                     sqlite
                 }
             });
+        if self.is_memory() {
+            // The database goes with its last connection, so they are kept, however idle
+            // or old.
+            options.idle_timeout(None).max_lifetime(None);
+        } else {
+            options.idle_timeout(Duration::from_millis(self.idle_timeout_ms));
+        }
         options
     }
 }
@@ -403,6 +409,13 @@ mod tests {
         assert!(PoolConfig::new("sqlite::memory:").is_memory());
         assert!(PoolConfig::new("sqlite://app.db?mode=memory").is_memory());
         assert!(!PoolConfig::new("sqlite://app.db?mode=rwc").is_memory());
+    }
+
+    #[test]
+    fn an_in_memory_database_keeps_its_connections() {
+        let options = PoolConfig::new("sqlite::memory:").options();
+        assert_eq!(options.get_idle_timeout(), Some(None));
+        assert_eq!(options.get_max_lifetime(), Some(None));
     }
 
     #[test]

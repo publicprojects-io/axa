@@ -323,6 +323,8 @@ every environment.
 - From 0.4.1, `cli::parse` refuses them before the service runs
   anything, unless the process is in development or test and `AXA_DESTROY_DATA=true`
   is set. `--environment` cannot lift this. `Cli::parse` refuses them too.
+- After 0.28.0, `--environment development` or `test` is refused where `APP_ENV` names a
+  deployment, for every command but `health`. Set `APP_ENV` instead.
 - Mark a task that loads fixtures with `Task::development_only`, so it cannot run in
   production.
 
@@ -365,7 +367,8 @@ stops reading a response is dropped after `SEND_STALL_TIMEOUT_SECONDS`, 60 by de
 - A job gets one attempt by default, because a retry repeats its work. Raise
   `max_attempts` only for jobs written to be repeated. Retries back off with jitter. A job
   told when to come back, such as by a `429`'s `Retry-After`, returns
-  `Err(axa::Error::RetryAfter(axa::queue::RetryAfter::new(delay, reason)))`.
+  `Err(axa::Error::RetryAfter(axa::queue::RetryAfter::new(delay, reason)?))`, where a delay
+  under a second or over an hour is an error.
 - `queue::job::<W, _>(&args)?.unique(key)` queues a job only if none of its type, tenant,
   and key is queued or running, and answers the id of the one there. The key is a code
   kept on the row, such as `sync:42`.

@@ -819,6 +819,7 @@ dependencies = [
 name = "axa-mysql-toasty"
 version = "0.4.1"
 dependencies = [
+ "rustls",
  "sqlx",
  "toasty",
  "toasty-core",

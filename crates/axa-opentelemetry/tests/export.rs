@@ -229,6 +229,9 @@ async fn a_request_reaches_the_collector_as_a_span_and_a_metric() {
         panic!("not a histogram");
     };
     let point = &histogram.data_points[0];
+    // OTL-6: bounds in seconds, not the SDK's own, which are for milliseconds.
+    assert_eq!(point.explicit_bounds.first(), Some(&0.005_f64));
+    assert_eq!(point.explicit_bounds.last(), Some(&10.0_f64));
     assert_eq!(point.count, 1);
     assert_eq!(
         text(attribute(&point.attributes, "http.route")),

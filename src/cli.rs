@@ -45,7 +45,7 @@ pub struct Cli {
     /// What to do.
     #[command(subcommand)]
     pub command: Command,
-    /// Environment, overriding `APP_ENV`.
+    /// Environment, overriding `APP_ENV`. It cannot make a deployment development or test.
     #[arg(short, long, global = true)]
     pub environment: Option<String>,
 }
@@ -145,22 +145,86 @@ fn refusal(cli: &Cli, process: &Environment, confirmed: Option<&str>) -> Option<
     })
 }
 
+/// Why `--environment` must not be taken here, or `None` if it may.
+///
+/// `named` is what `APP_ENV` holds, if anything. Where it names production, or any
+/// environment treated as production, the flag cannot make the process development or
+/// test, which would turn off what protects a deployment. With `APP_ENV` unset nothing
+/// disagrees with the flag, and it stands. `health` changes nothing and is let through.
+fn weakening(cli: &Cli, named: Option<&str>) -> Option<String> {
+    let command = match &cli.command {
+        Command::Start { .. } => "start",
+        Command::Db { .. } => "db",
+        Command::Task { .. } => "task",
+        Command::Check => "check",
+        Command::Health { .. } => return None,
+    };
+    let named = named.filter(|name| !name.trim().is_empty())?;
+    let process = Environment::parse(named);
+    let chosen = cli.environment.as_deref().map(Environment::parse)?;
+    if !process.is_production_like() || chosen.is_production_like() {
+        return None;
+    }
+    // It is the operator's own text, and may hold anything.
+    let process = process.to_string().escape_debug().to_string();
+    let treated = if process == "production" {
+        "a production deployment"
+    } else {
+        "a deployment, which gets production's rules, as any name but development and test does"
+    };
+    let last = if command == "check" {
+        "Then run `check` again.".to_string()
+    } else {
+        format!("Then run `check` in place of `{command}` to see the settings it would use.")
+    };
+    Some(format!(
+        "refused: `{command}` did not run, because --environment and APP_ENV disagree.
+
+  APP_ENV        {process}
+  --environment  {chosen}
+
+APP_ENV says this process is {treated}.
+--environment {chosen} would turn off what protects one. The service could then:
+
+  - connect to a remote database without TLS
+  - use a local database when DB_URL is missing
+  - accept requests from any CORS origin
+  - only warn about a setting that is not valid, and carry on without it
+  - apply database migrations when it starts
+  - run tasks meant for development only, such as loading test data
+
+Nothing was started, and nothing was changed.
+
+To fix this, do one of these:
+
+  1. If this is a real deployment, leave out `--environment {chosen}` (or `-e {chosen}`).
+     Look for it in the command you typed, or in the start command of the container,
+     service unit, or script that ran this.
+
+  2. If this is meant to be {chosen}, set APP_ENV={chosen} and leave out --environment.
+     First check that DB_URL does not name a production database. APP_ENV may be set in
+     your shell, a .env file, the container image, or the deployment's settings.
+
+{last}"
+    ))
+}
+
 /// Why reading the command line stopped.
 #[derive(Debug)]
 enum Stop {
     /// A bad argument, `--help`, or `--version`, for `clap` to answer.
     Clap(clap::Error),
-    /// A command [`refusal`] keeps from running here.
+    /// A command [`refusal`] or [`weakening`] keeps from running here.
     Refused(String),
 }
 
-/// Read `args` with `command`, then refuse what must not run in `process`, given the
-/// value of [`DESTROY_DATA_VAR`]. Every reader of the process's own command line goes
+/// Read `args` with `command`, then refuse what must not run in a process whose
+/// `APP_ENV` is `named`, given the value of [`DESTROY_DATA_VAR`]. Every reader of the process's own command line goes
 /// through this, so none can leave the refusal out.
 fn read_from<I, T>(
     command: clap::Command,
     args: I,
-    process: &Environment,
+    named: Option<&str>,
     confirmed: Option<&str>,
 ) -> std::result::Result<Cli, Stop>
 where
@@ -169,7 +233,8 @@ where
 {
     let matches = command.try_get_matches_from(args).map_err(Stop::Clap)?;
     let cli = Cli::from_arg_matches(&matches).map_err(Stop::Clap)?;
-    match refusal(&cli, process, confirmed) {
+    let process = Environment::resolve(named, cfg!(debug_assertions));
+    match refusal(&cli, &process, confirmed).or_else(|| weakening(&cli, named)) {
         Some(message) => Err(Stop::Refused(message)),
         None => Ok(cli),
     }
@@ -181,7 +246,7 @@ fn read(command: clap::Command) -> std::result::Result<Cli, Stop> {
     read_from(
         command,
         std::env::args_os(),
-        &Environment::from_env(),
+        Environment::name().as_deref(),
         confirmed.as_deref(),
     )
 }
@@ -247,7 +312,9 @@ fn command(name: &'static str, version: &'static str, about: &'static str) -> cl
 /// Exits as `clap` does on a bad argument, on `--help`, and on `--version`.
 /// Exits non-zero, before the service runs anything, on a command that destroys
 /// data outside development and test, or without [`DESTROY_DATA_VAR`] set to
-/// `true`. `Cli::parse()` refuses the same. A service that flattens [`Command`] into a
+/// `true`. Exits the same way, saying how to put it right, when `APP_ENV` names
+/// production, or another deployment, and `--environment` says development or test, for
+/// any command but `health`. `Cli::parse()` refuses the same. A service that flattens [`Command`] into a
 /// parser of its own has neither, and must call `Environment::may_destroy_data` itself.
 #[must_use]
 pub fn parse(name: &'static str, version: &'static str, about: &'static str) -> Cli {
@@ -970,6 +1037,61 @@ mod tests {
     }
 
     #[test]
+    fn the_environment_flag_cannot_make_a_deployment_development_or_test() {
+        let read = |args: &[&str], named: Option<&str>| {
+            read_from(command("svc", "1.0.0", "A service."), args, named, None)
+        };
+        for (named, shown) in [
+            ("production", "production"),
+            ("PROD", "production"),
+            ("staging", "staging"),
+        ] {
+            for (typed, chosen) in [("test", "test"), ("dev", "development")] {
+                for args in [
+                    &["svc", "start"][..],
+                    &["svc", "db", "migrate"],
+                    &["svc", "task", "seed"],
+                    &["svc", "check"],
+                ] {
+                    let args = [args, &["--environment", typed]].concat();
+                    let Err(Stop::Refused(message)) = read(&args, Some(named)) else {
+                        panic!("{args:?} was let through with APP_ENV={named}");
+                    };
+                    for said in [
+                        format!("`{}` did not run", args[1]),
+                        format!("APP_ENV        {shown}\n"),
+                        format!("--environment  {chosen}\n"),
+                        "Nothing was started, and nothing was changed.".to_string(),
+                        format!("leave out `--environment {chosen}`"),
+                        format!("set APP_ENV={chosen}"),
+                        "DB_URL".to_string(),
+                    ] {
+                        assert!(message.contains(&said), "{said} is not in {message}");
+                    }
+                }
+            }
+        }
+        // Another deployment's name, a process that is no deployment, one that says
+        // nothing, no flag, and a health check.
+        for (args, named) in [
+            (&["svc", "start", "-e", "staging"][..], Some("production")),
+            (&["svc", "start", "-e", "test"], Some("development")),
+            (&["svc", "start", "-e", "test"], Some("  ")),
+            (&["svc", "start", "-e", "test"], None),
+            (&["svc", "start"], Some("production")),
+            (&["svc", "health", "-e", "test"], Some("production")),
+        ] {
+            assert!(read(args, named).is_ok(), "{args:?} {named:?}");
+        }
+        // What APP_ENV holds cannot write to the terminal.
+        let Err(Stop::Refused(message)) = read(&["svc", "start", "-e", "test"], Some("a\x1b[2Jb"))
+        else {
+            panic!("let through");
+        };
+        assert!(!message.contains('\x1b'), "{message}");
+    }
+
+    #[test]
     fn other_commands_are_never_refused() {
         for args in [
             &["svc", "db", "migrate"][..],
@@ -1009,7 +1131,7 @@ mod tests {
             read_from(
                 command("svc", "1.0.0", "A service."),
                 args,
-                &process,
+                Some(&process.to_string()),
                 confirmed,
             )
         };

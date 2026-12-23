@@ -5,6 +5,68 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+Fixes for findings of the [22 December audit](docs/audits/2026-12-22.md), named by their
+numbers there.
+
+### Fixed
+
+- **Job queues: a finished job's result is not lost to a database error that passes (A1).**
+  It was written once, so a job that had finished while the database was busy stayed
+  `running`, and was later marked for review or run again. It is now written until the
+  database takes it, so `run_one` can wait as long as the database is away (WRK-47).
+- **`axa-transactional-outbox`: one event that cannot be recorded no longer stops the relay
+  (A2, A4).** A lost claim whose `record` failed was retried for ever ahead of every other
+  event. When marking a publish as started failed, the rest of the batch stayed claimed and
+  was charged an attempt (OBX-43).
+- **Job queues: a job error holding a NUL byte is kept (A13)**, with U+FFFD in its place.
+  Postgres refused it, and the job stayed `running` (WRK-47).
+- **Job queues: a schedule that fails holds up no other (A14)**, and one whose job could never
+  be queued is refused at boot (WRK-22, WRK-48).
+- **Job queues: a service starts with a cron schedule that has run out (A15).** One limited to
+  a year was refused at the first restart after its last time. It is now taken with a warning,
+  and only a pattern that can never match is refused (WRK-39).
+- **Job queues: a job claimed just as the process is told to stop is given back and not
+  started (A41)** (WRK-49).
+- **`axa-postgres-job-queue`: a booting replica cannot stop the queue (A12).** `connect` ran its
+  DDL at every boot, and behind an open transaction it made every claim wait too. It now runs
+  only where the setup changed, and never waits long for a lock (WRK-50).
+- **`axa`: an `accept-encoding` nothing can meet no longer turns an answer into a `406` (A6)**
+  after its handler ran (MID-32).
+- **`axa`: a connection lost through Diesel answers `503`, not `500` (A7)** (DB-7).
+- **`axa-mssql`: `command_timeout` no longer cuts off a migration (A8)**, which has a connection
+  of its own, so the server must allow one beside the pool's (MSS-7).
+- **`axa-postgres-sqlx`: `statement_timeout_ms` no longer cancels a background migration (A9)**
+  (SQX-13).
+- **`axa-sqlite-sqlx`, `axa-sqlite-seaorm`, `axa-sqlite-job-queue`: an idle in-memory database
+  keeps its tables (A10)** (SLX-4, SLO-3).
+- **`axa-postgres-diesel`: `sslmode=verify-full` and `verify-ca` connect (A11)** (DSL-9).
+- **`axa-mail`: a conversation that breaks off part way is transient (A5)**, so a job tries
+  again and does not drop the message (MAIL-9). A send the caller stops waiting for now runs
+  to its end, where it could make the next message fail (MAIL-11). There is a new
+  `Error::Stopped`, for one the runtime's shutdown cut off.
+- **`axa-request-rate-limit`: a shared limit waits a second at most for its store (A3).** With
+  Redis down, `WhenDown::Allow` held a request for over nine seconds. A store slower than
+  `COUNT_TIMEOUT` now counts as down (RAT-19).
+- **`axa-mysql-toasty`: the first TLS connection does not panic (A21)** in a build with both
+  `ring` and `aws-lc-rs` (MYT-9).
+- **`axa-test`: `Logs::assert_absent` finds a secret it used to miss (A18)**: one with a quote,
+  a backslash, or a line break in it, and one on an outer span. A test may now fail that
+  passed wrongly. Captured lines have a `spans` list (TST-8).
+- **The background jobs guide and the skill said a `RetryAfter` delay is held in range (A20).**
+  It is refused.
+
+### Changed
+
+- **`axa`: `--environment development` or `test` is refused where `APP_ENV` names a deployment
+  (A19)**, such as `production` or `staging`, for `start`, `db`, `task`, and `check`. The flag
+  turned off production's rules, such as TLS to the database. The message says what
+  disagrees and how to fix it. Set `APP_ENV` itself to run such a build as a test (CLI-17).
+- **`axa-prometheus-metrics`: requests with no answer are counted (A16)**, with a `status` of
+  `cancelled` or `panic`. A query that adds up every status now includes them (PRM-2).
+- **`axa-opentelemetry`: the request duration histogram has bounds in seconds (A17)**, from 0.005
+  to 10. Its own were for milliseconds, so every request under five seconds fell in one
+  bucket. A dashboard that names bucket bounds needs the new ones (OTL-6).
+
 ## [0.28.0] - 2026-12-23
 
 This is a security release, and every service should take it. It covers `axa` 0.28.0,

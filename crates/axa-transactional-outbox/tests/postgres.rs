@@ -3839,3 +3839,80 @@ async fn erase_under_repeatable_read_leaves_the_transaction_usable() {
     drained(&outbox).await;
     relay.stop().await;
 }
+
+// OBX-43: one event that fails holds up no other.
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_recovery_that_cannot_be_recorded_holds_up_no_other_event() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    let broken = add(&pool, "1").await;
+    let lost = add(&pool, "2").await;
+    assert_eq!(take(&outbox).await.len(), 2);
+    let waiting = add(&pool, "3").await;
+    go_quiet(&pool).await;
+    let broken_id = broken.event_id;
+    let record = async move |attempt: &Attempt, tx: &mut PgConnection| {
+        audit(attempt, tx).await?;
+        if attempt.event_id == broken_id {
+            // As an audit table whose CHECK does not know `lost` would fail.
+            sqlx::query("SELECT * FROM no_such_table")
+                .execute(&mut *tx)
+                .await?;
+        }
+        Ok(())
+    };
+    let batch = outbox.claim(decide::deliver_all, record).await.unwrap();
+    let claimed: Vec<Uuid> = batch.iter().map(|event| event.event_id).collect();
+    assert_eq!(claimed, [lost.event_id, waiting.event_id]);
+    assert_eq!(outcomes(&pool, &lost).await, ["claimed", "lost", "claimed"]);
+    // The one that failed is as it was, with no audit row.
+    assert_eq!(outcomes(&pool, &broken).await, ["claimed"]);
+    assert_eq!(count(&pool, "axa_outbox_test_audit").await, 1);
+    // It is recovered once its record works.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(outbox.recover(audit).await.unwrap(), 1);
+    assert_eq!(outcomes(&pool, &broken).await, ["claimed", "lost"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_batch_goes_back_when_a_publish_cannot_be_marked() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(OutboxOptions {
+        retry_backoff: Duration::from_mins(10),
+        ..quick()
+    })
+    .await;
+    let refused = add(&pool, "1").await;
+    let behind = add(&pool, "2").await;
+    for statement in [
+        "CREATE OR REPLACE FUNCTION axa_outbox_test_refuse() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF NEW.sending_since IS NOT NULL
+                 AND NEW.id = (SELECT min(id) FROM public.axa_outbox_owed) THEN
+                 RAISE EXCEPTION 'refused by the test';
+             END IF;
+             RETURN NEW;
+         END $$",
+        "CREATE TRIGGER axa_outbox_test_refuse BEFORE UPDATE ON axa_outbox_owed
+         FOR EACH ROW EXECUTE FUNCTION axa_outbox_test_refuse()",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+    let broker = Broker::default();
+    let relay = Relay::start(&outbox, taking(&broker));
+    until("the event behind was never published", async || {
+        state(&pool, &behind).await == "delivered"
+    })
+    .await;
+    relay.stop().await;
+    assert_eq!(broker.event_ids(), [behind.event_id]);
+    // Neither was charged a try for a publish that never began.
+    assert_eq!(
+        outcomes(&pool, &behind).await,
+        ["claimed", "returned", "claimed", "delivered"]
+    );
+    assert_eq!(outcomes(&pool, &refused).await, ["claimed", "returned"]);
+}

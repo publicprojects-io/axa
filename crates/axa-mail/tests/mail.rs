@@ -330,3 +330,116 @@ fn only_one_plain_address_is_safe() {
         assert!(!axa_mail::address_is_safe(unsafe_), "{unsafe_:?}");
     }
 }
+
+/// A server that answers each command as `answer` says, and hangs up at `None`.
+async fn scripted_server(answer: fn(&str) -> Option<&'static str>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        write.write_all(b"220 test ESMTP\r\n").await.unwrap();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let verb = line.get(..4).unwrap_or("").to_ascii_uppercase();
+            let Some(reply) = answer(&verb) else { return };
+            if write.write_all(reply.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+    });
+    port
+}
+
+/// A server slow to answer `MAIL`, on which the first send is given up part way. The next
+/// message must not be handed the rest of that conversation.
+#[tokio::test]
+async fn a_send_no_one_waits_for_does_not_spoil_the_next() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (asked, mut heard) = tokio::sync::mpsc::unbounded_channel();
+    let (took, mut taken) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (asked, took) = (asked.clone(), took.clone());
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                write.write_all(b"220 test ESMTP\r\n").await.unwrap();
+                let mut in_data = false;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let reply = if in_data {
+                        if let Some(subject) = line.strip_prefix("Subject: ") {
+                            took.send(subject.to_string()).unwrap();
+                        }
+                        if line != "." {
+                            continue;
+                        }
+                        in_data = false;
+                        "250 kept\r\n"
+                    } else {
+                        match line.get(..4).unwrap_or("") {
+                            "EHLO" => "250-test\r\n250 8BITMIME\r\n",
+                            "MAIL" => {
+                                let _ = asked.send(());
+                                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                                "250 ok\r\n"
+                            }
+                            "DATA" => {
+                                in_data = true;
+                                "354 go ahead\r\n"
+                            }
+                            _ => "250 ok\r\n",
+                        }
+                    };
+                    if write.write_all(reply.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let mailer = Mailer::from_url(&format!("smtp://127.0.0.1:{port}"), false).unwrap();
+    let given_up = message("Given up");
+    tokio::select! {
+        sent = mailer.send(&given_up) => panic!("not given up: {sent:?}"),
+        _ = heard.recv() => {}
+    }
+    let wait = std::time::Duration::from_secs(10);
+    let next = tokio::time::timeout(wait, mailer.send(&message("Next"))).await;
+    next.expect("the next message is answered").unwrap();
+    let mut subjects = Vec::new();
+    for _ in 0_i32..2_i32 {
+        let subject = tokio::time::timeout(wait, taken.recv()).await;
+        subjects.push(subject.expect("both messages arrive").unwrap());
+    }
+    subjects.sort();
+    assert_eq!(subjects, ["Given up", "Next"], "each goes once, whole");
+}
+
+#[tokio::test]
+async fn a_conversation_that_breaks_off_may_be_tried_again() {
+    let hangs_up = |verb: &str| match verb {
+        "EHLO" => Some("250-test\r\n250 8BITMIME\r\n"),
+        "DATA" => None,
+        _ => Some("250 ok\r\n"),
+    };
+    // What a connection answers when the send before on it was cancelled at `DATA`.
+    let out_of_step = |verb: &str| match verb {
+        "EHLO" => Some("250-test\r\n250 8BITMIME\r\n"),
+        "MAIL" => Some("354 go ahead\r\n"),
+        _ => Some("250 ok\r\n"),
+    };
+    for (what, port) in [
+        ("a server that hangs up", scripted_server(hangs_up).await),
+        ("a reply out of step", scripted_server(out_of_step).await),
+    ] {
+        let error = Mailer::from_url(&format!("smtp://127.0.0.1:{port}"), false)
+            .unwrap()
+            .send(&message("Broken off"))
+            .await
+            .unwrap_err();
+        assert!(error.is_transient(), "{what}: {error:?}");
+    }
+}

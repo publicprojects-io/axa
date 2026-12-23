@@ -72,7 +72,7 @@ pub fn capture() -> Logs {
         .json()
         .with_max_level(tracing::Level::DEBUG)
         .with_current_span(true)
-        .with_span_list(false)
+        .with_span_list(true)
         .with_writer(Buffer(buffer.clone()))
         .finish();
     Logs {
@@ -90,7 +90,7 @@ impl Logs {
     }
 
     /// Each line logged so far, parsed: `level`, `fields` with `message`, `target`,
-    /// and `span` when there was one.
+    /// and, in a span, `span` with the innermost and `spans` with them all, outermost first.
     ///
     /// # Panics
     ///
@@ -103,10 +103,11 @@ impl Logs {
             .collect()
     }
 
-    /// Whether any line holds `text`.
+    /// Whether any line holds `text`, in the message, a field, or a span around it, and
+    /// whether it was logged with `%` or `?`.
     #[must_use]
     pub fn contains(&self, text: &str) -> bool {
-        self.text().contains(text)
+        self.text().lines().any(|line| holds(line, text))
     }
 
     /// Fail the test if any line holds `secret`, naming the line but not repeating
@@ -117,7 +118,7 @@ impl Logs {
     /// If a line holds it.
     pub fn assert_absent(&self, secret: &str) {
         let text = self.text();
-        if let Some(line) = text.lines().position(|line| line.contains(secret)) {
+        if let Some(line) = text.lines().position(|line| holds(line, secret)) {
             panic!(
                 "captured log line {} holds what must not be logged",
                 line + 1
@@ -134,9 +135,64 @@ impl Logs {
     }
 }
 
+/// Whether `line`, one JSON object, holds `text`: as written, in a string once its JSON
+/// escapes are undone, or there as `Debug` writes it, which escapes quotes, backslashes,
+/// and control characters itself.
+fn holds(line: &str, text: &str) -> bool {
+    fn any_string(value: &serde_json::Value, found: &impl Fn(&str) -> bool) -> bool {
+        match value {
+            serde_json::Value::String(string) => found(string),
+            serde_json::Value::Array(items) => items.iter().any(|item| any_string(item, found)),
+            serde_json::Value::Object(fields) => fields
+                .iter()
+                .any(|(name, item)| found(name) || any_string(item, found)),
+            _ => false,
+        }
+    }
+    let quoted = format!("{text:?}");
+    let debugged = quoted
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(text);
+    line.contains(text)
+        || serde_json::from_str(line).is_ok_and(|line| {
+            any_string(&line, &|string| {
+                string.contains(text) || string.contains(debugged)
+            })
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_secret_is_found_however_it_was_logged() {
+        let secret = "pa\"ss\\wo\nrd";
+        let logged: [fn(&str); 5] = [
+            |secret| tracing::info!(value = secret, "plain"),
+            |secret| tracing::info!(value = %secret, "display"),
+            |secret| tracing::info!(value = ?secret, "debug"),
+            |secret| tracing::info!("said {secret}"),
+            |secret| {
+                let outer = tracing::info_span!("outer", value = secret);
+                let _outer = outer.enter();
+                let inner = tracing::info_span!("inner");
+                let _inner = inner.enter();
+                tracing::info!("in two spans");
+            },
+        ];
+        for (place, log) in logged.iter().enumerate() {
+            let logs = capture();
+            log(secret);
+            assert!(logs.contains(secret), "{place}");
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                logs.assert_absent(secret);
+            }));
+            assert!(caught.is_err(), "{place}");
+            logs.assert_absent("another");
+        }
+    }
 
     #[test]
     fn captured_logs_count_in_their_debug_and_flush_as_a_no_op() {

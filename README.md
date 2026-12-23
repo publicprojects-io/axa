@@ -406,7 +406,7 @@ tests that reads no variables.
 | `DB_CONNECT_TIMEOUT`, `DB_IDLE_TIMEOUT` | Pool timeouts, in milliseconds. 5 seconds and 10 minutes by default, or a service's `Defaults` |
 | `DB_LOGGING`, `DB_AUTO_MIGRATE` | Statement logging, and migrating at boot. A service sharing a database it does not own sets `Defaults::auto_migrate` to `false` |
 | `DB_STATEMENT_TIMEOUT_MS`, `DB_APPLICATION_NAME`, `DB_READ_ONLY` | Postgres and MySQL: a statement timeout on every connection, `0` by default for none, which on MySQL is `max_execution_time` and stops only a read-only `SELECT`; the `application_name` that `pg_stat_activity` shows, the database name stem by default, on Postgres only; and read-only transactions, for a replica |
-| `LOG_ENABLE`, `LOG_LEVEL`, `LOG_FORMAT`, `LOG_FILTER` | Logging. `RUST_LOG` wins over all of them |
+| `LOG_ENABLE`, `LOG_LEVEL`, `LOG_FORMAT`, `LOG_FILTER` | Logging. `RUST_LOG` wins over `LOG_LEVEL` and `LOG_FILTER`, and not over the other two |
 | `HTTP_REQUEST_BODY_LIMIT_BYTE_COUNT` | Largest accepted request body |
 | `HTTP_COMPRESSION`, `HTTP_HSTS` | Response compression and HSTS |
 | `HTTP_REQUEST_HEADER_READ_TIMEOUT_SECONDS` | How long a client has to send a request's headers, once it connects or starts another request. 30 by default, and `0` allows for ever |
@@ -558,6 +558,10 @@ let cli = axa::cli::parse(
 They run only in development or test, with `AXA_DESTROY_DATA=true`, and the process
 exits non-zero before your code runs. `--environment` cannot lift this: a production
 process stays refused whatever the flag says. `Cli::parse()` refuses them too.
+
+Where `APP_ENV` names production, or another deployment such as `staging`, `parse` also
+refuses `--environment development` or `test`, for every command but `health`, as it would
+turn off production's rules. The message says how to put it right.
 
 `check` validates the configuration, prints the effective settings with passwords
 and other secrets redacted, and exits, non-zero if refused. It connects to nothing,

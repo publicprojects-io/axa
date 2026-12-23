@@ -166,22 +166,23 @@ const RETURNED: &str = "WITH given AS (
 const HEARTBEAT: &str = "UPDATE axa_outbox_leases SET heard_at = now() WHERE claim = ANY($1)";
 const END_LEASE: &str = "DELETE FROM axa_outbox_leases WHERE claim = $1";
 /// Ends every claim not heard from: `lost` with attempts left, and `abandoned` without.
-const RECOVER: &str = "WITH stale AS (
-        SELECT o.event_id, o.claim, o.charges FROM axa_outbox_owed o
-        WHERE o.state = 'claimed' AND NOT EXISTS (
-            SELECT 1 FROM axa_outbox_leases l
-            WHERE l.claim = o.claim AND l.heard_at >= now() - make_interval(mins => $1)
-        )
-        FOR UPDATE OF o SKIP LOCKED
-    ), ended AS (
+const STALE: &str = "SELECT o.event_id, o.id FROM axa_outbox_owed o
+    WHERE o.state = 'claimed' AND (o.recheck_at IS NULL OR o.recheck_at <= now())
+      AND NOT EXISTS (
+          SELECT 1 FROM axa_outbox_leases l
+          WHERE l.claim = o.claim AND l.heard_at >= now() - make_interval(mins => $1)
+      )
+    ORDER BY o.id
+    FOR UPDATE OF o SKIP LOCKED";
+/// End the claim of one event that [`STALE`] found, and holds locked.
+const RECOVER: &str = "WITH ended AS (
         INSERT INTO axa_outbox_attempts (event_id, outcome, relay, claim)
         SELECT event_id, CASE WHEN charges + 1 >= $2 THEN 'abandoned' ELSE 'lost' END, $3, claim
-        FROM stale
+        FROM axa_outbox_owed WHERE event_id = $1
         RETURNING id, event_id, outcome, claim
     )
     SELECT ended.id, ended.event_id, ended.outcome, ended.claim, e.topic, e.kind, e.key
-    FROM ended JOIN axa_outbox_events e ON e.event_id = ended.event_id
-    ORDER BY ended.id";
+    FROM ended JOIN axa_outbox_events e ON e.event_id = ended.event_id";
 const DROP_LEASES: &str = "DELETE FROM axa_outbox_leases l
     WHERE l.heard_at < now() - make_interval(mins => $1)
       AND NOT EXISTS (
@@ -455,9 +456,9 @@ impl Outbox {
     ///
     /// # Errors
     ///
-    /// Fails on a database error, or when `record` fails for a recovered claim. A
-    /// decision or record that fails for one event leaves that event as it was, to be
-    /// decided again after [`OutboxOptions::hold_interval`], and is logged.
+    /// Fails on a database error. A decision or record that fails for one event, one
+    /// being recovered included, leaves that event as it was, to be tried again after
+    /// [`OutboxOptions::hold_interval`], and is logged.
     pub async fn claim<D, R>(&self, decide: D, record: R) -> Result<Vec<Claimed>, sqlx::Error>
     where
         D: AsyncFn(&Claimed, &mut PgConnection) -> Result<Decision, sqlx::Error>,
@@ -939,11 +940,13 @@ impl Outbox {
     /// End every claim not heard from for [`OutboxOptions::stale_minutes`], with a
     /// `lost` attempt if the event has attempts left and an `abandoned` one if not,
     /// recording each with `record`, and editing nothing. Answers how many went back.
-    /// [`Outbox::claim`] does this first.
+    /// [`Outbox::claim`] does this first. An event whose `record` fails stays claimed, is
+    /// logged, and is tried again after [`OutboxOptions::hold_interval`], while the others
+    /// go back.
     ///
     /// # Errors
     ///
-    /// Fails on a database error, or when `record` fails, and then nothing is ended.
+    /// Fails on a database error, and then nothing is ended.
     pub async fn recover<R>(&self, record: R) -> Result<u64, sqlx::Error>
     where
         R: AsyncFn(&Attempt, &mut PgConnection) -> Result<(), sqlx::Error>,
@@ -956,35 +959,41 @@ impl Outbox {
         R: AsyncFn(&Attempt, &mut PgConnection) -> Result<(), sqlx::Error>,
     {
         let mut transaction = self.pool.begin().await?;
-        let rows = sqlx::query(RECOVER)
+        let stale = sqlx::query(STALE)
             .bind(self.options.stale_minutes)
-            .bind(self.options.max_attempts)
-            .bind(self.relay)
             .fetch_all(&mut *transaction)
             .await?;
         let (mut lost, mut abandoned) = (0_u64, 0_u64);
-        for row in &rows {
-            let outcome: String = row.try_get("outcome")?;
-            let outcome = Outcome::parse(&outcome).unwrap_or(Outcome::Lost);
-            if outcome == Outcome::Abandoned {
-                abandoned = abandoned
-                    .checked_add(1)
-                    .ok_or_else(|| overflow("abandoned"))?;
-            } else {
-                lost = lost.checked_add(1).ok_or_else(|| overflow("lost"))?;
+        for row in &stale {
+            let event_id: Uuid = row.try_get("event_id")?;
+            // A savepoint for each, so that one the service cannot record holds up
+            // neither the others nor the claim after this.
+            let mut point = (&mut *transaction).begin().await?;
+            match self.recover_one(record, event_id, &mut point).await {
+                Ok(outcome) => {
+                    point.commit().await?;
+                    if outcome == Outcome::Abandoned {
+                        abandoned = abandoned
+                            .checked_add(1)
+                            .ok_or_else(|| overflow("abandoned"))?;
+                    } else {
+                        lost = lost.checked_add(1).ok_or_else(|| overflow("lost"))?;
+                    }
+                }
+                Err(error) => {
+                    point.rollback().await?;
+                    tracing::error!(
+                        id = row.try_get::<i64, _>("id")?,
+                        %error,
+                        "outbox recovery or its record failed, and the event waits"
+                    );
+                    sqlx::query(DEFER)
+                        .bind(event_id)
+                        .bind(self.options.hold_interval.as_secs_f64())
+                        .execute(&mut *transaction)
+                        .await?;
+                }
             }
-            let attempt = Attempt {
-                id: row.try_get("id")?,
-                event_id: row.try_get("event_id")?,
-                topic: row.try_get("topic")?,
-                kind: row.try_get("kind")?,
-                key: row.try_get("key")?,
-                outcome,
-                reason: None,
-                relay: self.relay,
-                claim: row.try_get("claim")?,
-            };
-            record(&attempt, &mut *transaction).await?;
         }
         sqlx::query(DROP_LEASES)
             .bind(self.options.stale_minutes)
@@ -1001,6 +1010,39 @@ impl Outbox {
             tracing::warn!(lost, "outbox events recovered from a lost relay");
         }
         Ok(lost)
+    }
+
+    /// End one stale claim, and record it, in a savepoint of the recovery's transaction.
+    async fn recover_one<R>(
+        &self,
+        record: &R,
+        event_id: Uuid,
+        point: &mut Transaction<'_, Postgres>,
+    ) -> Result<Outcome, sqlx::Error>
+    where
+        R: AsyncFn(&Attempt, &mut PgConnection) -> Result<(), sqlx::Error>,
+    {
+        let row = sqlx::query(RECOVER)
+            .bind(event_id)
+            .bind(self.options.max_attempts)
+            .bind(self.relay)
+            .fetch_one(&mut **point)
+            .await?;
+        let outcome: String = row.try_get("outcome")?;
+        let outcome = Outcome::parse(&outcome).unwrap_or(Outcome::Lost);
+        let attempt = Attempt {
+            id: row.try_get("id")?,
+            event_id,
+            topic: row.try_get("topic")?,
+            kind: row.try_get("kind")?,
+            key: row.try_get("key")?,
+            outcome,
+            reason: None,
+            relay: self.relay,
+            claim: row.try_get("claim")?,
+        };
+        record(&attempt, &mut **point).await?;
+        Ok(outcome)
     }
 
     /// Say what is owed, and what went out or was refused in the last hour. This reads
@@ -1164,7 +1206,18 @@ impl Outbox {
                 self.hand_back(held, None, Duration::ZERO).await?;
                 break;
             }
-            if !self.publishing(event).await? {
+            let publishing = match self.publishing(event).await {
+                Ok(publishing) => publishing,
+                Err(error) => {
+                    // None of these was published, so all go back, charged nothing.
+                    // This one waits, so that it holds up no other key if it fails again.
+                    if let Err(also) = self.hold_back(held, "not_started").await {
+                        tracing::error!(error = %also, "outbox could not give back a batch");
+                    }
+                    return Err(error);
+                }
+            };
+            if !publishing {
                 tracing::info!(
                     id = event.id,
                     "outbox event was erased or its claim ended; skipping publish"

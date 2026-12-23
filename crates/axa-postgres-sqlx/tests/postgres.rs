@@ -491,6 +491,35 @@ async fn fresh_for_background() -> PgPool {
     pool
 }
 
+const SLOW: Background = Background {
+    name: "slow",
+    statements: &["SELECT pg_sleep(1)"],
+};
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_background_migration_outlasts_the_statement_timeout() {
+    fresh_for_background().await;
+    let url = std::env::var("AXA_TEST_DB_URL").expect("AXA_TEST_DB_URL");
+    let limited = connect(&PoolConfig {
+        statement_timeout_ms: 200,
+        ..PoolConfig::new(url)
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        run_background(&limited, &[SLOW]).await.unwrap(),
+        Some(vec!["slow".to_string()])
+    );
+    // The pool's own connections keep the limit.
+    assert!(
+        sqlx::query("SELECT pg_sleep(1)")
+            .execute(&limited)
+            .await
+            .is_err()
+    );
+}
+
 #[tokio::test]
 #[ignore = "needs AXA_TEST_DB_URL"]
 async fn background_migrations_run_outside_a_transaction_once_each() {

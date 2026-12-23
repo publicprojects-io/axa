@@ -318,8 +318,9 @@ impl Queue {
     /// Fails when the arguments cannot be encoded.
     ///
     /// Fails, with the cause in the message, when the name is empty, over 200
-    /// characters, or used twice, or the pattern does not parse or names no time to
-    /// come: mistakes in code, found at boot.
+    /// characters, or used twice, or the pattern does not parse or can never
+    /// match: mistakes in code, found at boot. One whose last time is over has ended, and
+    /// logs a warning.
     pub fn cron<A, W>(&mut self, name: &str, pattern: &str, args: &A) -> Result<()>
     where
         A: Serialize + DeserializeOwned + Send + Sync + 'static,

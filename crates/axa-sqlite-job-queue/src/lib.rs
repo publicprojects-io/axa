@@ -219,7 +219,7 @@ pub enum Error {
     NotATenant,
     /// A schedule is a mistake in code, found at boot: a name that is empty, over 200
     /// characters, or used twice, an interval under a second, or a cron pattern that does
-    /// not parse or names no time to come.
+    /// not parse or can never match.
     Schedule(String),
     /// A figure was too large to compute: a count, or a time that does not fit.
     Overflow(&'static str),
@@ -458,6 +458,14 @@ const RETRY: &str = concat!(
     ", run_at = ",
     now!(),
     " + ?2 WHERE id = ?3 AND attempts = ?4 AND status = 'running'"
+);
+/// A run claimed as its process was told to stop, and never started. It had no try, so
+/// it gets one more, and keeps its `attempts`, which tells this claim from a later one.
+const RETURN: &str = concat!(
+    "UPDATE axa_queue SET status = 'queued', started_at = NULL, updated_at = ",
+    now!(),
+    ", max_attempts = COALESCE(max_attempts, ?1) + 1
+    WHERE id = ?2 AND attempts = ?3 AND status = 'running'"
 );
 /// A job lost with its worker may have done part of its work, so it waits for a person,
 /// unless it was queued as safe to repeat.
@@ -733,6 +741,10 @@ pub const MAX_REASON_CHARS: usize = 200;
 /// The shortest gap between heartbeats, so a zero setting cannot spin.
 const MIN_HEARTBEAT: Duration = Duration::from_millis(20);
 
+/// The least time one try at writing a job's result may take. A heartbeat shorter than
+/// this, as a test has, must not cut every try short.
+const RESULT_TRY: Duration = Duration::from_secs(5);
+
 /// The longest wait between attempts.
 const MAX_BACKOFF: Duration = Duration::from_hours(1);
 
@@ -865,8 +877,14 @@ pub fn retry_wait(base: Duration, attempts: i32, chosen: Option<Duration>) -> Op
     }
 }
 
-/// Cut `text` to at most [`MAX_ERROR`] bytes, on a character boundary.
-fn cut(mut text: String) -> String {
+/// Cut `text` to at most [`MAX_ERROR`] bytes, on a character boundary, with U+FFFD in
+/// place of each NUL, which a Postgres text column refuses.
+fn cut(text: String) -> String {
+    let mut text = if text.contains('\0') {
+        text.replace('\0', "\u{FFFD}")
+    } else {
+        text
+    };
     if text.len() > MAX_ERROR {
         let end = text.floor_char_boundary(MAX_ERROR);
         text.truncate(end);
@@ -1084,19 +1102,7 @@ pub fn is_tenant_id(id: &str) -> bool {
 /// tenant id, and with [`Error::NotACode`] for a key that is not a code, before
 /// anything is written.
 pub async fn enqueue_on<'e, E: SqliteExecutor<'e>>(executor: E, job: &NewJob) -> Result<Uuid> {
-    if job
-        .tenant
-        .as_deref()
-        .is_some_and(|tenant| !is_tenant_id(tenant))
-    {
-        return Err(Error::NotATenant);
-    }
-    if let Some(key) = job.unique_key.as_deref() {
-        check_code(key, "unique key")?;
-    }
-    if job.max_attempts.is_some_and(|attempts| attempts < 1_i32) {
-        return Err(Error::OutOfRange("max_attempts"));
-    }
+    check_job(job)?;
     let id = Uuid::new_v4();
     let (at, delay) = match job.when {
         When::Now => (None, 0),
@@ -1141,6 +1147,24 @@ pub async fn enqueue_all_on(
         ids.push(enqueue_on(&mut *connection, job).await?);
     }
     Ok(ids)
+}
+
+/// Refuse a job that the table would not take.
+fn check_job(job: &NewJob) -> Result<()> {
+    if job
+        .tenant
+        .as_deref()
+        .is_some_and(|tenant| !is_tenant_id(tenant))
+    {
+        return Err(Error::NotATenant);
+    }
+    if let Some(key) = job.unique_key.as_deref() {
+        check_code(key, "unique key")?;
+    }
+    if job.max_attempts.is_some_and(|attempts| attempts < 1_i32) {
+        return Err(Error::OutOfRange("max_attempts"));
+    }
+    Ok(())
 }
 
 /// Refuse who or why for a person's act unless it is a code.
@@ -1432,6 +1456,12 @@ fn next_after(cron: &croner::Cron, now: Timestamp) -> Result<Option<Timestamp>> 
     }
 }
 
+/// Whether a cron pattern named any time up to `now`, so that one with none to come has
+/// ended, and is not one that can never match.
+fn matched_before(cron: &croner::Cron, now: Timestamp) -> bool {
+    cron.find_previous_occurrence(&InUtc(now), true).is_ok()
+}
+
 /// An instant as `croner` reads it, on a wall clock in UTC, which has no daylight
 /// saving, so every wall clock time is one instant. `croner`'s own `jiff` support is for
 /// an older `jiff`, so the crate gives it this one time zone itself.
@@ -1516,7 +1546,8 @@ impl Schedule {
     /// # Errors
     ///
     /// [`Error::Schedule`] when the name is empty or over 200 characters, or the
-    /// interval is under a second: these are mistakes in code, found at boot.
+    /// interval is under a second, or the job cannot be queued, as with a unique key that
+    /// is not a code: these are mistakes in code, found at boot.
     pub fn every(name: impl Into<String>, interval: Duration, job: NewJob) -> Result<Self> {
         let name = checked_name(name.into())?;
         if interval < Duration::from_secs(1) {
@@ -1525,13 +1556,10 @@ impl Schedule {
             )));
         }
         Ok(Self {
-            name,
             times: Times::Every(interval),
             first: None,
-            job: NewJob {
-                when: When::Now,
-                ..job
-            },
+            job: scheduled_job(&name, job)?,
+            name,
         })
     }
 
@@ -1544,8 +1572,10 @@ impl Schedule {
     /// # Errors
     ///
     /// [`Error::Schedule`] when the name is empty or over 200 characters, or the
-    /// pattern does not parse or names no time to come: these are mistakes in code,
-    /// found at boot.
+    /// pattern does not parse or can never match, such as the 30th of February, or the job
+    /// cannot be queued: these are mistakes in code, found at boot. A pattern limited to
+    /// years that are over is not one: its schedule has ended, a warning is logged, and it
+    /// queues nothing but a last time still due.
     pub fn cron(name: impl Into<String>, pattern: &str, job: NewJob) -> Result<Self> {
         let name = checked_name(name.into())?;
         if pattern.len() > 255 {
@@ -1558,19 +1588,26 @@ impl Schedule {
                 "the schedule {name} has a bad cron pattern: {error}"
             ))
         })?;
-        if !matches!(next_after(&cron, Timestamp::now()), Ok(Some(_))) {
-            return Err(Error::Schedule(format!(
-                "the cron pattern of the schedule {name} names no time to come"
-            )));
+        let now = Timestamp::now();
+        match next_after(&cron, now) {
+            Ok(Some(_)) => {}
+            Ok(None) if matched_before(&cron, now) => tracing::warn!(
+                schedule = %name,
+                pattern,
+                "cron schedule has ended, as its pattern names no time to come: remove it, or \
+                 change its year if that is a mistake"
+            ),
+            Ok(None) | Err(_) => {
+                return Err(Error::Schedule(format!(
+                    "the cron pattern of the schedule {name} can never match"
+                )));
+            }
         }
         Ok(Self {
-            name,
             times: Times::Cron(Box::new(cron), pattern.to_string()),
             first: None,
-            job: NewJob {
-                when: When::Now,
-                ..job
-            },
+            job: scheduled_job(&name, job)?,
+            name,
         })
     }
 
@@ -1601,6 +1638,20 @@ impl Schedule {
     pub fn name(&self) -> &str {
         &self.name
     }
+}
+
+/// The job a schedule named `name` queues, refused at boot if no tick could queue it, and
+/// with no delay of its own.
+fn scheduled_job(name: &str, job: NewJob) -> Result<NewJob> {
+    check_job(&job).map_err(|error| {
+        Error::Schedule(format!(
+            "the schedule {name} has a job that cannot be queued: {error}"
+        ))
+    })?;
+    Ok(NewJob {
+        when: When::Now,
+        ..job
+    })
 }
 
 /// Refuse a schedule name that is empty or over 200 characters.
@@ -1759,6 +1810,35 @@ struct Claimed {
     tenant: Option<String>,
 }
 
+/// What a run's row is to say, now that the run is over.
+enum Ending {
+    Completed,
+    Failed(String),
+    /// Failed with this text, to be tried again after this wait.
+    Retry(String, Duration),
+    /// Claimed as the process was told to stop, and never started.
+    Returned,
+}
+
+impl Ending {
+    /// Whether `job`, read back after a write that may have been made, says this for the
+    /// run numbered `attempts`. A later run follows only from a queued job, which is what
+    /// `Retry` and `Returned` leave.
+    fn is_on(&self, job: &JobInfo, attempts: i32) -> bool {
+        match self {
+            Self::Completed => job.state == JobState::Completed && job.attempts == attempts,
+            Self::Failed(text) => {
+                job.state == JobState::Failed
+                    && job.attempts == attempts
+                    && job.error.as_deref() == Some(text)
+            }
+            Self::Retry(..) | Self::Returned => {
+                job.attempts > attempts || job.state == JobState::Queued
+            }
+        }
+    }
+}
+
 /// How a run ended.
 enum Outcome {
     /// The job answered, or failed, timed out, or panicked, with this text.
@@ -1795,10 +1875,14 @@ impl Queue {
             .create_if_missing(create_if_missing)
             .journal_mode(SqliteJournalMode::Wal)
             .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .max_connections(loops.checked_add(2).ok_or(Error::Overflow("connections"))?)
-            .connect_with(connect)
-            .await?;
+        let mut pool = SqlitePoolOptions::new()
+            .max_connections(loops.checked_add(2).ok_or(Error::Overflow("connections"))?);
+        if uri.contains(":memory:") || uri.contains("mode=memory") {
+            // The database goes with its last connection, so they are kept, however idle
+            // or old.
+            pool = pool.idle_timeout(None).max_lifetime(None);
+        }
+        let pool = pool.connect_with(connect).await?;
         Self::from_pool(pool, options)
     }
 
@@ -2190,17 +2274,26 @@ impl Queue {
     ///
     /// # Errors
     ///
-    /// Fails on a database error, which leaves that schedule due for the next tick.
+    /// The first error met, once every schedule has had its turn, so that one that fails
+    /// holds up no other. It stays due for the next tick.
     pub async fn tick_schedules(&self) -> Result<usize> {
         let mut queued: usize = 0;
+        let mut failed = None;
         for schedule in &self.schedules {
-            if self.tick(schedule).await? {
-                queued = queued
-                    .checked_add(1)
-                    .ok_or(Error::Overflow("schedules queued"))?;
+            match self.tick(schedule).await {
+                Ok(true) => {
+                    queued = queued
+                        .checked_add(1)
+                        .ok_or(Error::Overflow("schedules queued"))?;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::error!(schedule = %schedule.name, %error, "could not tick a schedule");
+                    failed.get_or_insert(error);
+                }
             }
         }
-        Ok(queued)
+        failed.map_or(Ok(queued), Err)
     }
 
     fn needs_schedule_sync(&self, name: &str) -> bool {
@@ -2530,6 +2623,9 @@ impl Queue {
                 Ok(_) => return,
                 Err(error) => {
                     tracing::error!(id = %claim.id, %error, "could not mark a lost job for review");
+                    if matches!(error, sqlx::Error::PoolClosed) {
+                        return;
+                    }
                     tokio::time::sleep(every).await;
                 }
             }
@@ -2585,13 +2681,92 @@ impl Queue {
         }))
     }
 
-    /// Claim and run one job, returning whether there was one. A job's own
-    /// failure is recorded on its row, not returned.
+    /// Write how a run ended, trying until the database answers, as a result lost here
+    /// would leave a finished job to be taken for a crash. Each try is also a sign of
+    /// life, as it can land only where a heartbeat could. Answers whether the row says
+    /// it: `false` when the claim had been taken.
     ///
     /// # Errors
     ///
-    /// Fails on a database error.
+    /// Fails only when the pool is closed, as no try could then succeed.
+    async fn record(&self, claim: &Claimed, ending: &Ending) -> Result<bool> {
+        let every = self.options.heartbeat_interval;
+        let mut wait = MIN_HEARTBEAT;
+        // Once a try has failed, it may still have been written.
+        let mut unsure = false;
+        loop {
+            match tokio::time::timeout(
+                every.max(RESULT_TRY),
+                self.write_ending(claim, ending, unsure),
+            )
+            .await
+            {
+                Ok(Ok(written)) => return Ok(written),
+                Ok(Err(Error::Database(sqlx::Error::PoolClosed))) => {
+                    return Err(sqlx::Error::PoolClosed.into());
+                }
+                Ok(Err(error)) => {
+                    tracing::error!(id = %claim.id, %error, "could not write a job's result, will try again");
+                }
+                Err(_) => {
+                    tracing::error!(id = %claim.id, "writing a job's result did not answer in time, will try again");
+                }
+            }
+            unsure = true;
+            tokio::time::sleep(wait).await;
+            wait = wait.checked_mul(2).map_or(every, |wait| wait.min(every));
+        }
+    }
+
+    /// One try at [`Queue::record`]. A row that is no longer this claim's is read back
+    /// when an earlier try is `unsure`, as that try may be what changed it.
+    async fn write_ending(&self, claim: &Claimed, ending: &Ending, unsure: bool) -> Result<bool> {
+        let finish = |status: &'static str, error: Option<String>| {
+            sqlx::query(FINISH)
+                .bind(status)
+                .bind(error)
+                .bind(claim.id)
+                .bind(claim.attempts)
+        };
+        let query = match ending {
+            Ending::Completed => finish("completed", None),
+            Ending::Failed(error) => finish("failed", Some(error.clone())),
+            Ending::Retry(error, wait) => sqlx::query(RETRY)
+                .bind(error)
+                .bind(micros(*wait))
+                .bind(claim.id)
+                .bind(claim.attempts),
+            Ending::Returned => sqlx::query(RETURN)
+                .bind(claim.limit)
+                .bind(claim.id)
+                .bind(claim.attempts),
+        };
+        if query.execute(&self.pool).await?.rows_affected() == 1 {
+            return Ok(true);
+        }
+        if !unsure {
+            return Ok(false);
+        }
+        // A row that is gone was swept, which only a finished one is.
+        Ok(self
+            .job(claim.id)
+            .await?
+            .is_none_or(|job| ending.is_on(&job, claim.attempts)))
+    }
+
+    /// Claim and run one job, returning whether there was one. A job's own
+    /// failure is recorded on its row, not returned. A result the database does not take
+    /// is tried again until it does, so this can wait as long as the database is away.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a database error while claiming, or when the pool is closed.
     pub async fn run_one(&self) -> Result<bool> {
+        self.round(None).await
+    }
+
+    /// [`Queue::run_one`], which starts no job once `shutdown` says to stop.
+    async fn round(&self, shutdown: Option<&watch::Receiver<bool>>) -> Result<bool> {
         let (names, mut places) = self.claimable();
         if names.is_empty() {
             return Ok(false);
@@ -2602,6 +2777,12 @@ impl Queue {
         // Keep only the place this job takes.
         let _place = places.remove(&job.name);
         drop(places);
+        // The stop may have come while the claim waited for the database.
+        if shutdown.is_some_and(stopping) {
+            tracing::info!(job = %job.name, id = %job.id, "job given back, the process is stopping");
+            self.record(&job, &Ending::Returned).await?;
+            return Ok(false);
+        }
         let outcome = match self.handlers.get(&job.name) {
             Some(handler) => {
                 let run = handler(job.tenant.clone(), job.args.clone());
@@ -2612,45 +2793,25 @@ impl Queue {
                 .into())),
         };
         let (id, name, attempts) = (job.id, job.name.as_str(), job.attempts);
-        let finished = match outcome {
+        let ending = match outcome {
             Outcome::Lost(reason) => {
                 tracing::error!(job = %name, %id, attempts, %reason, "job stopped, it lost its claim");
                 self.mark_lost(&job, &reason).await;
                 return Ok(true);
             }
-            Outcome::Done(Ok(())) => {
-                sqlx::query(FINISH)
-                    .bind("completed")
-                    .bind(None::<String>)
-                    .bind(id)
-                    .bind(attempts)
-                    .execute(&self.pool)
-                    .await?
-            }
+            Outcome::Done(Ok(())) => Ending::Completed,
             Outcome::Done(Err(error)) if attempts < job.limit => {
                 tracing::warn!(job = %name, %id, attempts, %error, "job failed, will retry");
                 let wait = retry_wait(self.options.retry_backoff, attempts, error.retry_in)
                     .ok_or(Error::Overflow("retry wait"))?;
-                sqlx::query(RETRY)
-                    .bind(cut(error.text))
-                    .bind(micros(wait))
-                    .bind(id)
-                    .bind(attempts)
-                    .execute(&self.pool)
-                    .await?
+                Ending::Retry(cut(error.text), wait)
             }
             Outcome::Done(Err(error)) => {
                 tracing::error!(job = %name, %id, attempts, %error, "job failed");
-                sqlx::query(FINISH)
-                    .bind("failed")
-                    .bind(cut(error.text))
-                    .bind(id)
-                    .bind(attempts)
-                    .execute(&self.pool)
-                    .await?
+                Ending::Failed(cut(error.text))
             }
         };
-        if finished.rows_affected() == 0 {
+        if !self.record(&job, &ending).await? {
             // It ran to its end, but its claim had been taken, so the job may be
             // running again elsewhere.
             tracing::error!(job = %name, %id, "job finished after losing its claim");
@@ -2690,9 +2851,9 @@ impl Queue {
                 move || {
                     let queue = queue.clone();
                     async move {
-                        if let Err(error) = queue.tick_schedules().await {
-                            tracing::error!(%error, "could not queue scheduled jobs");
-                        }
+                        // Each failure is logged with its schedule's name, and the next
+                        // tick tries again.
+                        let _ = queue.tick_schedules().await;
                     }
                 },
             ))));
@@ -2702,7 +2863,7 @@ impl Queue {
             let mut shutdown = shutdown.clone();
             loops.push(AbortOnDrop(tokio::spawn(async move {
                 while !stopping(&shutdown) {
-                    let worked = queue.run_one().await.unwrap_or_else(|error| {
+                    let worked = queue.round(Some(&shutdown)).await.unwrap_or_else(|error| {
                         tracing::error!(%error, "job queue error");
                         false
                     });
@@ -3006,6 +3167,61 @@ mod tests {
     }
 
     #[test]
+    fn a_schedule_whose_job_cannot_be_queued_is_refused_at_boot() {
+        let job = || NewJob::new("X", serde_json::Value::Null);
+        for bad in [
+            job().unique("two\nlines"),
+            job().tenant("Not A Tenant"),
+            job().max_attempts(Some(0_i32)),
+        ] {
+            for schedule in [
+                Schedule::every("s", Duration::from_secs(60), bad.clone()),
+                Schedule::cron("s", "0 2 * * *", bad.clone()),
+            ] {
+                assert!(
+                    matches!(schedule, Err(Error::Schedule(text)) if text.contains("cannot be queued"))
+                );
+            }
+        }
+        assert!(Schedule::every("s", Duration::from_secs(60), job().unique("k")).is_ok());
+    }
+
+    #[test]
+    fn a_row_read_back_says_whether_a_result_was_written() {
+        let at = Timestamp::UNIX_EPOCH;
+        let row = |state, attempts: i32, error: Option<&str>| JobInfo {
+            id: Uuid::nil(),
+            name: "X".to_string(),
+            state,
+            attempts,
+            max_attempts: None,
+            priority: 0,
+            error: error.map(str::to_string),
+            timeout: None,
+            tenant: None,
+            unique_key: None,
+            run_at: at,
+            started_at: None,
+            created_at: at,
+            updated_at: at,
+        };
+        let failed = Ending::Failed("no".to_string());
+        let retry = Ending::Retry("no".to_string(), Duration::ZERO);
+        assert!(Ending::Completed.is_on(&row(JobState::Completed, 2_i32, None), 2));
+        assert!(!Ending::Completed.is_on(&row(JobState::Completed, 3_i32, None), 2));
+        assert!(!Ending::Completed.is_on(&row(JobState::Queued, 2_i32, None), 2));
+        assert!(failed.is_on(&row(JobState::Failed, 2_i32, Some("no")), 2));
+        // Stale recovery failed it, or a later run did.
+        assert!(!failed.is_on(&row(JobState::Failed, 2_i32, Some("abandoned")), 2));
+        assert!(!failed.is_on(&row(JobState::Failed, 3_i32, Some("no")), 2));
+        for ending in [&retry, &Ending::Returned] {
+            assert!(ending.is_on(&row(JobState::Queued, 2_i32, Some("no")), 2));
+            assert!(ending.is_on(&row(JobState::Running, 3_i32, Some("no")), 2));
+            assert!(!ending.is_on(&row(JobState::NeedsReview, 2_i32, None), 2));
+        }
+    }
+
+    #[test]
     fn a_bad_cron_pattern_is_refused_at_boot() {
         let error = Schedule::cron(
             "bad",
@@ -3267,19 +3483,26 @@ mod tests {
     }
 
     #[test]
-    fn a_cron_pattern_that_names_no_time_to_come_is_refused_at_boot() {
-        // The 30th of February.
-        let error = Schedule::cron(
-            "never",
-            "0 0 30 2 *",
-            NewJob::new("J", serde_json::Value::Null),
-        )
-        .unwrap_err();
-        assert!(matches!(&error, Error::Schedule(_)), "{error:?}");
-        assert!(
-            error.to_string().contains("names no time to come"),
-            "{error}"
-        );
+    fn a_cron_pattern_that_can_never_match_is_refused_at_boot() {
+        // The 30th of February, and the 29th in a year with none, over and to come.
+        for pattern in ["0 0 30 2 *", "0 0 0 29 2 * 2023", "0 0 0 29 2 * 2027"] {
+            let job = NewJob::new("J", serde_json::Value::Null);
+            let error = Schedule::cron("never", pattern, job).unwrap_err();
+            assert!(matches!(&error, Error::Schedule(_)), "{error:?}");
+            assert!(error.to_string().contains("can never match"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_cron_pattern_that_has_run_out_is_taken_at_boot() {
+        for pattern in [
+            "0 0 9 1 4 * 2025",
+            "0 0 9 1 4 * 2020-2024",
+            "0 0 0 29 2 * 2024",
+        ] {
+            let job = NewJob::new("J", serde_json::Value::Null);
+            assert!(Schedule::cron("over", pattern, job).is_ok(), "{pattern}");
+        }
     }
 
     #[test]

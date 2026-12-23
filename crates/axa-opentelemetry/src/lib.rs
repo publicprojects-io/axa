@@ -104,6 +104,13 @@ const TRACEPARENT: HeaderName = HeaderName::from_static("traceparent");
 /// The route of a request that matched none.
 const UNMATCHED: &str = "unmatched";
 
+/// The bounds of the duration histogram, in seconds, that the HTTP semantic conventions
+/// give. The SDK's own are for milliseconds, and would put every request under five
+/// seconds in one bucket.
+const DURATION_BOUNDARIES: [f64; 14] = [
+    0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0,
+];
+
 /// Why telemetry could not start.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -320,6 +327,7 @@ impl Telemetry {
                 .f64_histogram("http.server.request.duration")
                 .with_description("Duration of inbound HTTP requests.")
                 .with_unit("s")
+                .with_boundaries(DURATION_BOUNDARIES.to_vec())
                 .build(),
         }
     }
