@@ -1,8 +1,8 @@
 //! The standard middleware stack.
 //!
-//! From the outside in: cross-site guard, request id, tracing, client address,
-//! security headers, CORS, timeout, `304`s, compression, refusal shaping,
-//! body limit, panic catching. A panic is caught last in, so that its answer
+//! From the outside in: request id, client address, tracing, security headers, CORS,
+//! cross-site guard, timeout, `304`s, compression, refusal shaping, body limit, panic
+//! catching. A panic is caught last in, so that its answer
 //! gets everything any other answer gets.
 
 use std::{

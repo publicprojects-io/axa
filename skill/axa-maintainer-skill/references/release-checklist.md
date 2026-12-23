@@ -106,8 +106,8 @@ partial publish is a normal state to recover from:
 git -c gpg.ssh.allowedSignersFile=.github/allowed_signers tag -v vX.Y.Z
 ```
 
-- The pushed tag starts `.github/workflows/release.yml`, which attaches the bill of
-  materials from `bin/sbom` to a GitHub release of that name. Check that it ran.
+- Once every crate is published, `.github/workflows/publish.yml` makes a GitHub release
+  of that name with the bill of materials from `bin/sbom`. Check that it ran.
 - Build a fresh project against the published crates, with `axa = "=X.Y.Z"` and the
   features you changed, and run `cargo check`.
 - Start a new `## [Unreleased]` section in `CHANGELOG.md`.

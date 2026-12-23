@@ -1,8 +1,6 @@
-# Compiled binary
+# Compiled binary. Cargo.lock is committed, not listed here: CI audits, tests, and
+# releases the versions it names.
 /target/
-
-# Cargo artifacts
-**/Cargo.lock
 
 # IDE
 .idea/

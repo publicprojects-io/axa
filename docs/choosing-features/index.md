@@ -220,21 +220,21 @@ described publicly does not mount them
 
 ```toml
 [dependencies]
-axa = { version = "0.28.0", features = ["postgres-sqlx"] }
+axa = { version = "0.28.1", features = ["postgres-sqlx"] }
 ```
 
 ### REST API with Postgres + Auth + Observability
 
 ```toml
 [dependencies]
-axa = { version = "0.28.0", features = ["postgres-seaorm", "paseto", "tracing", "opentelemetry", "prometheus"] }
+axa = { version = "0.28.1", features = ["postgres-seaorm", "paseto", "tracing", "opentelemetry", "prometheus"] }
 ```
 
 ### Background Jobs with Postgres
 
 ```toml
 [dependencies]
-axa = { version = "0.28.0", features = ["postgres-sqlx", "queue"] }
+axa = { version = "0.28.1", features = ["postgres-sqlx", "queue"] }
 ```
 
 ### Full-featured Service
@@ -242,7 +242,7 @@ axa = { version = "0.28.0", features = ["postgres-sqlx", "queue"] }
 ```toml
 [dependencies]
 axa = { 
-  version = "0.28.0", 
+  version = "0.28.1", 
   features = [
     "postgres-seaorm",
     "queue",

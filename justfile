@@ -38,6 +38,50 @@ test-db *SUITES:
       AXA_TEST_MSSQL_URL='server=tcp:localhost,1434;user=sa;password=Axa_test_2026x;database=axa_test;TrustServerCertificate=true' \
       bin/test-ignored {{SUITES}}
 
+# The same tests as `make test-fast`, with cargo-nextest
+test-fast:
+    make test-fast
+
+# Run the ignored tests against running servers; optionally pass one suite name
+test-ignored SUITE="all":
+    make test-ignored SUITE={{SUITE}}
+
+# Make the `axa_test` database in each server `just up` starts
+test-databases:
+    make test-databases
+
+# Compare each crate's public API with its last release
+semver:
+    make semver
+
+# Mutation testing of one crate, such as `just mutants axa-webhooks`
+mutants CRATE:
+    make mutants CRATE={{CRATE}}
+
+# Mutation testing of the lines this branch changed
+mutants-diff:
+    make mutants-diff
+
+# Test coverage, into docs/coverage
+coverage:
+    make coverage
+
+# Check the minimum supported Rust version and the one after it
+ci-minimum-supported-rust-version:
+    make ci-minimum-supported-rust-version
+
+# Write a bill of materials
+sbom:
+    make sbom
+
+# Compile every Rust listing in docs/ and help/
+docs-listings:
+    make docs-listings
+
+# Fuzz each target
+fuzz:
+    make fuzz
+
 # Generate documentation
 doc:
     cargo doc --workspace --no-deps --all-features

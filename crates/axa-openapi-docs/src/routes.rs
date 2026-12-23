@@ -53,8 +53,11 @@ impl Drift {
     }
 }
 
-/// Keys of an `OpenAPI` path item that are not operations.
-const NOT_OPERATIONS: [&str; 5] = ["description", "parameters", "servers", "summary", "$ref"];
+/// Keys of an `OpenAPI` path item that are operations. Every other key, such as
+/// `summary` or an `x-` extension, describes the path.
+const OPERATIONS: [&str; 9] = [
+    "delete", "get", "head", "options", "patch", "post", "put", "query", "trace",
+];
 
 type Operations = BTreeMap<String, BTreeSet<String>>;
 
@@ -87,7 +90,7 @@ pub fn drift(routes: &[(String, String)], document: &Value, not_documented: &[&s
         let methods = item.as_object().into_iter().flatten().map(|(key, _)| key);
         documented.entry(shape(path)).or_default().extend(
             methods
-                .filter(|key| !NOT_OPERATIONS.contains(&key.as_str()))
+                .filter(|key| OPERATIONS.contains(&key.as_str()))
                 .cloned(),
         );
     }
@@ -221,6 +224,16 @@ mod tests {
         let document =
             json!({ "paths": { "/a": { "summary": "A", "parameters": [], "get": {} } } });
         assert!(drift(&route("/a", &["GET"]), &document, &[]).is_empty());
+        let extended = json!({ "paths": { "/a": {
+            "x-owner": "team", "additionalOperations": {}, "get": {}
+        } } });
+        assert!(drift(&route("/a", &["GET"]), &extended, &[]).is_empty());
+        // Every method a document can name is still compared.
+        for method in OPERATIONS {
+            let document = json!({ "paths": { "/a": { method: {} } } });
+            let found = drift(&[], &document, &[]);
+            assert_eq!(found.unmounted, [format!("{method} /a")]);
+        }
     }
 
     #[test]

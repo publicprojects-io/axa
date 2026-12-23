@@ -5,8 +5,23 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.28.1] - 2026-12-23
+
 Fixes for findings of the [22 December audit](docs/audits/2026-12-22.md), named by their
-numbers there.
+numbers there. A service upgrades by changing the version, or with `cargo update`.
+
+Two things that started before are now refused at boot: `--environment development` or
+`test` where `APP_ENV` names a deployment (A19), and a Tera glob that matches no template
+(A30).
+
+This covers `axa` 0.28.1, `axa-mail` 0.1.8, `axa-mssql` 0.2.1, `axa-mysql-job-queue`
+0.6.2, `axa-mysql-toasty` 0.4.2, `axa-openapi-docs` 0.1.5, `axa-opentelemetry` 0.1.4,
+`axa-postgres-diesel` 0.4.4, `axa-postgres-job-queue` 0.7.4, `axa-postgres-sqlx` 0.2.4,
+`axa-prometheus-metrics` 0.1.5, `axa-redis-cache` 0.3.5, `axa-request-rate-limit` 0.3.9,
+`axa-sqlite-job-queue` 0.4.1, `axa-sqlite-seaorm` 0.1.2, `axa-sqlite-sqlx` 0.1.2,
+`axa-storage-with-apache-arrow-and-aws` 0.1.5, `axa-tera-templates` 0.2.4,
+`axa-transactional-outbox` 0.5.4, `axa-webhooks` 0.1.6, and `axa-test` 0.19.1. Every other
+crate keeps its published version.
 
 ### Fixed
 
@@ -54,9 +69,35 @@ numbers there.
   passed wrongly. Captured lines have a `spans` list (TST-8).
 - **The background jobs guide and the skill said a `RetryAfter` delay is held in range (A20).**
   It is refused.
+- **`axa`: a worker held back by a migrations check that keeps timing out says so (A24)**, once,
+  as `migrations_check_timed_out`. It logged nothing (HLT-13).
+- **`axa`: an `X-Forwarded-For` entry with a port is read (A28)**, as `203.0.113.9:51234` or
+  `[2001:db8::1]:51234`. Every client behind a proxy that writes one shared the proxy's
+  address, and so its rate limit (CLT-2).
+- **`axa-redis-cache`: a very large TTL is stored (A31)**, for the longest Redis takes. It was
+  accepted, and then every write failed (RDS-1).
+- **`axa-openapi-docs`: `drift` does not report an `x-` extension as a route (A32)** (OAP-7).
+- **`axa-storage-with-apache-arrow-and-aws`: local storage syncs a file to the disk before it
+  takes the object's name (A37)**, so a power cut cannot leave an empty object. A `put` waits
+  for the disk (STO-3).
+- **`axa-webhooks`: the error for an id says that it may not hold a `.`** (WHK-1).
+- **The service template's CI and dev container work (A22).** Its release job may write the
+  release, its actions are pinned to a commit, `Cargo.lock` is committed and held to, and the
+  dev container has an image that exists. A service made from the template should copy
+  `.github/`, `.devcontainer/`, and `.gitignore` again. Axa's own dev container builds too.
+- CI: a step that reads a list of features fails when the list is empty (A38), `axa-mssql`'s
+  dependencies are checked for another TLS stack (MSS-1), and `zizmor` checks the service
+  template's workflow.
+- A GitHub release is made only once every crate is on crates.io (A39).
+- `just` has the recipes the maintainer skill says it has (A40).
 
 ### Changed
 
+- **`axa-tera-templates`: `Templates::from_glob` refuses a glob that matches no file (A30)**, as
+  it does when the directory is missing, where every page then failed to render (TRA-6).
+- Dependencies: the lockfile is updated within the two-day publish age, including `tokio`
+  1.55.0, `mssql` 4.1.0, `object_store` 0.14.3, and `croner` 5.1.0. `humantime` is gone, and
+  with it the exception for RUSTSEC-2026-0542.
 - **`axa`: `--environment development` or `test` is refused where `APP_ENV` names a deployment
   (A19)**, such as `production` or `staging`, for `start`, `db`, `task`, and `check`. The flag
   turned off production's rules, such as TLS to the database. The message says what

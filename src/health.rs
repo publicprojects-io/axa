@@ -220,20 +220,26 @@ impl Checks {
         let Some(check) = &self.migrations else {
             return;
         };
-        let mut told = false;
+        // Each kind of trouble is logged once: a check that only ever times out would
+        // otherwise hold the workers back without a word.
+        let (mut told_pending, mut told_panicked, mut told_slow) = (false, false, false);
         loop {
             // Call and await the caller's check in a task of its own, as `round()` does,
             // so a panic in either cannot kill `server::run_once_migrated`.
             let (run, limit) = (check.run.clone(), self.time_limit);
             match tokio::spawn(async move { timeout(limit, run()).await }).await {
                 Ok(Ok(Ok(()))) => return,
-                Ok(Ok(Err(error))) if !told => {
+                Ok(Ok(Err(error))) if !told_pending => {
                     tracing::info!(%error, "waiting_for_migrations");
-                    told = true;
+                    told_pending = true;
                 }
-                Err(error) if !told => {
+                Err(error) if !told_panicked => {
                     tracing::error!(%error, "migrations_check_panicked");
-                    told = true;
+                    told_panicked = true;
+                }
+                Ok(Err(_)) if !told_slow => {
+                    tracing::warn!(limit = ?limit, "migrations_check_timed_out");
+                    told_slow = true;
                 }
                 _ => {}
             }

@@ -48,6 +48,16 @@ const MINUTE: Duration = Duration::from_mins(1);
 
 #[tokio::test]
 #[ignore = "needs AXA_TEST_REDIS_URL"]
+async fn a_huge_ttl_is_stored() {
+    let cache = cache("huge-ttl", Duration::MAX).await;
+    cache.set("a", &item()).await.unwrap();
+    assert_eq!(cache.get("a").await.unwrap(), Some(item()));
+    // It would stay for ever otherwise.
+    assert!(cache.delete("a").await.unwrap());
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_REDIS_URL"]
 async fn values_round_trip() {
     let cache = cache("round-trip", MINUTE).await;
     cache.ping().await.unwrap();

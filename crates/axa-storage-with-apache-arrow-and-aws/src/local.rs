@@ -148,7 +148,11 @@ impl Root {
             };
             let written = {
                 let mut file = File::from(fd);
-                file.write_all(&bytes).map_err(failed)
+                // On the disk before the rename, or a power cut could leave the object's
+                // name on an empty file, with the old object gone.
+                file.write_all(&bytes)
+                    .and_then(|()| file.sync_all())
+                    .map_err(failed)
             }
             .and_then(|()| rustix::fs::renameat(&dir, &staged, &dir, name).map_err(failed));
             if written.is_err() {

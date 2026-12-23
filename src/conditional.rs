@@ -404,8 +404,8 @@ fn should_tag(response: &Response) -> bool {
 /// - It is empty, or over [`MAX_BODY`], or a stream of no known size.
 /// - It is already encoded, because then this layer is outside compression.
 ///
-/// `HEAD` gets no generated tag, because Axum has dropped the body before this sees it.
-/// RFC 9110 lets a `HEAD` leave out what only the body can tell.
+/// `HEAD` gets no generated tag: only a `GET` is hashed. RFC 9110 lets a `HEAD` leave out
+/// what only the body can tell.
 ///
 /// A body with a timestamp or a request id in it gets a new tag each time. That gains
 /// nothing, as a caller never matches, and harms nothing, as a caller gets the whole

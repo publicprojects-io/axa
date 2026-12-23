@@ -1,35 +1,8 @@
-# Dev container Containerfile for Axa development
-# Based on the official Rust image
+# Dev container for Axa development: Rust, Git, and a `vscode` user, from the Dev
+# Containers project. rustup installs the toolchain rust-toolchain.toml names on first use.
+FROM mcr.microsoft.com/devcontainers/rust:2-1-trixie@sha256:b7d424781c0e8b5b2897f0c57cb69a15675cc2bbd260be24dce6e0672914830e
 
-FROM rust:1.98-slim
-
-# Install common dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    git \
-    curl \
-    build-essential \
-    cmake \
-    libssl-dev \
-    pkg-config \
+# cmake builds AWS-LC, for TLS.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cmake pkg-config pre-commit ripgrep \
     && rm -rf /var/lib/apt/lists/*
-
-# Install cargo tools
-RUN cargo install \
-    cargo-audit \
-    cargo-deny \
-    pre-commit-hook
-
-# Create workspace directory
-RUN mkdir -p /workspace
-WORKDIR /workspace
-
-# Install pre-commit
-RUN pip install pre-commit
-
-# Set up pre-commit hooks
-COPY .pre-commit-config.yaml /workspace/
-RUN cd /workspace && pre-commit install --install-hooks
-
-# Verify installation
-RUN cargo --version
-RUN rustc --version

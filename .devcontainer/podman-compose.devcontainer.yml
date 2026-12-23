@@ -1,18 +1,15 @@
-version: '3.8'
-
-# Development container override for VS Code Dev Containers
-# This file extends podman-compose.yml to add the application service
+# The development container, beside the servers in ../podman-compose.yml.
+# Paths here are relative to that first file's directory, the repository's root.
 
 services:
   app:
     build:
-      context: .
-      dockerfile: .devcontainer/Containerfile
+      context: .devcontainer
+      dockerfile: Containerfile
     container_name: axa-dev
     volumes:
-      - ..:/workspace:cached
-      - cargo-cache:/usr/local/cargo/registry
-      - target-cache:/workspace/target
+      - .:/workspace:cached
+    working_dir: /workspace
     command: sleep infinity
     depends_on:
       postgres:
@@ -22,14 +19,10 @@ services:
       redis:
         condition: service_healthy
     environment:
-      - APP_ENV=development
-      - DB_URL=postgres://axa:axa@postgres:5432/axa_development
-      - AXA_TEST_DB_URL=postgres://axa:axa@postgres:5432/axa_test
-      - AXA_TEST_MYSQL_URL=mysql://axa:axa@mysql:3306/axa_test
-      - AXA_TEST_REDIS_URL=redis://redis:6379
-    networks:
-      - default
-
-volumes:
-  cargo-cache:
-  target-cache:
+      APP_ENV: development
+      # Apart from the host's own `target`, which another system's builds fill.
+      CARGO_TARGET_DIR: /home/vscode/target
+      DB_URL: postgres://axa:axa@postgres:5432/axa_development
+      AXA_TEST_DB_URL: postgres://axa:axa@postgres:5432/axa_test
+      AXA_TEST_MYSQL_URL: mysql://axa:axa@mysql:3306/axa_test
+      AXA_TEST_REDIS_URL: redis://redis:6379

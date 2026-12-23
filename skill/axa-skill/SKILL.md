@@ -323,7 +323,7 @@ every environment.
 - From 0.4.1, `cli::parse` refuses them before the service runs
   anything, unless the process is in development or test and `AXA_DESTROY_DATA=true`
   is set. `--environment` cannot lift this. `Cli::parse` refuses them too.
-- After 0.28.0, `--environment development` or `test` is refused where `APP_ENV` names a
+- From 0.28.1, `--environment development` or `test` is refused where `APP_ENV` names a
   deployment, for every command but `health`. Set `APP_ENV` instead.
 - Mark a task that loads fixtures with `Task::development_only`, so it cannot run in
   production.
