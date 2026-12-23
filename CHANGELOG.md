@@ -5,8 +5,15 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-A security release: a service using sessions, the shared rate limit, the outbox, or
-Keycloak should take it. It changes one public type, `axa_web_session::layer`'s return.
+## [0.28.0] - 2026-12-23
+
+This is a security release, and every service should take it. It covers `axa` 0.28.0,
+`axa-web-session` 0.4.0, `axa-http-client` 0.2.5, `axa-keycloak-auth` 0.5.7,
+`axa-mail` 0.1.7, `axa-paseto-auth` 0.8.1, `axa-redis-cache` 0.3.4,
+`axa-request-rate-limit` 0.3.8, `axa-storage-with-apache-arrow-and-aws` 0.1.4,
+`axa-transactional-outbox` 0.5.3, and `axa-test` 0.19.0. Every other crate keeps its
+published version. One public type changed, what `axa_web_session::layer` returns:
+[Upgrading to Axa 0.28](help/upgrading-to-0.28/index.md) says what to do.
 
 ### Security
 

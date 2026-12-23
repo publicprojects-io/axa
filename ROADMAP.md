@@ -5,11 +5,17 @@ This document outlines the planned development path for axa. See
 
 ---
 
-## Current Version: 0.27.1
+## Current Version: 0.28.0
 
 ---
 
 ## Recently Completed
+
+### Version 0.28.0
+- Security release: the findings of the 22 December audit, in `axa` and nine subcrates.
+  The changelog lists them. `axa-web-session` 0.4.0 changes the type `layer` returns, and
+  signs out on every replica (`SES-14`, `SES-15`)
+- `rusty_paseto` 0.10.2, for RUSTSEC-2026-0714
 
 ### Version 0.27.1
 - Refuse mis-shaped `axa_queue_unique` indexes in `axa-mysql-job-queue` (`T-151`, verified
