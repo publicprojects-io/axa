@@ -17,6 +17,11 @@
 //! A refusal is an RFC 9457 problem, and a refused caller is told nothing about why.
 //! The reason goes to the log.
 //!
+//! A [`Guard`] passes the policy no resource. A handler that calls
+//! `evaluate_with_resource` itself, with a rule comparing a resource to `$email`, should
+//! first refuse a caller whose `email` is empty: `authentication_verifier` up to 0.10.0
+//! counts an empty one as equal to an empty resource attribute.
+//!
 //! Every path is protected unless it is listed as public, so a new route can
 //! never be exposed by forgetting to add it to a list.
 //!

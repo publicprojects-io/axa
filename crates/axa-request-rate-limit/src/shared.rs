@@ -105,17 +105,25 @@ const POSTGRES_WINDOW_COLUMN: &str =
 
 /// Counts one request in the window the database's clock is in, and answers the count
 /// and the seconds until that window ends.
+///
+/// The clock is read again once the row is locked. A statement that waited for the lock
+/// from one window into the next would otherwise bring the old window back, and the
+/// count with it to 1.
 #[cfg(feature = "postgres")]
-const POSTGRES_COUNT: &str = "WITH now AS (
-    SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS second
+const POSTGRES_COUNT: &str = "INSERT INTO axa_rate_limits AS held
+    (key, window_index, count, window_seconds)
+SELECT $1, floor(extract(epoch FROM clock_timestamp()))::bigint / $2, 1, $2
+ON CONFLICT (key) DO UPDATE SET (window_index, count, window_seconds) = (
+    SELECT now.window_index,
+        CASE WHEN held.window_index = now.window_index THEN held.count + 1 ELSE 1 END,
+        $2
+    FROM (
+        SELECT floor(extract(epoch FROM clock_timestamp()))::bigint / $2 AS window_index
+    ) AS now
 )
-INSERT INTO axa_rate_limits AS held (key, window_index, count, window_seconds)
-SELECT $1, now.second / $2, 1, $2 FROM now
-ON CONFLICT (key) DO UPDATE SET
-    count = CASE WHEN held.window_index = EXCLUDED.window_index THEN held.count + 1 ELSE 1 END,
-    window_index = EXCLUDED.window_index,
-    window_seconds = EXCLUDED.window_seconds
-RETURNING count, $2 - (SELECT second FROM now) % $2 AS reset";
+RETURNING count, greatest(
+    (window_index + 1) * $2 - floor(extract(epoch FROM clock_timestamp()))::bigint, 0
+) AS reset";
 
 impl Store {
     /// A Postgres store on `pool`, making its table if needed under a transaction-scoped
@@ -471,7 +479,9 @@ async fn shared(
         Ok(verdict) if !verdict.allowed => verdict.refusal(),
         Ok(verdict) => {
             let mut response = next.run(request).await;
-            verdict.stamp(&mut response);
+            if !crate::refused_inside(&response) {
+                verdict.stamp(&mut response);
+            }
             response
         }
         Err(Down) => match limiter.when_down() {

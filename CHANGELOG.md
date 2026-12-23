@@ -5,6 +5,81 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-23
+
+This is a security release, and every service should take it. It covers `axa` 0.28.0,
+`axa-web-session` 0.4.0, `axa-http-client` 0.2.5, `axa-keycloak-auth` 0.5.7,
+`axa-mail` 0.1.7, `axa-paseto-auth` 0.8.1, `axa-redis-cache` 0.3.4,
+`axa-request-rate-limit` 0.3.8, `axa-storage-with-apache-arrow-and-aws` 0.1.4,
+`axa-transactional-outbox` 0.5.3, and `axa-test` 0.19.0. Every other crate keeps its
+published version. One public type changed, what `axa_web_session::layer` returns:
+[Upgrading to Axa 0.28](help/upgrading-to-0.28/index.md) says what to do.
+
+### Security
+
+- **`axa-web-session`: signing out ends the session on every replica.** With a database, a
+  replica kept the sessions it had seen in memory, so one signed out or changed on another
+  replica went on working there until that copy expired. A request the client dropped part
+  way could also stop a later sign-out from deleting the row, and one still running at
+  sign-out could write the session back. No session now stays in memory between requests,
+  and a sign-out deletes the row itself (SES-4, SES-14). A session whose row cannot be read
+  is kept and answers `503`, where it was replaced with an empty one, and so is a sign-out
+  the database refuses (SES-15). A request with a session cookie costs about three short
+  queries.
+- **`axa`: `DB_URL` is refused in production unless every driver would read it as private.**
+  `?hostaddr=127.0.0.1` or `?host=localhost` beside a remote address, or `sslmode` and
+  `ssl-mode` that disagree, passed as local or as TLS though some drivers connect to the
+  remote address in the clear. A `PGHOSTADDR` naming another machine is refused too, with a
+  local Postgres `DB_URL` (CFG-24).
+- **`axa-http-client`: an ISATAP address is judged by its prefix too.** A public IPv4 address
+  in its last 32 bits let through a 6to4 prefix holding a loopback, link-local, or private
+  address (OUT-1).
+- **`axa-keycloak-auth`: the realm's keys are fetched over `https` alone.** A discovery
+  document or a redirect could name an `http` address. Redirects are no longer followed,
+  and a fetch has 30 seconds (KCK-23).
+- **`axa-keycloak-auth`: a PASETO with a blank subject is refused**, as a Keycloak token with
+  one already was, whatever the service's verifier says (KCK-6).
+- **Passwords no longer reach errors and `Debug` text in these cases.** One holding `?` or
+  `#` unescaped, in `axa`, `axa-redis-cache`, and `axa-keycloak-auth`; `pass` in a Redis
+  `unix:` URL; and a secret set as `NAME_FILE` in place of `NAME`, whose error now names the
+  variable and not its value (CFG-17, CFG-29, RDS-10, KCK-24).
+- **`axa-request-rate-limit`: a lockout inside another limiter keeps its own answer.** The
+  outer one overwrote the inner refusal's `Verdict` and `ratelimit-*` headers with ones that
+  said the request was allowed, so an audit of refusals missed it (RAT-13).
+- **`axa-request-rate-limit`: a shared count on Postgres cannot be set back.** A statement
+  that waited for its row from one window into the next reset the new window to 1 (RAT-17).
+- **`axa-transactional-outbox`: a temporary table cannot stand in for the attempts.** A
+  database user able to update payloads could make its own `axa_outbox_attempts`, and
+  so blank a payload never erased (OBX-30).
+- **`axa-storage-with-apache-arrow-and-aws`: production refuses S3 with
+  `AWS_ALLOW_INVALID_CERTIFICATES` on** (STO-2).
+- **`axa`: an error is one line in the log.** A line break or control character inside one
+  could forge a log line. It becomes a space (ERR-7).
+- **`axa`: a client that leaves before it is accepted no longer holds others up.** Each one
+  stopped the server accepting for a second (SRV-19).
+- **`axa-mail`: an error shows a refusal's code and not what the mail server said**, which
+  often quotes the recipient's address (MAIL-10).
+- Lockfile: `rusty_paseto` 0.10.2, for RUSTSEC-2026-0714. `axa-paseto-auth` is not affected:
+  `authentication-verifier` checks the claims itself and uses none of the parser at fault.
+
+### Changed
+
+- **`axa_web_session::layer` answers a `Stack` of `SignInDeadline` and `SessionScope`**, where
+  the second was `SessionLayer`. A service that passes it to `Router::layer` changes
+  nothing. One that names the type changes the name.
+- `axa-web-session` depends on `tracing` directly. It was already in the tree.
+
+### Upgrading
+
+- **Outbox:** the fix is in a trigger function in the database. `Outbox::connect` replaces
+  it at boot. A service that uses `connect_existing` runs the statements of its setup
+  migration again, in a new migration.
+- **Keycloak:** take any user and password out of the configured URL, which is now refused,
+  and point it at the address the realm answers on, not one that redirects there.
+- **`DB_URL`:** if production now refuses it, name the one address meant, or demand TLS.
+- **Mail:** code that read an address or a server's words out of an error's text or its
+  source matches `Error::Smtp` instead.
+
 ## [0.27.1] - 2026-12-20
 
 This covers `axa` 0.27.1, `axa-mysql-job-queue` 0.6.1, and `axa-test` 0.18.1. Every other crate keeps its published version. Nothing in `axa`'s public Rust signatures changed: a service upgrades by changing the versions.

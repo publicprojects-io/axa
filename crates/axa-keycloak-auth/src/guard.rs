@@ -405,10 +405,16 @@ impl Guard {
         } else {
             self.keycloak.verify(token).await
         };
-        verified.map_err(|error| {
+        let claims = verified.map_err(|error| {
             tracing::debug!(%error, "bearer token refused");
             invalid_token()
-        })
+        })?;
+        // The Keycloak verifier checks this itself, and the service's PASETO one may not.
+        if claims.sub.trim().is_empty() {
+            tracing::debug!("bearer token refused: empty subject");
+            return Err(invalid_token());
+        }
+        Ok(claims)
     }
 
     /// The policy's decision for `claims` performing `action`.

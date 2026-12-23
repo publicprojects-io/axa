@@ -226,6 +226,32 @@ async fn refusing_server(refusal: &'static str) -> u16 {
 }
 
 #[tokio::test]
+async fn a_refusal_shows_its_code_and_never_the_servers_words() {
+    use std::error::Error as _;
+    for (answer, code) in [
+        ("550 5.1.1 <someone@example.org>: no such user\r\n", "550"),
+        ("451 4.7.1 someone@example.org greylisted\r\n", "451"),
+    ] {
+        let port = refusing_server(answer).await;
+        let error = Mailer::from_url(&format!("smtp://127.0.0.1:{port}"), false)
+            .unwrap()
+            .send(&message("Refused"))
+            .await
+            .unwrap_err();
+        for text in [error.to_string(), format!("{error:?}")] {
+            assert!(text.contains(code), "{text}");
+            assert!(!text.contains("example.org"), "{text}");
+        }
+        assert!(error.source().is_none());
+        // Matching the error still gives the server's words.
+        let axa_mail::Error::Smtp(smtp) = error else {
+            panic!("{error:?}");
+        };
+        assert!(smtp.to_string().contains("someone@example.org"), "{smtp}");
+    }
+}
+
+#[tokio::test]
 async fn a_failure_says_whether_sending_again_later_may_work() {
     let send = async |url: String| {
         Mailer::from_url(&url, false)

@@ -26,8 +26,11 @@ use idp::TestIdp;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-/// The one token [`StubPaseto`] accepts.
+/// The good token [`StubPaseto`] accepts.
 const GOOD_PASETO: &str = "v4.public.good";
+
+/// One [`StubPaseto`] accepts though its subject is blank.
+const BLANK_PASETO: &str = "v4.public.blank";
 
 fn settings(idp: &TestIdp) -> KeycloakSettings {
     KeycloakSettings {
@@ -102,11 +105,13 @@ struct StubPaseto;
 
 impl PasetoVerifier for StubPaseto {
     fn verify(&self, token: &str) -> Result<Claims, VerifyError> {
-        if token != GOOD_PASETO {
-            return Err(VerifyError::Claim("bad signature".to_string()));
-        }
+        let sub = match token {
+            GOOD_PASETO => "11111111-1111-1111-1111-111111111111",
+            BLANK_PASETO => " ",
+            _ => return Err(VerifyError::Claim("bad signature".to_string())),
+        };
         Ok(serde_json::from_value(json!({
-            "sub": "11111111-1111-1111-1111-111111111111",
+            "sub": sub,
             "email": "alice@example.com", "name": "Alice",
             "iss": "authentication-service", "aud": "main-x-service",
             "exp": 11_700_000_000_i64, "iat": 1_700_000_000_i64,
@@ -492,6 +497,18 @@ async fn with_paseto_both_kinds_of_token_work_under_one_policy() {
         status(&app, "GET", "/api/places", Some("v4.public.forged")).await,
         StatusCode::UNAUTHORIZED
     );
+}
+
+#[tokio::test]
+async fn a_paseto_with_a_blank_subject_is_refused() {
+    let idp = TestIdp::start().await;
+    let app = app(guard(settings(&idp), true).with_paseto(Arc::new(StubPaseto)));
+    for path in ["/api/places", "/api/whoami"] {
+        assert_eq!(
+            status(&app, "GET", path, Some(BLANK_PASETO)).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
 }
 
 // Configuration.

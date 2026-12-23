@@ -246,10 +246,13 @@ fn is_public_v6(address: Ipv6Addr) -> bool {
         return false;
     }
     // ISATAP (RFC 5214) embeds an IPv4 address in the lower 32 bits after ::[0200:]5efe:.
+    // A public one is not enough: the prefix is judged below, as for any address.
     if segments[4] & 0xfdff == 0 && segments[5] == 0x5efe {
         let [a, b] = segments[6].to_be_bytes();
         let [c, d] = segments[7].to_be_bytes();
-        return is_public_v4(Ipv4Addr::new(a, b, c, d));
+        if !is_public_v4(Ipv4Addr::new(a, b, c, d)) {
+            return false;
+        }
     }
     match segments[0] {
         // IETF protocol assignments and Teredo, 2001::/23, which can hide any IPv4
@@ -941,19 +944,31 @@ mod properties {
         }
 
         #[test]
-        fn only_global_unicast_ipv6_outside_its_special_ranges_is_public(segments in any::<[u16; 8]>()) {
+        fn only_global_unicast_ipv6_outside_its_special_ranges_is_public(
+            random in any::<[u16; 8]>(),
+            prefix in prop::option::of(prop::sample::select(vec![0x2001_u16, 0x3fff])),
+            isatap in any::<bool>(),
+        ) {
+            let mut segments = random;
+            if let Some(prefix) = prefix {
+                segments[0] = prefix;
+            }
+            if isatap {
+                segments[4] &= 0x0200;
+                segments[5] = 0x5efe;
+            }
             let address = Ipv6Addr::from(segments);
             let [first, second, ..] = segments;
             let special = first & 0xe000 != 0x2000
                 || (first == 0x2001 && (second < 0x0200 || second == 0x0db8))
                 || first == 0x2002
                 || (first == 0x3fff && second < 0x1000);
-            prop_assume!(
-                first != 0x2002
-                    && address.to_ipv4_mapped().is_none()
-                    && !(segments[4] & 0xfdff == 0 && segments[5] == 0x5efe)
-            );
-            prop_assert_eq!(is_public(IpAddr::V6(address)), !special);
+            prop_assume!(first != 0x2002 && address.to_ipv4_mapped().is_none());
+            let [.., a, b, c, d] = address.octets();
+            let embeds_private = segments[4] & 0xfdff == 0
+                && segments[5] == 0x5efe
+                && !expected(Ipv4Addr::new(a, b, c, d));
+            prop_assert_eq!(is_public(IpAddr::V6(address)), !special && !embeds_private);
         }
     }
 
@@ -964,6 +979,18 @@ mod properties {
             "2001:470::200:5efe:169.254.169.254".parse().unwrap()
         ));
         assert!(is_public("2000::5efe:1.1.1.1".parse().unwrap()));
+        // A public address in the last 32 bits does not excuse the prefix.
+        for hidden in [
+            "2002:7f00:1::5efe:8.8.8.8",
+            "2002:a9fe:a9fe::5efe:8.8.8.8",
+            "2002:a00:1::200:5efe:8.8.8.8",
+            "2001::5efe:8.8.8.8",
+            "2001:db8::5efe:8.8.8.8",
+            "3fff::5efe:8.8.8.8",
+        ] {
+            assert!(!is_public(hidden.parse().unwrap()), "{hidden}");
+        }
+        assert!(is_public("2002:808:808::5efe:8.8.8.8".parse().unwrap()));
 
         let client = crate::Client::builder()
             .allow_hosts(["[2606:4700::1]"])

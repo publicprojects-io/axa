@@ -102,7 +102,9 @@
 //! # Seeing a refusal
 //!
 //! Every response from [`by_client`], [`by_key`], and [`lock_out_failures`] carries
-//! its [`Verdict`] as a response extension, refused or not. [`Verdict::first_refusal`]
+//! its [`Verdict`] as a response extension, refused or not. Where limiters are stacked, a
+//! refusal keeps the verdict and headers of the one that refused, and any other response
+//! has those of the outermost. [`Verdict::first_refusal`]
 //! is true once per key per window, so a service can write one audit row for a client
 //! that went over, rather than one for every refused request. The service does that in
 //! its own layer outside the limiter, which sees the request and the response:
@@ -625,8 +627,19 @@ async fn limited(verdict: Verdict, request: Request, next: Next) -> Response {
         return verdict.refusal();
     }
     let mut response = next.run(request).await;
-    verdict.stamp(&mut response);
+    if !refused_inside(&response) {
+        verdict.stamp(&mut response);
+    }
     response
+}
+
+/// Whether a limiter inside this one refused the request. Its verdict and headers say
+/// why, and when to come back, so they stand.
+fn refused_inside(response: &Response) -> bool {
+    response
+        .extensions()
+        .get::<Verdict>()
+        .is_some_and(|verdict| !verdict.allowed)
 }
 
 /// Limit each client. Every response gets the `RateLimit-*` headers and its
@@ -695,7 +708,9 @@ pub async fn lock_out_failures(
     } else {
         verdict
     };
-    response.extensions_mut().insert(verdict);
+    if !refused_inside(&response) {
+        response.extensions_mut().insert(verdict);
+    }
     response
 }
 
@@ -1225,6 +1240,41 @@ mod tests {
         assert!(locked.extensions().get::<Verdict>().unwrap().first_refusal);
         let again = app.oneshot(signed_in("203.0.113.9")).await.unwrap();
         assert!(!again.extensions().get::<Verdict>().unwrap().first_refusal);
+    }
+
+    #[tokio::test]
+    async fn an_outer_limiter_leaves_an_inner_refusal_as_it_was() {
+        let stacks: [fn(Router) -> Router; 3] = [
+            |app| app.layer(from_fn_with_state(limiter(100, 60), by_client)),
+            |app| {
+                let keyed = limiter(100, 60).key(|_: &Request| Some("everyone"));
+                app.layer(from_fn_with_state(keyed, by_key::<&str>))
+            },
+            |app| app.layer(from_fn_with_state(limiter(100, 60), lock_out_failures)),
+        ];
+        for stack in stacks {
+            let app = stack(guarded(limiter(1, 900)));
+            let failed = app
+                .clone()
+                .oneshot(request("/", Some("203.0.113.9")))
+                .await
+                .unwrap();
+            assert_eq!(failed.status(), StatusCode::UNAUTHORIZED);
+            let locked = app.clone().oneshot(signed_in("203.0.113.9")).await.unwrap();
+            assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
+            let verdict = *locked.extensions().get::<Verdict>().unwrap();
+            assert!(!verdict.allowed && verdict.first_refusal, "{verdict:?}");
+            assert_eq!(verdict.limit, 1);
+            assert_eq!(locked.headers()[LIMIT], "1");
+            assert_eq!(locked.headers()[REMAINING], "0");
+            assert_eq!(
+                locked.headers()[RESET],
+                locked.headers()[header::RETRY_AFTER]
+            );
+            // An inner limiter that let the request by gives way to the outer.
+            let other = app.oneshot(signed_in("203.0.113.10")).await.unwrap();
+            assert_eq!(other.extensions().get::<Verdict>().unwrap().limit, 100);
+        }
     }
 
     // A key's own limit.

@@ -17,7 +17,7 @@ to read the whole path from `main.rs` down. Reach for plain Axum whenever Axa ha
 opinion, because everything Axa returns is plain Axum.
 
 Check the version in the project's `Cargo.toml` before relying on a detail here. This
-skill describes 0.27, and says so where an earlier version differs.
+skill describes 0.28, and says so where an earlier version differs.
 
 ## Where the truth lives
 
@@ -29,7 +29,7 @@ Read these rather than guessing at an API:
 | Everything Axa provides, with examples | [README](https://github.com/publicprojects-io/axa/blob/main/README.md) |
 | Exact behaviour, and the test proving it | [Specification](https://github.com/publicprojects-io/axa/blob/main/spec/index.md) |
 | What changed between versions | [Changelog](https://github.com/publicprojects-io/axa/blob/main/CHANGELOG.md) |
-| Upgrading to 0.27 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.27/index.md) |
+| Upgrading to 0.28 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.28/index.md) |
 | Upgrading from an older version | One guide per version, `help/upgrading-to-0.N/index.md`, in [help](https://github.com/publicprojects-io/axa/tree/main/help) |
 | A service with its own store, not one of Axa's databases | [Guide](https://github.com/publicprojects-io/axa/blob/main/help/a-service-with-its-own-store/index.md) |
 | Leaving Loco | [From Loco into Axa](https://github.com/publicprojects-io/axa/blob/main/help/from-loco-into-axa/index.md) |
@@ -40,12 +40,12 @@ Read these rather than guessing at an API:
 
 ```toml
 [dependencies]
-axa = { version = "0.27", features = ["postgres-sqlx", "queue"] }
+axa = { version = "0.28", features = ["postgres-sqlx", "queue"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [dev-dependencies]
-axa-test = "0.18"
+axa-test = "0.19"
 ```
 
 Turn on only the features a service uses, since each one adds to what an auditor must
@@ -285,7 +285,8 @@ in tests, which takes the lookup as a function and leaves the process environmen
 Production fails closed, and these are the usual first-deploy surprises:
 
 - `DB_URL` is required when a service has a database. It must set `sslmode` to
-  `require`, `verify-ca`, or `verify-full`, unless it stays on loopback or a socket.
+  `require`, `verify-ca`, or `verify-full`, unless every host it
+  names is loopback or a socket, and `PGHOSTADDR` names no other machine.
   `DB_ALLOW_INSECURE=true` is the way out for a network that encrypts its own traffic.
 - A set but invalid value, such as `HTTP_HSTS=tru`, stops the boot and names the variable.
 - CORS sends nothing until `CORS_ALLOWED_ORIGINS` lists origins, and `*` is refused.

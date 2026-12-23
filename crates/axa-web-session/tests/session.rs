@@ -699,3 +699,322 @@ async fn custom_persisted_session_and_dev_cookie_survive_renew_without_leaking()
         assert!(cookie.contains("Max-Age=0"), "got {cookie:?}");
     }
 }
+
+/// Two routers over one database are two replicas.
+mod replicas {
+    use std::{
+        collections::HashMap,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    use axa_web_session::store;
+    use axum::http::StatusCode;
+    use axum_session::{DatabaseError, DatabasePool};
+    use tokio::sync::Notify;
+
+    use super::*;
+
+    /// A session database in memory, whose reads and deletes can be made to fail.
+    #[derive(Debug, Clone, Default)]
+    struct Rows {
+        held: Arc<Mutex<HashMap<String, String>>>,
+        loads_to_fail: Arc<AtomicUsize>,
+        deletes_to_fail: Arc<AtomicUsize>,
+    }
+
+    /// Take one from `left`, if there is one.
+    fn take_one(left: &AtomicUsize) -> bool {
+        let now = left.load(Ordering::SeqCst);
+        if let Some(fewer) = now.checked_sub(1) {
+            left.store(fewer, Ordering::SeqCst);
+        }
+        now > 0
+    }
+
+    fn down() -> DatabaseError {
+        DatabaseError::GenericSelectError("the database is down".to_string())
+    }
+
+    impl Rows {
+        fn all(&self) -> HashMap<String, String> {
+            self.held.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DatabasePool for Rows {
+        async fn initiate(&self, _: &str) -> Result<(), DatabaseError> {
+            Ok(())
+        }
+        async fn count(&self, _: &str) -> Result<i64, DatabaseError> {
+            Ok(i64::try_from(self.all().len()).unwrap())
+        }
+        async fn store(
+            &self,
+            id: &str,
+            session: &str,
+            _: i64,
+            _: &str,
+        ) -> Result<(), DatabaseError> {
+            self.held
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), session.to_string());
+            Ok(())
+        }
+        async fn load(&self, id: &str, table: &str) -> Result<Option<String>, DatabaseError> {
+            assert_eq!(table, "crm_sessions");
+            if take_one(&self.loads_to_fail) {
+                return Err(down());
+            }
+            Ok(self.all().get(id).cloned())
+        }
+        async fn delete_one_by_id(&self, id: &str, table: &str) -> Result<(), DatabaseError> {
+            assert_eq!(table, "crm_sessions");
+            if take_one(&self.deletes_to_fail) {
+                return Err(down());
+            }
+            self.held.lock().unwrap().remove(id);
+            Ok(())
+        }
+        async fn exists(&self, id: &str, table: &str) -> Result<bool, DatabaseError> {
+            assert_eq!(table, "crm_sessions");
+            Ok(self.all().contains_key(id))
+        }
+        async fn delete_by_expiry(&self, _: &str) -> Result<Vec<String>, DatabaseError> {
+            Ok(Vec::new())
+        }
+        async fn delete_all(&self, _: &str) -> Result<(), DatabaseError> {
+            self.held.lock().unwrap().clear();
+            Ok(())
+        }
+        async fn get_ids(&self, _: &str) -> Result<Vec<String>, DatabaseError> {
+            Ok(self.all().into_keys().collect())
+        }
+        fn auto_handles_expiry(&self) -> bool {
+            false
+        }
+    }
+
+    /// What `/slow` waits on: it says it has begun, then waits to be let go.
+    #[derive(Clone, Default)]
+    struct Gate {
+        begun: Arc<Notify>,
+        go: Arc<Notify>,
+    }
+
+    async fn replica<T>(client: Option<T>, options: &SessionOptions, gate: &Gate) -> Router
+    where
+        T: DatabasePool + Clone + std::fmt::Debug + Send + Sync + 'static,
+    {
+        let gate = gate.clone();
+        Router::new()
+            .route(
+                "/put",
+                get(|session: Session<T>| async move {
+                    sign_in(&session);
+                    session.set("name", "ada");
+                }),
+            )
+            .route(
+                "/read",
+                get(|session: Session<T>| async move {
+                    session.get::<String>("name").unwrap_or(String::new())
+                }),
+            )
+            .route(
+                "/rename",
+                get(|session: Session<T>| async move { session.set("name", "grace") }),
+            )
+            .route(
+                "/sign-out",
+                get(|session: Session<T>| async move { sign_out(&session) }),
+            )
+            .route(
+                "/raw",
+                get(|session: Session<T>| async move {
+                    session.set_store(true);
+                    session.set("name", "raw");
+                }),
+            )
+            .route(
+                "/slow",
+                get(move |session: Session<T>| async move {
+                    gate.begun.notify_one();
+                    gate.go.notified().await;
+                    session.get::<String>("name").unwrap_or(String::new())
+                }),
+            )
+            .layer(layer(store(client, options).await.unwrap(), options))
+    }
+
+    fn options() -> SessionOptions {
+        production().table_name("crm_sessions")
+    }
+
+    /// Start `/slow` as `browser`, and answer once its handler is running.
+    async fn start_slow(
+        app: &Router,
+        browser: &Browser,
+        gate: &Gate,
+    ) -> tokio::task::JoinHandle<Response<Body>> {
+        let (app, browser) = (app.clone(), browser.clone());
+        let slow = tokio::spawn(async move { browser.send(&app, "/slow").await });
+        gate.begun.notified().await;
+        slow
+    }
+
+    #[tokio::test]
+    async fn signing_out_on_one_replica_signs_out_on_all() {
+        let (rows, gate) = (Rows::default(), Gate::default());
+        let first = replica(Some(rows.clone()), &options(), &gate).await;
+        let second = replica(Some(rows.clone()), &options(), &gate).await;
+        let mut browser = Browser::new();
+        browser.get(&first, "/put").await;
+        assert_eq!(browser.get(&second, "/read").await, "ada");
+        let mut stolen = browser.clone();
+        browser.get(&first, "/sign-out").await;
+        assert_eq!(stolen.get(&second, "/read").await, "");
+        assert_eq!(rows.all().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_change_on_one_replica_is_seen_on_all() {
+        let (rows, gate) = (Rows::default(), Gate::default());
+        let first = replica(Some(rows.clone()), &options(), &gate).await;
+        let second = replica(Some(rows.clone()), &options(), &gate).await;
+        let mut browser = Browser::new();
+        browser.get(&first, "/put").await;
+        assert_eq!(browser.get(&second, "/read").await, "ada");
+        browser.get(&first, "/rename").await;
+        assert_eq!(browser.get(&second, "/read").await, "grace");
+    }
+
+    /// Drop a request while its handler runs, then sign out.
+    async fn sign_out_after_a_dropped_request<T>(client: Option<T>)
+    where
+        T: DatabasePool + Clone + std::fmt::Debug + Send + Sync + 'static,
+    {
+        let gate = Gate::default();
+        let app = replica(client, &options(), &gate).await;
+        let mut browser = Browser::new();
+        browser.get(&app, "/put").await;
+        let slow = start_slow(&app, &browser, &gate).await;
+        slow.abort();
+        assert!(slow.await.unwrap_err().is_cancelled());
+        assert_eq!(browser.get(&app, "/read").await, "ada");
+        let mut stolen = browser.clone();
+        browser.get(&app, "/sign-out").await;
+        assert_eq!(stolen.get(&app, "/read").await, "");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_request_does_not_stop_a_later_sign_out() {
+        let rows = Rows::default();
+        sign_out_after_a_dropped_request(Some(rows.clone())).await;
+        assert_eq!(rows.all().len(), 0);
+        sign_out_after_a_dropped_request(None::<SessionNullPool>).await;
+    }
+
+    /// The same, with another request still running, so the store they share is kept.
+    #[tokio::test]
+    async fn a_sign_out_beside_dropped_and_running_requests_deletes_the_row() {
+        let (rows, gate) = (Rows::default(), Gate::default());
+        let app = replica(Some(rows.clone()), &options(), &gate).await;
+        let mut browser = Browser::new();
+        browser.get(&app, "/put").await;
+        let running = start_slow(&app, &browser, &gate).await;
+        let dropped = start_slow(&app, &browser, &gate).await;
+        dropped.abort();
+        assert!(dropped.await.unwrap_err().is_cancelled());
+        let mut stolen = browser.clone();
+        browser.get(&app, "/sign-out").await;
+        assert_eq!(rows.all().len(), 0);
+        assert_eq!(stolen.get(&app, "/read").await, "");
+        gate.go.notify_waiters();
+        running.await.unwrap();
+        assert_eq!(rows.all().len(), 0);
+        assert_eq!(stolen.get(&app, "/read").await, "");
+    }
+
+    #[tokio::test]
+    async fn a_request_running_at_sign_out_does_not_bring_the_session_back() {
+        let (rows, gate) = (Rows::default(), Gate::default());
+        let first = replica(Some(rows.clone()), &options(), &gate).await;
+        let second = replica(Some(rows.clone()), &options(), &gate).await;
+        let mut browser = Browser::new();
+        browser.get(&first, "/put").await;
+        let mut stolen = browser.clone();
+        let slow = start_slow(&second, &browser, &gate).await;
+        browser.get(&first, "/sign-out").await;
+        gate.go.notify_one();
+        let response = slow.await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(rows.all().len(), 0);
+        assert_eq!(stolen.get(&second, "/read").await, "");
+    }
+
+    #[tokio::test]
+    async fn a_session_that_cannot_be_read_is_kept() {
+        let (rows, gate) = (Rows::default(), Gate::default());
+        let app = replica(Some(rows.clone()), &options(), &gate).await;
+        let mut browser = Browser::new();
+        browser.get(&app, "/put").await;
+        // One failure is made up for by reading again.
+        rows.loads_to_fail.store(1, Ordering::SeqCst);
+        assert_eq!(browser.get(&app, "/read").await, "ada");
+        // More are not, and the row stays as it was.
+        let before = rows.all();
+        rows.loads_to_fail.store(2, Ordering::SeqCst);
+        let response = browser.send(&app, "/read").await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+        assert!(response.headers().get(header::SET_COOKIE).is_none());
+        assert_eq!(rows.all(), before);
+        assert_eq!(browser.get(&app, "/read").await, "ada");
+    }
+
+    #[tokio::test]
+    async fn a_sign_out_the_database_refuses_says_so() {
+        let (rows, gate) = (Rows::default(), Gate::default());
+        let app = replica(Some(rows.clone()), &options(), &gate).await;
+        let mut browser = Browser::new();
+        browser.get(&app, "/put").await;
+        rows.deletes_to_fail.store(1, Ordering::SeqCst);
+        let response = browser.send(&app, "/sign-out").await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        // The session goes on, and signing out again ends it.
+        assert_eq!(browser.get(&app, "/read").await, "ada");
+        browser.get(&app, "/sign-out").await;
+        assert_eq!(rows.all().len(), 0);
+    }
+
+    /// A row `axum_session` was told to keep, without this crate's functions, as an
+    /// earlier version wrote it.
+    #[tokio::test]
+    async fn a_row_with_no_mark_is_still_read() {
+        let (rows, gate) = (Rows::default(), Gate::default());
+        let options = SessionOptions::development().table_name("crm_sessions");
+        let app = replica(Some(rows.clone()), &options, &gate).await;
+        let mut browser = Browser::new();
+        browser.get(&app, "/raw").await;
+        for row in rows.held.lock().unwrap().values_mut() {
+            assert!(row.contains("axa.kept"), "{row}");
+            *row = row.replace("\"axa.kept\":\"true\"", "\"other\":\"true\"");
+            assert!(!row.contains("axa.kept"), "{row}");
+        }
+        assert_eq!(browser.get(&app, "/read").await, "raw");
+    }
+
+    #[tokio::test]
+    async fn the_layer_shows_no_cookie_or_session() {
+        let rows = Rows::default();
+        let store = store(Some(rows), &options()).await.unwrap();
+        let shown = format!("{:?}", layer(store, &options()));
+        assert!(shown.contains("SessionScope { .. }"), "{shown}");
+        assert!(!shown.contains("crm_sessions"), "{shown}");
+    }
+}

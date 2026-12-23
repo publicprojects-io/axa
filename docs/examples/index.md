@@ -1,7 +1,7 @@
 # Examples and Recipes
 
 Patterns for common tasks with axa. Each Rust example here was compiled against axa
-0.27.1, apart from the one marked as not compiled, and the tests among them were run. The services in
+0.28.0, apart from the one marked as not compiled, and the tests among them were run. The services in
 [`examples/`](../../examples) are built and tested in CI, and are the fuller reference.
 
 Three things apply to every example:
@@ -422,7 +422,7 @@ The entity derives need `sea-orm` as a dependency of the service too:
 ```rust
 // In your Cargo.toml:
 // [dependencies]
-// axa = { version = "0.27.1", features = ["postgres-seaorm"] }
+// axa = { version = "0.28.0", features = ["postgres-seaorm"] }
 // sea-orm = "2.0"
 // serde = { version = "1", features = ["derive"] }
 
@@ -460,7 +460,7 @@ These use the `paseto` feature. The verifier and policy types come from the
 
 ```toml
 [dependencies]
-axa = { version = "0.27.1", features = ["paseto"] }
+axa = { version = "0.28.0", features = ["paseto"] }
 authentication-verifier = "0.10"
 ```
 
@@ -939,7 +939,7 @@ id, security headers, or CORS headers.
 ```toml
 # In your Cargo.toml
 [dev-dependencies]
-axa-test = "0.18"
+axa-test = "0.19"
 ```
 
 A service implements `TestApp` to say how it boots for tests. `request` then sends real

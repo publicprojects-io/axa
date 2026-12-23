@@ -9,7 +9,8 @@
 //!
 //! What this module adds on top, fail-closed:
 //!
-//! - **HTTPS only** for the Keycloak URL (loopback excepted).
+//! - **HTTPS only** for the Keycloak URL and for every address its discovery document
+//!   names (loopback excepted), with no redirect followed.
 //! - **Strict engine policy.** Only an access token passes: it must carry a
 //!   configured audience and `typ: Bearer`, and no `nbf` or `iat` in the future.
 //! - **Issuer check.** The token's issuer must equal `{url}/realms/{realm}`.
@@ -32,6 +33,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
+    time::Duration,
 };
 
 use axum_keycloak_auth::{
@@ -210,18 +212,41 @@ fn is_loopback(url: &Url) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Remove any userinfo credentials (`user:pass@` or `token@`) before quoting a URL in an error.
+/// `raw` as an error may quote it: with whatever could be a user, password, or token
+/// before an `@` hidden, and any query. It takes the last `@`, as a password may hold any
+/// character unescaped, and does so with no `://`, as the URL parser accepts that too.
 fn redact_url(raw: &str) -> String {
-    let Some((scheme, rest)) = raw.split_once("://") else {
-        return raw.to_string();
+    let (scheme, rest) = match raw.split_once("://") {
+        Some((scheme, rest)) => (format!("{scheme}://"), rest),
+        None => (String::new(), raw),
     };
-    let tail_start = rest.find(['?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(tail_start);
-    let Some(at) = authority.rfind('@') else {
-        return raw.to_string();
+    let (hidden, shown) = match rest.rsplit_once('@') {
+        Some((_, host)) => ("[redacted]@", host),
+        None => ("", rest),
     };
-    let (_, host) = authority.split_at(at);
-    format!("{scheme}://[redacted]{host}{tail}")
+    match shown.split_once(['?', '#']) {
+        Some((shown, _)) => format!("{scheme}{hidden}{shown}?[redacted]"),
+        None => format!("{scheme}{hidden}{shown}"),
+    }
+}
+
+/// How long a connection to the realm may take to open.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long one fetch from the realm may take.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The client that fetches the realm's discovery document and keys. Whoever answers it
+/// decides which tokens pass, so it speaks `https` alone, whatever address the discovery
+/// document names, unless `server` is on this machine, and follows no redirect.
+fn http_client(server: &Url) -> Result<reqwest::Client, VerifyError> {
+    reqwest::Client::builder()
+        .https_only(!is_loopback(server))
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(FETCH_TIMEOUT)
+        .build()
+        .map_err(|e| VerifyError::Keycloak(format!("the HTTP client: {e}")))
 }
 
 /// A short lowercase ABAC token: the shape attribute keys and values take
@@ -246,8 +271,8 @@ impl KeycloakSettings {
     ///
     /// # Errors
     ///
-    /// [`VerifyError::Keycloak`] for a malformed or non-HTTPS URL, an empty
-    /// realm, no audiences, or a role map whose attribute keys or values
+    /// [`VerifyError::Keycloak`] for a malformed or non-HTTPS URL, one holding
+    /// a user or password, an empty realm, no audiences, or a role map whose attribute keys or values
     /// are not short lowercase tokens.
     pub fn validate(&self) -> Result<Url, VerifyError> {
         let safe_url = redact_url(&self.url);
@@ -256,6 +281,11 @@ impl KeycloakSettings {
         if url.scheme() != "https" && !(url.scheme() == "http" && is_loopback(&url)) {
             return Err(VerifyError::Keycloak(format!(
                 "url must be https (loopback excepted), got {safe_url:?}"
+            )));
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(VerifyError::Keycloak(format!(
+                "url must hold no user or password, got {safe_url:?}"
             )));
         }
         if self.realm.trim().is_empty() {
@@ -294,12 +324,17 @@ impl KeycloakVerifier {
         // The client that fetches the keys takes the process's rustls provider, and
         // would panic with none installed: aws-lc-rs, unless one is installed already.
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let instance = Arc::new(KeycloakAuthInstance::new(
-            KeycloakConfig::builder()
-                .server(server)
-                .realm(settings.realm.clone())
-                .build(),
-        ));
+        let client = http_client(&server)?;
+        let config = KeycloakConfig::builder()
+            .server(server)
+            .realm(settings.realm.clone())
+            .build();
+        let instance = Arc::new(
+            KeycloakAuthInstance::builder(config)
+                .http_client(client)
+                .build()
+                .map_err(|e| VerifyError::Keycloak(e.to_string()))?,
+        );
         // The library's default policy is its legacy one, which passes a token with no
         // audience, an ID or refresh token, and one dated in the future.
         let policy = ValidationPolicy::strict()
@@ -743,5 +778,51 @@ mod tests {
         assert!(!err.contains("hunter2"), "{err}");
         s.url = "http://127.0.0.2:8080".into();
         assert!(s.validate().is_ok(), "127.0.0.2 loopback http is allowed");
+    }
+
+    #[test]
+    fn a_url_with_a_user_or_password_is_refused_and_never_quoted() {
+        for url in [
+            "https://user:hunter2@kc.example.com",
+            "https://hunter2@kc.example.com",
+            "https:user:hunter2@kc.example.com",
+            "https://user:hun?ter2@kc.example.com",
+            "https://user:hun#ter2@kc.example.com",
+            "http://kc.example.com/?token=hunter2",
+            "user:hunter2@kc.example.com",
+        ] {
+            let mut s = settings();
+            s.url = url.into();
+            let error = s.validate().unwrap_err().to_string();
+            assert!(error.contains("kc.example.com"), "{error}");
+            assert!(!error.contains("ter2"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn keys_are_never_fetched_over_plain_http_from_another_machine() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        // Nothing need answer: the scheme is refused before anything is sent.
+        let remote = http_client(&"https://kc.example.com".parse().unwrap()).unwrap();
+        let error = remote.get("http://127.0.0.1:9/certs").send().await;
+        assert!(error.unwrap_err().is_builder());
+        let local = http_client(&"http://localhost:8080".parse().unwrap()).unwrap();
+        let error = local.get("http://127.0.0.1:9/certs").send().await;
+        assert!(error.unwrap_err().is_connect());
+    }
+
+    #[tokio::test]
+    async fn a_redirect_from_the_realm_is_not_followed() {
+        use axum::{Router, response::Redirect, routing::get};
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/keys", get(|| async { Redirect::temporary("/elsewhere") }))
+            .route("/elsewhere", get(|| async { "keys" }));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = http_client(&base.parse().unwrap()).unwrap();
+        let answer = client.get(format!("{base}/keys")).send().await.unwrap();
+        assert_eq!(answer.status().as_u16(), 307);
     }
 }

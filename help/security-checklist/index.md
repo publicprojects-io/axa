@@ -16,7 +16,8 @@ runs as one.
 - `*` as a CORS origin.
 - A setting that is set but invalid.
 - SMTP in the clear or with opportunistic TLS, and the file and memory mail transports.
-- The memory file store, and S3 over plain `http`.
+- The memory file store, and S3 over plain `http` or with its certificate unchecked.
+- A Keycloak URL that is not `https`, or that holds a user or password.
 
 ## Transport
 
