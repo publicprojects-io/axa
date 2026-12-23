@@ -41,7 +41,8 @@
 //! # Personal data
 //!
 //! A message holds addresses and text about a person. Nothing here logs a message or
-//! an address. An [`Error`] says what failed and never quotes the message, and the
+//! an address. An [`Error`] says what failed and never quotes the message, nor what the
+//! server answered, which often holds the recipient's address, only its code. The
 //! `Debug` text of a [`Mailer`] leaves out the URL, which may hold a password.
 
 use std::{
@@ -60,7 +61,10 @@ pub use lettre::{
 };
 
 /// Why mail could not be set up or sent.
-#[derive(Debug)]
+///
+/// Neither its message nor its `Debug` text holds what a mail server said, which often
+/// quotes the recipient's address: a refusal shows its code. To read the server's words,
+/// match [`Error::Smtp`], and keep them out of the log.
 #[non_exhaustive]
 pub enum Error {
     /// The URL names no transport this crate has, or does not parse.
@@ -84,8 +88,34 @@ impl fmt::Display for Error {
             ),
             Self::Refused(why) => write!(f, "production refuses this mail transport: {why}"),
             Self::Message(text) => write!(f, "the message could not be built: {text}"),
-            Self::Smtp(error) => write!(f, "the mail server: {error}"),
+            Self::Smtp(error) => write!(f, "the mail server: {}", smtp_text(error)),
             Self::File(error) => write!(f, "the mail file: {error}"),
+        }
+    }
+}
+
+/// Whether `error` holds text a mail server sent.
+fn quotes_the_server(error: &lettre::transport::smtp::Error) -> bool {
+    error.status().is_some() || error.is_response()
+}
+
+/// What went wrong, in no words of the server's.
+fn smtp_text(error: &lettre::transport::smtp::Error) -> String {
+    match error.status() {
+        Some(code) => format!("it refused with {code}"),
+        None if error.is_response() => "its answer was not SMTP".to_string(),
+        None => error.to_string(),
+    }
+}
+
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Url => f.write_str("Url"),
+            Self::Refused(why) => f.debug_tuple("Refused").field(why).finish(),
+            Self::Message(text) => f.debug_tuple("Message").field(text).finish(),
+            Self::Smtp(error) => f.debug_tuple("Smtp").field(&smtp_text(error)).finish(),
+            Self::File(error) => f.debug_tuple("File").field(error).finish(),
         }
     }
 }
@@ -93,6 +123,8 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            // What logs an error often logs its source too.
+            Self::Smtp(error) if quotes_the_server(error) => None,
             Self::Smtp(error) => Some(error),
             Self::File(error) => Some(error),
             Self::Url | Self::Refused(_) | Self::Message(_) => None,

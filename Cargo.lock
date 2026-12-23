@@ -1116,6 +1116,7 @@ dependencies = [
 name = "axa-web-session"
 version = "0.3.5"
 dependencies = [
+ "async-trait",
  "axum",
  "axum_session",
  "axum_session_sqlx",
@@ -1128,6 +1129,7 @@ dependencies = [
  "tower",
  "tower-layer",
  "tower-service",
+ "tracing",
  "uuid",
 ]
 
@@ -3407,15 +3409,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
-name = "iso8601"
-version = "0.6.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ffd3254cf2b0fc53e38414bdba99719f3e269db8a6519731b68a3a90040c41b"
-dependencies = [
- "nom 8.0.0",
-]
-
-[[package]]
 name = "itertools"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5509,16 +5502,13 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rusty_paseto"
-version = "0.10.1"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b899b089a55222bea8ae753faff5554e7c616548c432adfefc444f06507fa26"
+checksum = "388f8a4acd9efda2ba7925f550e459a8fbaf8193aa385d0f8b821075cf02dc05"
 dependencies = [
  "base64 0.22.1",
- "digest 0.10.7",
  "ed25519-dalek 2.2.0",
  "hex",
- "iso8601",
- "rand_core 0.9.5",
  "ring",
  "serde_json",
  "subtle",

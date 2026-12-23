@@ -99,16 +99,53 @@ impl std::fmt::Debug for CacheConfig {
     }
 }
 
-/// `url` with its user and password, if it names any, replaced by `REDACTED`.
+/// `url` with its user and password, if it names any, replaced by `REDACTED`, and the
+/// value of each part of its query that may be one, as `pass` in a `unix:` URL is.
 fn without_credentials(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_string();
+    let (scheme, rest) = match url.split_once("://") {
+        Some((scheme, rest)) => (format!("{scheme}://"), rest),
+        None => (String::new(), url),
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    match authority.rfind('@').and_then(|at| rest.get(at..)) {
-        Some(tail) => format!("{scheme}://REDACTED{tail}"),
-        None => url.to_string(),
-    }
+    let (head, query) = match rest.split_once('?') {
+        // An `@` past the `?` is in a pair's value only if a name comes before it. If not,
+        // the password held a `?`.
+        Some((head, query))
+            if query
+                .split('&')
+                .filter(|pair| pair.contains('@'))
+                .all(|pair| {
+                    pair.split_once('=')
+                        .is_some_and(|(name, _)| !name.contains('@'))
+                }) =>
+        {
+            (head, Some(query))
+        }
+        _ => (rest, None),
+    };
+    let head = match head.rsplit_once('@') {
+        Some((_, host)) => format!("REDACTED@{host}"),
+        None => head.to_string(),
+    };
+    let Some(query) = query else {
+        return format!("{scheme}{head}");
+    };
+    let pairs: Vec<String> = query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((name, _)) if may_be_secret(name) => format!("{name}=REDACTED"),
+            _ => pair.to_string(),
+        })
+        .collect();
+    format!("{scheme}{head}?{}", pairs.join("&"))
+}
+
+/// Whether the part of a query called `name` may hold a secret. One percent-encoded is
+/// not decoded, and may.
+fn may_be_secret(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["pass", "user", "token", "secret", "key", "%"]
+        .iter()
+        .any(|word| name.contains(word))
 }
 
 /// How long one call waits for Redis unless [`CacheConfig::timeout`] says
@@ -947,6 +984,23 @@ mod tests {
             ("redis://cache:6379", "redis://cache:6379"),
             ("redis://cache/0?name=a@b", "redis://cache/0?name=a@b"),
             ("not a url", "not a url"),
+            (
+                "unix:///run/redis.sock?db=1&pass=hunter2",
+                "unix:///run/redis.sock?db=1&pass=REDACTED",
+            ),
+            (
+                "unix:/run/redis.sock?user=app&pass=hunter2@",
+                "unix:/run/redis.sock?user=REDACTED&pass=REDACTED",
+            ),
+            (
+                "unix:///run/redis.sock?p%61ss=hunter2",
+                "unix:///run/redis.sock?p%61ss=REDACTED",
+            ),
+            // A password that was not percent-encoded.
+            ("redis://:hunter2/x@cache", "redis://REDACTED@cache"),
+            ("redis://:hunter2?x@cache", "redis://REDACTED@cache"),
+            ("redis://:hunter2#x@cache", "redis://REDACTED@cache"),
+            (":hunter2@cache:6379", "REDACTED@cache:6379"),
         ] {
             let config = CacheConfig::new(url, "svc", LIVE);
             let text = format!("{config:?}");

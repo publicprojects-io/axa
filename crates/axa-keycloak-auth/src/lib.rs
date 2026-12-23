@@ -97,6 +97,12 @@
 //! These are copies, and a fix to the original does not reach them. Review them
 //! together whenever the original changes.
 //!
+//! Three things here are stricter than the original. In [`abac`], a `$sub` or `$email` in a
+//! rule never matches when the caller has none, where `authentication-verifier` up to 0.10.0
+//! compares it as empty text, which an empty attribute equals. In [`keycloak`], the realm is
+//! fetched over `https` alone with no redirect followed, and a URL holding a password is
+//! refused.
+//!
 //! The copies cite `authorization-attributes.md`, the policy model behind ABAC. It sits
 //! beside `authentication-verifier`, and is not part of this crate.
 //!

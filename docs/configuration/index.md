@@ -240,7 +240,9 @@ and no `DB_URL`, the boot fails with `DB_URL is required in production`.
 **Production requirement**: `DB_URL` must demand TLS, with `sslmode` set to `require`,
 `verify-ca`, or `verify-full` for Postgres, or `ssl-mode` set to `REQUIRED`, `VERIFY_CA`,
 or `VERIFY_IDENTITY` for MySQL. A database on this machine, by loopback address, Unix
-socket, or SQLite file, is exempt. `DB_ALLOW_INSECURE=true` lifts the rule.
+socket, or SQLite file, is exempt, if every host the URL names is on this machine, in its
+address, `host`, and `hostaddr`. A `PGHOSTADDR` naming another machine is refused beside
+it. `DB_ALLOW_INSECURE=true` lifts the rule.
 
 `require` and `REQUIRED` encrypt without checking who answers. Only `verify-full` and
 `VERIFY_IDENTITY` check that, so prefer them where the network is not your own.

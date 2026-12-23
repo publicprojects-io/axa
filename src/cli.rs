@@ -527,12 +527,7 @@ pub fn check_report(
 /// space, so that one failure is one line in whatever collects stderr, and text inside
 /// an error cannot pass for a line of its own.
 fn failure_line(error: &impl std::fmt::Display) -> String {
-    let message = error.to_string();
-    let message: String = message
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    format!("error: {message}")
+    format!("error: {}", crate::error::one_line(error))
 }
 
 /// The exit status for a `main` to return: success for `Ok`, and for an error, failure,

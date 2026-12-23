@@ -13,8 +13,9 @@
 
 use std::{net::IpAddr, num::NonZeroU32, time::Duration};
 
-use axa_request_rate_limit::shared::{
-    SetupError, SharedLimiter, Store, WhenDown, by_client_shared,
+use axa_request_rate_limit::{
+    Verdict,
+    shared::{SetupError, SharedLimiter, Store, WhenDown, by_client_shared},
 };
 use axum::{
     Router,
@@ -208,6 +209,34 @@ async fn the_middleware_lets_a_request_through_within_the_limit_and_refuses_past
 
 #[tokio::test]
 #[ignore = "needs AXA_TEST_REDIS_URL"]
+async fn an_outer_shared_limiter_leaves_an_inner_refusal_as_it_was() {
+    let shared = |store, name: &str, limit| {
+        SharedLimiter::new(store, name, n(limit), n(60), &SECRET, WhenDown::Refuse).unwrap()
+    };
+    let store = redis_store().await;
+    let app = Router::new()
+        .route("/", get(|| async { "ok" }))
+        .layer(from_fn_with_state(
+            shared(store.clone(), "inner", 1),
+            by_client_shared,
+        ))
+        .layer(from_fn_with_state(
+            shared(store, "outer", 100),
+            by_client_shared,
+        ));
+    let ask = || Request::get("/").body(Body::empty()).unwrap();
+    let served = app.clone().oneshot(ask()).await.unwrap();
+    assert_eq!(served.extensions().get::<Verdict>().unwrap().limit, 100);
+    let refused = app.oneshot(ask()).await.unwrap();
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    let verdict = refused.extensions().get::<Verdict>().unwrap();
+    assert!(!verdict.allowed, "{verdict:?}");
+    assert_eq!(verdict.limit, 1);
+    assert_eq!(refused.headers()["ratelimit-limit"], "1");
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_REDIS_URL"]
 async fn redis_replicas_share_one_limit_and_a_window_ends() {
     replicas_share_one_limit(redis_store().await).await;
     a_window_ends(redis_store().await).await;
@@ -272,4 +301,37 @@ async fn a_short_secret_or_a_bad_name_is_refused() {
         );
         assert_eq!(bad.unwrap_err(), SetupError::BadName, "{name}");
     }
+}
+
+/// A statement that waits for the row's lock from one window into the next.
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_count_that_waited_for_its_row_does_not_reset_the_next_window() {
+    let store = postgres().await;
+    let url = std::env::var("AXA_TEST_DB_URL").expect("AXA_TEST_DB_URL");
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let limiter =
+        SharedLimiter::new(store, "late", n(100), n(2), &SECRET, WhenDown::Refuse).unwrap();
+    assert!(limiter.check("k").await.unwrap().allowed);
+    // Hold the row, in the window after this one and with 50 counted in it.
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("UPDATE axa_rate_limits SET window_index = window_index + 1, count = 50")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let ends: i64 = sqlx::query_scalar("SELECT window_index * 2 FROM axa_rate_limits")
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let late = tokio::spawn(async move { limiter.check("k").await.unwrap() });
+    // Let go once that window is open.
+    sqlx::query("SELECT pg_sleep(greatest($1 - extract(epoch FROM clock_timestamp()), 0) + 0.2)")
+        .bind(ends)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    held.commit().await.unwrap();
+    let verdict = late.await.unwrap();
+    assert_eq!(verdict.remaining, 49, "{verdict:?}");
+    assert!((1..=2).contains(&verdict.reset_seconds), "{verdict:?}");
 }

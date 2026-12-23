@@ -450,6 +450,15 @@ impl HttpBody for TrackedBody {
     }
 }
 
+/// Whether a failure to accept is of the one connection, and not of the listener.
+fn is_the_clients(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionRefused, ConnectionReset};
+    matches!(
+        error.kind(),
+        ConnectionAborted | ConnectionRefused | ConnectionReset
+    )
+}
+
 /// Take a slot, then the next connection. Each is safe to cancel, so shutdown can
 /// interrupt this at any point.
 ///
@@ -475,6 +484,11 @@ where
     loop {
         match accept().await {
             Ok((stream, address)) => return (stream, address, slot),
+            // The client went away before it was accepted, and the next one is waiting.
+            // Resting here would let clients that do so hold everyone else up.
+            Err(error) if is_the_clients(&error) => {
+                tracing::debug!(%error, "a connection ended before it was accepted");
+            }
             // Running out of file descriptors, say. It passes, and a tight loop would
             // not help it to.
             Err(error) => {
@@ -966,6 +980,38 @@ mod tests {
         .await;
         assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(started.elapsed() >= Duration::from_secs(1));
+        client.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_leaves_before_it_is_accepted_holds_nobody_up() {
+        use std::io::ErrorKind;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = tokio::spawn(TcpStream::connect(address));
+        let left = std::sync::Mutex::new(vec![
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionRefused,
+        ]);
+        let slots = Arc::new(Semaphore::new(1));
+        let started = tokio::time::Instant::now();
+        let (_stream, _from, _slot) = next_connection(
+            || {
+                let gone = left.lock().unwrap().pop();
+                let listener = &listener;
+                async move {
+                    match gone {
+                        Some(kind) => Err(std::io::Error::from(kind)),
+                        None => listener.accept().await,
+                    }
+                }
+            },
+            &slots,
+        )
+        .await;
+        assert!(left.lock().unwrap().is_empty());
+        assert!(started.elapsed() < Duration::from_secs(1));
         client.await.unwrap().unwrap();
     }
 

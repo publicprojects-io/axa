@@ -51,13 +51,29 @@
 //!
 //! - Call [`sign_in`] when someone signs in. It starts storing the session and
 //!   gives it a new identifier, so one planted beforehand is worthless.
-//! - Call [`sign_out`] when someone signs out.
+//! - Call [`sign_out`] when someone signs out. It ends the session on every replica
+//!   that shares the database: see [Replicas](#replicas).
 //! - A session in use stays alive past its [`SessionOptions::lifetime`], as each
 //!   request extends it. [`layer`] ends one at [`SessionOptions::sign_in_lifetime`]
 //!   after [`sign_in`], however busy, so a stolen cookie stops working in time. The
 //!   next request after that is an anonymous visitor's.
 //! - Call [`persist`] (or [`Session::set_store`]) to store a session for any other
 //!   reason, such as a basket. [`SessionOptions::store_every_visitor`] stores them all.
+//!
+//! # Replicas
+//!
+//! With a database, each request reads its session's row and writes it back, and
+//! nothing of a session stays in memory between requests. So a session ended or
+//! changed on one replica is ended or changed on all of them, for about three short
+//! queries a request that carries a session cookie. [`layer`] also covers what
+//! `axum_session` leaves open:
+//!
+//! - A request dropped part way, as when a client goes away or a timeout ends it, does
+//!   not stop a later [`sign_out`] from deleting the session.
+//! - A request still running when its session is signed out elsewhere does not write
+//!   the session back.
+//! - A session whose row cannot be read is not replaced with an empty one. The row is
+//!   read once more, and if that fails too the answer is `503` and the row is kept.
 //!
 //! # Forms
 //!
@@ -70,15 +86,18 @@
 //! does: `into_make_service_with_connect_info`.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
+    convert::Infallible,
     fmt,
+    future::poll_fn,
     marker::PhantomData,
-    sync::{Arc, Mutex, PoisonError},
+    pin::{Pin, pin},
+    sync::{Arc, Mutex, PoisonError, Weak},
     task::{Context, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use axum_session::{DatabasePool, IdGenerator};
+use axum_session::{DatabaseError, DatabasePool, IdGenerator};
 pub use axum_session::{
     Key, ReadOnlySession, SameSite, Session, SessionConfig, SessionError, SessionLayer,
     SessionMode, SessionNullPool, SessionStore,
@@ -356,6 +375,13 @@ impl SessionOptions {
 /// does not cause opt-in mode to discard storage on the next request.
 const STORED_KEY: &str = "axa.stored";
 
+/// Set on every session a database keeps. A session that comes back with none of this
+/// crate's marks may be one whose row could not be read.
+const KEPT_KEY: &str = "axa.kept";
+
+/// Set by [`sign_out`], so [`layer`] deletes the row itself.
+const SIGNED_OUT_KEY: &str = "axa.signed_out";
+
 /// Where a form's token lives in the session.
 const CSRF_KEY: &str = "axa.csrf";
 
@@ -392,11 +418,17 @@ where
     session.renew();
 }
 
-/// End `session`, here and in the store.
+/// End `session`, here and in the store. Its data is gone at once, and [`layer`]
+/// deletes its row before the response is sent. If the database cannot delete it, the
+/// response is a `503`, as the session has not ended.
 pub fn sign_out<T>(session: &Session<T>)
 where
     T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
 {
+    // `destroy` alone only takes effect once `axum_session` counts no other request,
+    // and a dropped request is counted for good.
+    session.clear();
+    session.set(SIGNED_OUT_KEY, true);
     session.destroy();
 }
 
@@ -450,7 +482,13 @@ pub async fn store<T>(client: Option<T>, options: &SessionOptions) -> Result<Ses
 where
     T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
 {
-    Ok(SessionStore::new(client, options.config()?).await?)
+    let mut config = options.config()?;
+    if client.is_some() {
+        // The database is the one truth: a session held in memory would outlive its
+        // end on another replica.
+        config = config.with_memory_lifetime(time::Duration::ZERO);
+    }
+    Ok(SessionStore::new(client, config).await?)
 }
 
 /// A store held in this process. Replicas do not share it, and a restart loses it.
@@ -493,11 +531,14 @@ pub fn postgres_table_sql(table_name: &str) -> String {
 /// The layer that gives handlers a [`Session`], ending each at the options'
 /// [`SessionOptions::sign_in_lifetime`] after [`sign_in`], and keeping anonymous
 /// visitors from persisting a session via unsigned `store` cookies in opt-in mode.
+///
+/// `options` are those `store` was made with. See [Replicas](crate#replicas) for what
+/// it does with a database, and call it inside a Tokio runtime.
 #[must_use]
 pub fn layer<T>(
     store: SessionStore<T>,
     options: &SessionOptions,
-) -> Stack<SignInDeadline<T>, SessionLayer<T>>
+) -> Stack<SignInDeadline<T>, SessionScope<T>>
 where
     T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
 {
@@ -506,10 +547,294 @@ where
         store_every_visitor: options.store_every_visitor,
         signed_cookies: options.signing_key.is_some(),
         cookie_name: options.cookie_name.clone(),
+        table_name: options.table_name.clone(),
         fresh_ids: Arc::clone(&options.fresh_ids),
         pool: PhantomData,
     };
-    Stack::new(deadline, SessionLayer::new(store))
+    let scope = SessionScope {
+        store,
+        cookie_name: options.cookie_name.clone(),
+        live: Arc::default(),
+    };
+    Stack::new(deadline, scope)
+}
+
+type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// The stores of the requests now running, each by the session cookie they sent.
+type Live<T> = Arc<Mutex<HashMap<String, Weak<SessionStore<T>>>>>;
+
+/// The part of [`layer`] that runs `axum_session`, and decides how long what it holds in
+/// memory lasts.
+///
+/// `axum_session` counts the requests using each session, and deletes one only when the
+/// count is zero. A request dropped part way is never taken off the count. So with a
+/// database, requests share a store only while they run, and only with those that sent
+/// the same cookie, and the count goes with it.
+pub struct SessionScope<T>
+where
+    T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
+{
+    store: SessionStore<T>,
+    cookie_name: String,
+    live: Live<T>,
+}
+
+impl<T> Clone for SessionScope<T>
+where
+    T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
+{
+    fn clone(&self) -> Self {
+        Self {
+            store: self.store.clone(),
+            cookie_name: self.cookie_name.clone(),
+            live: Arc::clone(&self.live),
+        }
+    }
+}
+
+impl<T> fmt::Debug for SessionScope<T>
+where
+    T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Never the live stores, which hold sessions by their cookies.
+        f.debug_struct("SessionScope").finish_non_exhaustive()
+    }
+}
+
+/// A running request's hold on its store. The last to go takes the store with it.
+struct Hold<T>
+where
+    T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
+{
+    store: Arc<SessionStore<T>>,
+    shared: Option<(String, Live<T>)>,
+}
+
+impl<T> Drop for Hold<T>
+where
+    T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
+{
+    fn drop(&mut self) {
+        if let Some((cookie, live)) = &self.shared {
+            let mut live = live.lock().unwrap_or_else(PoisonError::into_inner);
+            // A store is only ever taken up under this lock, so one hold is this one.
+            if Arc::strong_count(&self.store) == 1 {
+                live.remove(cookie);
+            }
+        }
+    }
+}
+
+impl<T> SessionScope<T>
+where
+    T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
+{
+    /// The store for a request that sent `cookie`, shared with those now running that
+    /// sent the same, or one of its own if it sent none.
+    async fn hold(&self, cookie: Option<String>) -> Result<Hold<T>, SessionError> {
+        if !self.store.is_persistent() {
+            return Ok(Hold {
+                store: Arc::new(self.store.clone()),
+                shared: None,
+            });
+        }
+        let config = self
+            .store
+            .config
+            .clone()
+            .with_database_initiation(false)
+            .with_memory_lifetime(time::Duration::ZERO);
+        let own = Arc::new(SessionStore::new(self.store.client.clone(), config).await?);
+        let Some(cookie) = cookie else {
+            return Ok(Hold {
+                store: own,
+                shared: None,
+            });
+        };
+        let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+        let store = if let Some(held) = live.get(&cookie).and_then(Weak::upgrade) {
+            held
+        } else {
+            live.insert(cookie.clone(), Arc::downgrade(&own));
+            own
+        };
+        drop(live);
+        Ok(Hold {
+            store,
+            shared: Some((cookie, Arc::clone(&self.live))),
+        })
+    }
+}
+
+impl<S, T> Layer<S> for SessionScope<T>
+where
+    T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
+{
+    type Service = SessionScopeService<S, T>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        // Making a service starts `axum_session`'s sweep of expired sessions, once in a
+        // process, and it must be over the store that lasts.
+        drop(SessionLayer::new(self.store.clone()).layer(()));
+        SessionScopeService {
+            inner,
+            scope: self.clone(),
+        }
+    }
+}
+
+/// The service [`SessionScope`] makes.
+pub struct SessionScopeService<S, T>
+where
+    T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
+{
+    inner: S,
+    scope: SessionScope<T>,
+}
+
+impl<S: Clone, T> Clone for SessionScopeService<S, T>
+where
+    T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
+{
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            scope: self.scope.clone(),
+        }
+    }
+}
+
+impl<S, T> fmt::Debug for SessionScopeService<S, T>
+where
+    T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionScopeService")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a request was stopped before `axum_session` could write its session.
+enum Stopped<B> {
+    /// Its session's row is there and was not read. Run it again.
+    Again(http::Request<B>),
+    /// The database failed.
+    Unavailable,
+}
+
+/// How [`SignInDeadlineService`], inside `axum_session`, stops a request that
+/// `axum_session` would otherwise finish by writing or deleting the session. It fills the
+/// slot and waits, and [`SessionScopeService`] drops the request.
+struct Stop<B> {
+    /// Whether the request may still be run again.
+    may_repeat: bool,
+    slot: Arc<Mutex<Option<Stopped<B>>>>,
+}
+
+impl<B> Clone for Stop<B> {
+    fn clone(&self) -> Self {
+        Self {
+            may_repeat: self.may_repeat,
+            slot: Arc::clone(&self.slot),
+        }
+    }
+}
+
+impl<B> Stop<B> {
+    async fn stop<R>(&self, why: Stopped<B>) -> R {
+        *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
+        std::future::pending().await
+    }
+
+    async fn unavailable<R>(&self, error: &DatabaseError) -> R {
+        tracing::error!(%error, "session_store_unavailable");
+        self.stop(Stopped::Unavailable).await
+    }
+
+    fn stopped(&self) -> Option<Stopped<B>> {
+        self.slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
+
+fn unavailable<R: Default>() -> http::Response<R> {
+    let mut response = http::Response::new(R::default());
+    *response.status_mut() = http::StatusCode::SERVICE_UNAVAILABLE;
+    response.headers_mut().insert(
+        http::header::RETRY_AFTER,
+        http::HeaderValue::from_static("1"),
+    );
+    response
+}
+
+impl<S, T, B, R> Service<http::Request<B>> for SessionScopeService<S, T>
+where
+    S: Clone + Send + Sync + 'static,
+    T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
+    SessionLayer<T>: Layer<S>,
+    <SessionLayer<T> as Layer<S>>::Service:
+        Service<http::Request<B>, Response = http::Response<R>, Error = Infallible> + Send,
+    <<SessionLayer<T> as Layer<S>>::Service as Service<http::Request<B>>>::Future: Send,
+    B: Send + 'static,
+    R: Default,
+{
+    type Response = http::Response<R>;
+    type Error = Infallible;
+    type Future = BoxFuture<Result<Self::Response, Self::Error>>;
+
+    /// Always ready: the service inside is waited for in [`Service::call`].
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, mut request: http::Request<B>) -> Self::Future {
+        let inner = self.inner.clone();
+        let scope = self.scope.clone();
+        Box::pin(async move {
+            for may_repeat in [true, false] {
+                // The second time it runs alone, as those it ran with may hold the
+                // session as it was not read.
+                let cookie = may_repeat
+                    .then(|| named_cookies(request.headers(), &scope.cookie_name))
+                    .flatten();
+                let hold = match scope.hold(cookie).await {
+                    Ok(hold) => hold,
+                    Err(error) => {
+                        tracing::error!(%error, "session_store_unavailable");
+                        return Ok(unavailable());
+                    }
+                };
+                let stop = Stop {
+                    may_repeat,
+                    slot: Arc::default(),
+                };
+                request.extensions_mut().insert(stop.clone());
+                let mut service =
+                    SessionLayer::new(SessionStore::clone(&hold.store)).layer(inner.clone());
+                poll_fn(|cx| service.poll_ready(cx)).await?;
+                let mut answer = pin!(service.call(request));
+                let ended = poll_fn(|cx| {
+                    if let Poll::Ready(response) = answer.as_mut().poll(cx) {
+                        return Poll::Ready(Ok(response));
+                    }
+                    // Filled only while the line above ran, so nothing needs waking.
+                    stop.stopped()
+                        .map_or(Poll::Pending, |why| Poll::Ready(Err(why)))
+                })
+                .await;
+                match ended {
+                    Ok(response) => return response,
+                    Err(Stopped::Again(same)) => request = same,
+                    Err(Stopped::Unavailable) => return Ok(unavailable()),
+                }
+            }
+            Ok(unavailable())
+        })
+    }
 }
 
 /// The part of [`layer`] that ends a session at its time after sign-in. It runs
@@ -519,6 +844,7 @@ pub struct SignInDeadline<T> {
     store_every_visitor: bool,
     signed_cookies: bool,
     cookie_name: String,
+    table_name: String,
     fresh_ids: Arc<Mutex<FreshIds>>,
     pool: PhantomData<fn() -> T>,
 }
@@ -530,6 +856,7 @@ impl<T> Clone for SignInDeadline<T> {
             store_every_visitor: self.store_every_visitor,
             signed_cookies: self.signed_cookies,
             cookie_name: self.cookie_name.clone(),
+            table_name: self.table_name.clone(),
             fresh_ids: Arc::clone(&self.fresh_ids),
             pool: PhantomData,
         }
@@ -582,79 +909,175 @@ impl<S, T> fmt::Debug for SignInDeadlineService<S, T> {
     }
 }
 
-fn has_named_cookie(headers: &http::HeaderMap, name: &str) -> bool {
-    headers
+/// Every value sent for the cookie `name`, as sent, or `None` if none was.
+fn named_cookies(headers: &http::HeaderMap, name: &str) -> Option<String> {
+    let values: Vec<&str> = headers
         .get_all(http::header::COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|header| header.split(';'))
-        .any(|pair| {
-            pair.trim_start()
-                .split_once('=')
-                .is_some_and(|(cookie, _)| cookie.trim_end() == name)
-        })
+        .filter_map(|pair| pair.trim_start().split_once('='))
+        .filter(|(cookie, _)| cookie.trim_end() == name)
+        .map(|(_, value)| value)
+        .collect();
+    (!values.is_empty()).then(|| values.join(";"))
+}
+
+/// Whether `session` holds any of this crate's marks, and so was read from its row, or
+/// was made in this process.
+fn is_marked<T>(session: &Session<T>) -> bool
+where
+    T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
+{
+    [KEPT_KEY, STORED_KEY, SIGNED_OUT_KEY]
+        .into_iter()
+        .any(|key| session.get::<bool>(key).is_some())
+        || session.get::<u64>(SIGNED_IN_KEY).is_some()
+        || session.get::<String>(CSRF_KEY).is_some()
+}
+
+impl<T> SignInDeadline<T>
+where
+    T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
+{
+    /// Keep an anonymous visitor from storing a session, and end one past its time
+    /// after sign-in.
+    fn apply(&self, session: &Session<T>, sent_cookie: bool) {
+        // Allow small multi-replica clock skew (30s) without invalidating freshly
+        // signed-in sessions, while still rejecting timestamps far in the future.
+        const CLOCK_SKEW_TOLERANCE_MS: u64 = 30_000;
+        if !self.store_every_visitor {
+            let was_fresh = self
+                .fresh_ids
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(&session.get_session_id());
+            let unsigned_cookie = !self.signed_cookies && sent_cookie;
+            if was_fresh
+                && !unsigned_cookie
+                && session.get::<u64>(SIGNED_IN_KEY).is_none()
+                && session.get::<String>(CSRF_KEY).is_none()
+                && !session.get::<bool>(STORED_KEY).unwrap_or(false)
+            {
+                session.set_store(false);
+            }
+        }
+        let Some(at) = session.get::<u64>(SIGNED_IN_KEY) else {
+            return;
+        };
+        let now = now_ms();
+        let expired = match now.checked_sub(at) {
+            Some(age) => age >= self.lifetime_ms,
+            None => at
+                .checked_sub(now)
+                .is_none_or(|ahead| ahead > CLOCK_SKEW_TOLERANCE_MS),
+        };
+        if expired {
+            // Wipe data and stop persisting the expired session without setting
+            // `destroy`, so a `POST /login` handler arriving with an expired cookie
+            // can call `sign_in(&session)` and establish a fresh one. Skip
+            // `renew()` in opt-in mode so expired requests do not leak unused
+            // IDs into `fresh_ids`.
+            session.clear();
+            session.set_store(false);
+            if self.store_every_visitor {
+                session.renew();
+            }
+        }
+    }
+
+    /// Settle `session` with the database once the handler has run, before
+    /// `axum_session` writes it. `kept` is whether it was in the database when the
+    /// request began, and `signed_in` when it had been signed in by then.
+    async fn settle(
+        &self,
+        client: &T,
+        session: &Session<T>,
+        kept: bool,
+        signed_in: Option<u64>,
+    ) -> Result<(), DatabaseError> {
+        let id = session.get_session_id();
+        if session.get::<bool>(SIGNED_OUT_KEY).is_some() {
+            return client.delete_one_by_id(&id, &self.table_name).await;
+        }
+        // A handler that signed in gives the session a new identifier and row.
+        if kept
+            && signed_in == session.get::<u64>(SIGNED_IN_KEY)
+            && !client.exists(&id, &self.table_name).await?
+        {
+            // It ended elsewhere while the handler ran. Writing it would bring it back.
+            session.clear();
+            session.destroy();
+            return Ok(());
+        }
+        if session.get::<bool>(KEPT_KEY).is_none() {
+            session.set(KEPT_KEY, true);
+        }
+        Ok(())
+    }
 }
 
 impl<S, T, B> Service<http::Request<B>> for SignInDeadlineService<S, T>
 where
-    S: Service<http::Request<B>>,
+    S: Service<http::Request<B>> + Clone + Send + 'static,
+    S::Response: Send,
+    S::Error: Send,
+    S::Future: Send,
     T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
+    B: Send + 'static,
 {
     type Response = S::Response;
     type Error = S::Error;
-    type Future = S::Future;
+    type Future = BoxFuture<Result<S::Response, S::Error>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, request: http::Request<B>) -> Self::Future {
-        // Allow small multi-replica clock skew (30s) without invalidating freshly
-        // signed-in sessions, while still rejecting timestamps far in the future.
-        const CLOCK_SKEW_TOLERANCE_MS: u64 = 30_000;
-        let has_session_cookie = !self.deadline.signed_cookies
-            && has_named_cookie(request.headers(), &self.deadline.cookie_name);
-        if let Some(session) = request.extensions().get::<Session<T>>() {
-            if !self.deadline.store_every_visitor {
+    fn call(&mut self, mut request: http::Request<B>) -> Self::Future {
+        // Taken out, so that a request handed back does not hold itself.
+        let stop = request.extensions_mut().remove::<Stop<B>>();
+        let session = request.extensions().get::<Session<T>>().cloned();
+        let sent_cookie = named_cookies(request.headers(), &self.deadline.cookie_name).is_some();
+        let deadline = self.deadline.clone();
+        // The clone may not be ready, and the one polled is.
+        let clone = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, clone);
+        Box::pin(async move {
+            let (Some(session), Some(stop)) = (session, stop) else {
+                return inner.call(request).await;
+            };
+            let client = session.get_store().client.clone();
+            if let Some(client) = &client
+                && sent_cookie
+                && !is_marked(&session)
+            {
+                // `axum_session` makes an empty session when a row is not there and when
+                // it cannot be read, and only the first may be written.
                 let id = session.get_session_id();
-                let was_fresh = self
-                    .deadline
-                    .fresh_ids
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take(&id);
-                if was_fresh
-                    && !has_session_cookie
-                    && session.get::<u64>(SIGNED_IN_KEY).is_none()
-                    && session.get::<String>(CSRF_KEY).is_none()
-                    && !session.get::<bool>(STORED_KEY).unwrap_or(false)
-                {
-                    session.set_store(false);
-                }
-            }
-            if let Some(at) = session.get::<u64>(SIGNED_IN_KEY) {
-                let now = now_ms();
-                let expired = match now.checked_sub(at) {
-                    Some(age) => age >= self.deadline.lifetime_ms,
-                    None => at
-                        .checked_sub(now)
-                        .is_none_or(|ahead| ahead > CLOCK_SKEW_TOLERANCE_MS),
-                };
-                if expired {
-                    // Wipe data and stop persisting the expired session without setting
-                    // `destroy`, so a `POST /login` handler arriving with an expired cookie
-                    // can call `sign_in(&session)` and establish a fresh one. Skip
-                    // `renew()` in opt-in mode so expired requests do not leak unused
-                    // IDs into `fresh_ids`.
-                    session.clear();
-                    session.set_store(false);
-                    if self.deadline.store_every_visitor {
-                        session.renew();
+                match client.load(&id, &deadline.table_name).await {
+                    Ok(Some(_)) if stop.may_repeat => {
+                        return stop.stop(Stopped::Again(request)).await;
                     }
+                    // Signed out, or expired: an anonymous visitor with an old cookie.
+                    Ok(None) if !deadline.store_every_visitor => session.set_store(false),
+                    // Read twice now: a row with no mark, from an earlier version, or one
+                    // the database key does not open.
+                    Ok(_) => {}
+                    Err(error) => return stop.unavailable(&error).await,
                 }
             }
-        }
-        self.inner.call(request)
+            deadline.apply(&session, sent_cookie);
+            let kept = is_marked(&session);
+            let signed_in = session.get::<u64>(SIGNED_IN_KEY);
+            let response = inner.call(request).await?;
+            if let Some(client) = &client
+                && let Err(error) = deadline.settle(client, &session, kept, signed_in).await
+            {
+                return stop.unavailable(&error).await;
+            }
+            Ok(response)
+        })
     }
 }
 
@@ -678,6 +1101,7 @@ mod tests {
             store_every_visitor: false,
             signed_cookies: false,
             cookie_name: "session".to_string(),
+            table_name: "sessions".to_string(),
             fresh_ids: std::sync::Arc::default(),
             pool: std::marker::PhantomData,
         };

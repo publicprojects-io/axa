@@ -141,6 +141,7 @@ The `session` feature provides:
 - Signed cookies, and session data encrypted in the database, with both keys required in production
 - Form tokens against cross-site request forgery, with `csrf_token` and `csrf_verify`
 - A session that ends a fixed time after sign-in, however busy
+- A sign-out that takes effect on every replica at once
 - Nothing stored for an anonymous visitor until `sign_in`
 
 ---

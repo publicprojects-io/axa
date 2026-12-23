@@ -336,22 +336,49 @@ fn secret_shaped(name: &str) -> bool {
     SECRET_WORDS.iter().any(|word| name.contains(word))
 }
 
+/// Where the `@` that ends a URL's user and password is, in what follows `://`. It
+/// takes the last `@`, because a password may hold `/`, `?`, `#`, or `@` unescaped. An
+/// `@` in the value of a query's pair, as in `h/db?email=a@example.com`, is not one,
+/// but only where what comes before the query can be a host and a path.
+fn userinfo_end(rest: &str) -> Option<usize> {
+    let last = rest.rfind('@')?;
+    let (head, tail) = rest.split_at(rest.find(['?', '#']).unwrap_or(rest.len()));
+    if !tail.contains('@') {
+        return Some(last);
+    }
+    let authority = head.split('/').next().unwrap_or("");
+    let is_host = authority.ends_with(']')
+        || authority
+            .rsplit_once(':')
+            .is_none_or(|(_, port)| port.bytes().all(|byte| byte.is_ascii_digit()));
+    let in_values = tail.starts_with('?')
+        && tail
+            .split(['?', '&', '#'])
+            .filter(|pair| pair.contains('@'))
+            .all(|pair| {
+                pair.split_once('=')
+                    .is_some_and(|(name, _)| !name.contains('@'))
+            });
+    if in_values && (head.contains('@') || is_host) {
+        head.rfind('@')
+    } else {
+        Some(last)
+    }
+}
+
 /// Hide the password in `scheme://user:password@host`, or the whole of
-/// `scheme://token@host`. It takes the last `@`, because a password may hold
-/// `/` or `@` unescaped.
+/// `scheme://token@host`: see [`userinfo_end`].
 fn redact_userinfo(value: &str) -> String {
     let Some((scheme, rest)) = value.split_once("://") else {
         return value.to_string();
     };
-    let tail_start = rest.find(['?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(tail_start);
-    let Some(at) = authority.rfind('@') else {
+    let Some(at) = userinfo_end(rest) else {
         return value.to_string();
     };
-    let (userinfo, host) = authority.split_at(at);
+    let (userinfo, host) = rest.split_at(at);
     match userinfo.split_once(':') {
-        Some((user, _)) => format!("{scheme}://{user}:{REDACTED}{host}{tail}"),
-        None => format!("{scheme}://{REDACTED}{host}{tail}"),
+        Some((user, _)) => format!("{scheme}://{user}:{REDACTED}{host}"),
+        None => format!("{scheme}://{REDACTED}{host}"),
     }
 }
 
@@ -721,7 +748,8 @@ impl<F: Fn(&str) -> Option<String>> Settings<F> {
     /// The value of `name`, or of the file `{name}_FILE` names, so that a secret can be
     /// mounted as a file rather than set in the environment. The file's last line ending
     /// is dropped, and a file of blanks counts as unset. Both set, or a file that cannot
-    /// be read, is a problem, and gives `None`.
+    /// be read, is a problem, and gives `None`. The problem names the variable and not
+    /// its value, which may be the secret, set under the wrong name.
     pub fn secret(&self, name: &str) -> Option<String> {
         let file_name = format!("{name}_FILE");
         match (self.optional(name), self.optional(&file_name)) {
@@ -737,7 +765,11 @@ impl<F: Fn(&str) -> Option<String>> Settings<F> {
                     (!text.trim().is_empty()).then(|| text.to_string())
                 }
                 Err(error) => {
-                    self.problem(format!("{file_name}={path:?} cannot be read: {error}"));
+                    // Not its value, which is the secret itself when someone sets
+                    // the wrong one of the two names.
+                    self.problem(format!(
+                        "the file {file_name} names cannot be read: {error}"
+                    ));
                     None
                 }
             },
@@ -898,34 +930,51 @@ fn decode_query_component(raw: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Whether a connection string keeps its traffic private: it demands TLS, or it goes
-/// no further than this machine. An address that cannot be read, or a database this
-/// does not know, counts as neither, so it fails closed.
+/// How far a connection string lets its traffic go unencrypted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Traffic {
+    /// Nowhere: it demands TLS, or the database is a file.
+    Private,
+    /// No further than this machine. `postgres` is whether a Postgres driver reads it,
+    /// and so `PGHOSTADDR` too.
+    Local { postgres: bool },
+    /// It may cross a network.
+    Exposed,
+}
+
+/// How far a connection string lets its traffic go unencrypted. An address that cannot
+/// be read, or a database this does not know, counts as [`Traffic::Exposed`], so it
+/// fails closed.
 ///
 /// Postgres demands TLS with `sslmode` of `require`, `verify-ca`, or `verify-full`, and
 /// MySQL and MariaDB with `ssl-mode` of `REQUIRED`, `VERIFY_CA`, or `VERIFY_IDENTITY`.
 /// `require` and `REQUIRED` count, though they encrypt without checking who answers:
 /// only `verify-full` and `VERIFY_IDENTITY` check that. A SQLite database is a file on
 /// this machine, so it always stays private.
-fn stays_private(uri: &str) -> bool {
+///
+/// The drivers read one URL differently, so it must be private as any of them reads it.
+/// Some take the last of a repeated parameter, or either spelling of `sslmode`: each one
+/// given must demand TLS. Some take `host` or `hostaddr` in place of the address, some
+/// add them to it, and some pass `hostaddr` over: every host named must be local.
+fn traffic(uri: &str) -> Traffic {
     if uri
         .get(..7)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("sqlite:"))
     {
-        return true;
+        return Traffic::Private;
     }
     // Strip any fragment before parsing authority or query parameters.
     let uri = uri.split_once('#').map_or(uri, |(before, _)| before);
     let Some((scheme, rest)) = uri.split_once("://") else {
-        return false;
+        return Traffic::Exposed;
     };
-    let is_postgres = match scheme.to_ascii_lowercase().as_str() {
+    let postgres = match scheme.to_ascii_lowercase().as_str() {
         "postgres" | "postgresql" => true,
         "mysql" | "mariadb" => false,
-        _ => return false,
+        _ => return Traffic::Exposed,
     };
     let (location, query) = rest.split_once('?').unwrap_or((rest, ""));
-    let mut parsed_params: Vec<(String, String)> = Vec::new();
+    let mut parameters: Vec<(String, String)> = Vec::new();
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
         let Some((raw_name, raw_value)) = pair.split_once('=') else {
             continue;
@@ -934,55 +983,62 @@ fn stays_private(uri: &str) -> bool {
             decode_query_component(raw_name),
             decode_query_component(raw_value),
         ) else {
-            return false;
+            return Traffic::Exposed;
         };
-        parsed_params.push((name, value));
+        parameters.push((name, value));
     }
-    // The last of a repeated parameter wins, as it does in the driver.
-    let parameter = |names: &[&str]| {
-        parsed_params
+    // Every value given for a parameter, in order.
+    let given = |wanted: &'static str| {
+        parameters
             .iter()
-            .rev()
-            .find(|(name, _)| names.contains(&name.as_str()))
+            .filter(move |(name, value)| name == wanted && !value.is_empty())
             .map(|(_, value)| value.as_str())
     };
-    let (ssl_params, demanding): (&[&str], &[&str]) = if is_postgres {
-        (&["sslmode"], &["require", "verify-ca", "verify-full"])
+    let (own, other, demanding) = if postgres {
+        (
+            "sslmode",
+            "ssl-mode",
+            ["require", "verify-ca", "verify-full"],
+        )
     } else {
-        (&["ssl-mode"], &["required", "verify_ca", "verify_identity"])
+        (
+            "ssl-mode",
+            "sslmode",
+            ["required", "verify_ca", "verify_identity"],
+        )
     };
-    if parameter(ssl_params)
-        .is_some_and(|mode| demanding.iter().any(|safe| mode.eq_ignore_ascii_case(safe)))
-    {
-        return true;
+    let demands = |mode: &str| demanding.iter().any(|safe| mode.eq_ignore_ascii_case(safe));
+    if given(own).next().is_some() && given(own).chain(given(other)).all(demands) {
+        return Traffic::Private;
     }
     let authority = location.split('/').next().unwrap_or("");
     let address = authority.rsplit('@').next().unwrap_or("");
-    if is_postgres {
-        let hostaddr = parameter(&["hostaddr"]).filter(|value| !value.is_empty());
-        let host = parameter(&["host"]).filter(|value| !value.is_empty());
-        if hostaddr.is_some() || host.is_some() {
-            // `hostaddr` always overrides `host` for TCP in libpq/sqlx-postgres; fail
-            // closed if either parameter names a non-local host.
-            let addr_ok = hostaddr.is_none_or(|list| {
-                list.split(',')
-                    .all(|entry| matches!(entry, "127.0.0.1" | "::1"))
-            });
-            let host_ok = host.is_none_or(|list| list.split(',').all(is_local_postgres_host));
-            return addr_ok && host_ok;
-        }
-        // Multi-host Postgres URIs (`host1:5432,host2:5432`) must keep every host local.
-        return !address.is_empty()
-            && address
-                .split(',')
-                .all(|entry| authority_host(entry).is_some_and(is_loopback_host));
+    let address_is_local = |entry: &str| authority_host(entry).is_some_and(is_loopback_host);
+    let local = if postgres {
+        let named = !address.is_empty() || given("host").chain(given("hostaddr")).next().is_some();
+        // A Postgres address, `host`, and `hostaddr` may each list several.
+        named
+            && (address.is_empty() || address.split(',').all(address_is_local))
+            && given("host").all(|list| list.split(',').all(is_local_postgres_host))
+            && given("hostaddr").all(is_loopback_list)
+    } else if address.is_empty() {
+        // MySQL and MariaDB pass `host` and `hostaddr` over: only a local address, or a
+        // Unix `socket` with none, stays on this machine.
+        given("socket").next().is_some() && given("socket").all(|socket| socket.starts_with('/'))
+    } else {
+        !address.contains(',') && address_is_local(address)
+    };
+    if local {
+        Traffic::Local { postgres }
+    } else {
+        Traffic::Exposed
     }
-    // MySQL/MariaDB ignore Postgres `host`/`hostaddr`; only a local authority or a local
-    // Unix `socket` with an empty host stays private.
-    if address.is_empty() {
-        return parameter(&["socket"]).is_some_and(|socket| socket.starts_with('/'));
-    }
-    !address.contains(',') && authority_host(address).is_some_and(is_loopback_host)
+}
+
+/// Whether every address in a comma-separated `hostaddr` is loopback.
+fn is_loopback_list(list: &str) -> bool {
+    list.split(',')
+        .all(|entry| matches!(entry.trim(), "127.0.0.1" | "::1"))
 }
 
 /// Extract the host part of a single `host[:port]` or `[ipv6][:port]` authority entry.
@@ -1023,9 +1079,25 @@ fn database_uri<F: Fn(&str) -> Option<String>>(
         return Err(Error::string(problem));
     }
     match uri {
+        // `PGHOSTADDR` moves a Postgres connection to another machine, whatever host the
+        // URL names.
         Some(uri)
             if environment.is_production_like()
-                && !stays_private(&uri)
+                && traffic(&uri) == (Traffic::Local { postgres: true })
+                && vars
+                    .optional("PGHOSTADDR")
+                    .is_some_and(|list| !is_loopback_list(&list))
+                && !vars.flag("DB_ALLOW_INSECURE", false) =>
+        {
+            Err(Error::string(
+                "PGHOSTADDR sends DB_URL's connections to another machine, and DB_URL does \
+                 not demand TLS: unset PGHOSTADDR, or set sslmode to require, verify-ca, or \
+                 verify-full, unless DB_ALLOW_INSECURE is set",
+            ))
+        }
+        Some(uri)
+            if environment.is_production_like()
+                && traffic(&uri) == Traffic::Exposed
                 && !vars.flag("DB_ALLOW_INSECURE", false) =>
         {
             Err(Error::string(
@@ -1638,6 +1710,16 @@ mod tests {
             "postgres://localhost:pw@db.internal/app",
             "postgres://localhost/app?hostaddr=10.0.0.5",
             "postgres://db.internal/app?hostaddr=127.0.0.1&host=db.internal",
+            // Each is local, or demands TLS, only as one driver reads it.
+            "postgres://me:pw@db.internal/app?hostaddr=127.0.0.1",
+            "postgres://me:pw@db.internal/app?host=localhost",
+            "postgres://me:pw@db.internal/app?host=/var/run/postgresql",
+            "postgres:///app?host=db.internal&host=localhost",
+            "postgres://me:pw@db.internal/app?sslmode=require&ssl-mode=disable",
+            "postgres://me:pw@db.internal/app?ssl-mode=disable&sslmode=require",
+            "postgres://me:pw@db.internal/app?sslmode=disable&sslmode=require",
+            "mysql://me:pw@db.internal/app?ssl-mode=REQUIRED&sslmode=DISABLED",
+            "mysql://me:pw@/app?socket=relative.sock&socket=/var/run/mysqld/mysqld.sock",
             "postgres://db.internal/app?hostaddr=10.0.0.5&host=localhost",
             "postgres://localhost:5432,db.internal:5432/app",
             "postgres://[::1]:5432,db.internal:5432/app",
@@ -1851,12 +1933,41 @@ mod tests {
             "postgres:///app?host=/var/run/postgresql",
             "postgres:///app?host=%2fvar%2frun%2fpostgresql",
             "postgres://localhost:5432,127.0.0.1:5433/app",
-            "postgres://db.internal/app?hostaddr=127.0.0.1",
+            "postgres://localhost/app?hostaddr=127.0.0.1&host=localhost",
+            "postgres://db.internal/app?sslmode=require&ssl-mode=require",
         ] {
             assert!(
                 with(&[("DB_URL", uri)], &Environment::Production).is_ok(),
                 "{uri}"
             );
+        }
+    }
+
+    #[test]
+    fn production_refuses_a_pghostaddr_that_leaves_this_machine_in_the_clear() {
+        let local = ("DB_URL", "postgres://me:pw@localhost/app");
+        for address in ["10.0.0.5", "127.0.0.1,10.0.0.5"] {
+            let moved = ("PGHOSTADDR", address);
+            let error = with(&[local, moved], &Environment::Production)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("PGHOSTADDR"), "{error}");
+            assert!(!error.contains("pw"), "{error}");
+            let allowed = [local, moved, ("DB_ALLOW_INSECURE", "true")];
+            assert!(with(&allowed, &Environment::Production).is_ok());
+            assert!(with(&[local, moved], &Environment::Development).is_ok());
+            for unmoved in [
+                "postgres://db.internal/app?sslmode=require",
+                "mysql://me:pw@localhost/app",
+                "sqlite://app.db",
+            ] {
+                let pairs = [("DB_URL", unmoved), moved];
+                assert!(with(&pairs, &Environment::Production).is_ok(), "{unmoved}");
+            }
+        }
+        for address in ["127.0.0.1", "::1", " "] {
+            let pairs = [local, ("PGHOSTADDR", address)];
+            assert!(with(&pairs, &Environment::Production).is_ok(), "{address}");
         }
     }
 
@@ -2536,6 +2647,22 @@ mod tests {
             ("postgres://me:p/w@h/db", "postgres://me:[redacted]@h/db"),
             ("postgres://me:p@w@h/db", "postgres://me:[redacted]@h/db"),
             ("redis://token@h", "redis://[redacted]@h"),
+            // A password that was not percent-encoded.
+            ("postgres://me:p?w@h/db", "postgres://me:[redacted]@h/db"),
+            ("postgres://me:p#w@h/db", "postgres://me:[redacted]@h/db"),
+            ("postgres://me:12?w@h/db", "postgres://me:[redacted]@h/db"),
+            ("postgres://me:p@w?x@h/db", "postgres://me:[redacted]@h/db"),
+            ("postgres://me:p?w=1@h/db", "postgres://me:[redacted]@h/db"),
+            ("redis://to?ken@h", "redis://[redacted]@h"),
+            // An address in a query is not one.
+            (
+                "postgres://me:pw@h:5432/db?email=a@example.com",
+                "postgres://me:[redacted]@h:5432/db?email=a@example.com",
+            ),
+            (
+                "postgres://[::1]/db?email=a@example.com",
+                "postgres://[::1]/db?email=a@example.com",
+            ),
             ("postgres://h:5432/db", "postgres://h:5432/db"),
             ("http://localhost", "http://localhost"),
         ];
@@ -2765,7 +2892,21 @@ mod tests {
         let settings = reader(&missing, &Environment::Production);
         assert_eq!(settings.secret("UPSTREAM_TOKEN"), None);
         let error = settings.finish().unwrap_err().to_string();
-        assert!(error.contains("/no/such/axa/secret"), "{error}");
+        assert!(error.contains("UPSTREAM_TOKEN_FILE"), "{error}");
+
+        // The secret itself, set under the name for a file.
+        let mistaken = [("UPSTREAM_TOKEN_FILE", "hunter2")];
+        let settings = reader(&mistaken, &Environment::Production);
+        assert_eq!(settings.secret("UPSTREAM_TOKEN"), None);
+        let error = settings.finish().unwrap_err().to_string();
+        assert!(error.contains("UPSTREAM_TOKEN_FILE"), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
+        let mistaken = [("DB_URL_FILE", "postgres://me:hunter2@db/svc")];
+        let error = with(&mistaken, &Environment::Production)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("DB_URL_FILE"), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
     }
 
     #[test]

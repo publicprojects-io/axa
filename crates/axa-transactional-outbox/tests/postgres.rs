@@ -2655,6 +2655,35 @@ async fn nothing_else_can_blank_a_payload() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_temporary_table_cannot_stand_in_for_the_attempts() {
+    let _table = TABLE.lock().await;
+    let (_outbox, pool) = fresh(quick()).await;
+    let event = add(&pool, "1").await;
+    // On one connection, as a temporary table is seen by no other.
+    let mut connection = pool.acquire().await.unwrap();
+    sqlx::query("CREATE TEMPORARY TABLE axa_outbox_attempts (event_id uuid, outcome text)")
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO pg_temp.axa_outbox_attempts VALUES ($1, 'erased')")
+        .bind(event.event_id)
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    let blanked = sqlx::query("UPDATE axa_outbox_payloads SET payload = NULL WHERE event_id = $1")
+        .bind(event.event_id)
+        .execute(&mut *connection)
+        .await;
+    sqlx::query("DROP TABLE pg_temp.axa_outbox_attempts")
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    assert!(blanked.is_err());
+    assert!(payload_of(&pool, &event).await.0.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs AXA_TEST_DB_URL"]
 async fn an_erased_event_is_not_published_and_is_not_tampered() {
     let _table = TABLE.lock().await;
     let (outbox, pool) = fresh(quick()).await;

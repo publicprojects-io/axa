@@ -37,7 +37,8 @@
 //! [`AmazonS3Builder::from_env`] reads them: `AWS_ACCESS_KEY_ID`,
 //! `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_ENDPOINT` for an S3-compatible store, and
 //! the rest. In production, [`Storage::from_url`] refuses the memory store, from which
-//! every file is gone at restart, and an S3 store reached over plain `http`.
+//! every file is gone at restart, and an S3 store reached over plain `http` or, with
+//! `AWS_ALLOW_INVALID_CERTIFICATES`, without its certificate being checked.
 //!
 //! # TLS
 //!
@@ -214,8 +215,24 @@ pub fn install_ring_provider() {
     install_provider();
 }
 
-/// Refuse an S3 store reached over plain `http`, by either endpoint setting or `allow_http`.
-fn refuse_plain_http(builder: &AmazonS3Builder) -> Result<(), Error> {
+/// Whether a setting that is off unless set has been turned on. `object_store` treats
+/// `1`, `true`, `on`, `yes`, and `y` as true. Fail closed on any non-empty value that is
+/// not an explicit false.
+fn turned_on(builder: &AmazonS3Builder, key: ClientConfigKey) -> bool {
+    builder
+        .get_config_value(&AmazonS3ConfigKey::Client(key))
+        .filter(|value| !value.trim().is_empty())
+        .is_some_and(|value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no" | "n"
+            )
+        })
+}
+
+/// Refuse an S3 store that is not known to be the one that answers: reached over plain
+/// `http`, by either endpoint setting or `allow_http`, or with its certificate unchecked.
+fn refuse_untrusted(builder: &AmazonS3Builder) -> Result<(), Error> {
     for key in [AmazonS3ConfigKey::Endpoint, AmazonS3ConfigKey::S3Endpoint] {
         if let Some(endpoint) = builder.get_config_value(&key)
             && !endpoint.is_empty()
@@ -224,22 +241,13 @@ fn refuse_plain_http(builder: &AmazonS3Builder) -> Result<(), Error> {
             return Err(Error::Refused("S3 must be reached over https"));
         }
     }
-    // `object_store` treats `1`, `true`, `on`, `yes`, and `y` as true. Fail closed on
-    // any non-empty value that is not an explicit false.
-    let allow_http = builder
-        .get_config_value(&AmazonS3ConfigKey::Client(ClientConfigKey::AllowHttp))
-        .filter(|value| !value.trim().is_empty())
-        .is_some_and(|value| {
-            !matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "off" | "no" | "n"
-            )
-        });
-    if allow_http {
-        Err(Error::Refused("S3 must be reached over https"))
-    } else {
-        Ok(())
+    if turned_on(builder, ClientConfigKey::AllowHttp) {
+        return Err(Error::Refused("S3 must be reached over https"));
     }
+    if turned_on(builder, ClientConfigKey::AllowInvalidCertificates) {
+        return Err(Error::Refused("S3's certificate must be checked"));
+    }
+    Ok(())
 }
 
 /// An S3 store and the prefix this storage keeps its objects under, for signing.
@@ -271,7 +279,8 @@ impl fmt::Debug for Storage {
 
 impl Storage {
     /// The store a URL names: see [Stores](crate#stores). With `production` set, the
-    /// memory store and S3 over plain `http` are refused.
+    /// memory store, and S3 over plain `http` or with its certificate unchecked, are
+    /// refused.
     ///
     /// # Errors
     ///
@@ -306,7 +315,7 @@ impl Storage {
         };
         let mut builder = AmazonS3Builder::from_env().with_bucket_name(bucket);
         if production {
-            refuse_plain_http(&builder)?;
+            refuse_untrusted(&builder)?;
             builder = builder.with_allow_http(false);
         }
         install_provider();
@@ -594,35 +603,51 @@ mod tests {
         let plain = AmazonS3Builder::new()
             .with_bucket_name("b")
             .with_endpoint("http://minio.internal:9000");
-        assert!(matches!(refuse_plain_http(&plain), Err(Error::Refused(_))));
+        assert!(matches!(refuse_untrusted(&plain), Err(Error::Refused(_))));
         let plain_s3 = AmazonS3Builder::new()
             .with_bucket_name("b")
             .with_config(AmazonS3ConfigKey::S3Endpoint, "http://minio.internal:9000");
         assert!(matches!(
-            refuse_plain_http(&plain_s3),
+            refuse_untrusted(&plain_s3),
             Err(Error::Refused(_))
         ));
         let allowed = AmazonS3Builder::new()
             .with_bucket_name("b")
             .with_allow_http(true);
-        assert!(matches!(
-            refuse_plain_http(&allowed),
-            Err(Error::Refused(_))
-        ));
+        assert!(matches!(refuse_untrusted(&allowed), Err(Error::Refused(_))));
         for truthy in ["1", "yes", "on", "y", "TRUE"] {
             let allowed = AmazonS3Builder::new().with_bucket_name("b").with_config(
                 AmazonS3ConfigKey::Client(ClientConfigKey::AllowHttp),
                 truthy,
             );
             assert!(
-                matches!(refuse_plain_http(&allowed), Err(Error::Refused(_))),
+                matches!(refuse_untrusted(&allowed), Err(Error::Refused(_))),
                 "{truthy}"
             );
         }
         let tls = AmazonS3Builder::new()
             .with_bucket_name("b")
             .with_endpoint("https://minio.internal:9000");
-        assert!(refuse_plain_http(&tls).is_ok());
+        assert!(refuse_untrusted(&tls).is_ok());
+    }
+
+    #[test]
+    fn production_refuses_s3_with_its_certificate_unchecked() {
+        let set = |value: &str| {
+            AmazonS3Builder::new().with_bucket_name("b").with_config(
+                AmazonS3ConfigKey::Client(ClientConfigKey::AllowInvalidCertificates),
+                value,
+            )
+        };
+        for unchecked in ["1", "true", "yes", "on", "y", "TRUE", "maybe"] {
+            assert!(
+                matches!(refuse_untrusted(&set(unchecked)), Err(Error::Refused(_))),
+                "{unchecked}"
+            );
+        }
+        for checked in ["false", "0", "off", "no", "n", "False"] {
+            assert!(refuse_untrusted(&set(checked)).is_ok(), "{checked}");
+        }
     }
 
     #[test]

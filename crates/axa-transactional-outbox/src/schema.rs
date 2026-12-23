@@ -157,19 +157,25 @@ END
 $$";
 
 /// Allows one change to a payload: blanking it, and nothing else, once the event has an
-/// `erased` attempt.
+/// `erased` attempt. It names the attempts by their schema, under a locked `search_path`,
+/// so that a temporary table of the same name cannot stand in for them.
 const GUARD: &str = "CREATE OR REPLACE FUNCTION axa_outbox_payloads_guard() RETURNS trigger
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+DECLARE
+    erased boolean := false;
 BEGIN
     IF TG_OP = 'UPDATE'
         AND NEW.payload IS NULL AND NEW.sealed IS NULL
         AND (OLD.payload IS NOT NULL OR OLD.sealed IS NOT NULL)
         AND to_jsonb(NEW) - 'payload' - 'sealed' = to_jsonb(OLD) - 'payload' - 'sealed'
-        AND EXISTS (
-            SELECT 1 FROM axa_outbox_attempts erased
-            WHERE erased.event_id = OLD.event_id AND erased.outcome = 'erased'
-        )
     THEN
+        EXECUTE pg_catalog.format(
+            'SELECT EXISTS (SELECT 1 FROM %I.axa_outbox_attempts
+                WHERE event_id = $1 AND outcome = ''erased'')',
+            TG_TABLE_SCHEMA
+        ) INTO erased USING OLD.event_id;
+    END IF;
+    IF erased THEN
         RETURN NEW;
     END IF;
     RAISE EXCEPTION '% on axa_outbox_payloads is refused: a payload is only blanked, once erased',

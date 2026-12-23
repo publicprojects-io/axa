@@ -911,6 +911,17 @@ fn broken(_error: &Error) -> Option<Broken> {
     None
 }
 
+/// `message` as one line: a control character in it, a line break among them, becomes a
+/// space, so that text inside an error cannot pass for a line of its own in a log or on
+/// stderr.
+pub(crate) fn one_line(message: &impl std::fmt::Display) -> String {
+    message
+        .to_string()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 impl Error {
     /// Log what a service needs to act on. A client's mistake is not an incident,
     /// and its text can quote what the client sent, which may be personal data, so
@@ -930,10 +941,10 @@ impl Error {
         if client_mistake {
             tracing::debug!("controller_client_error");
         } else if let Self::Unauthorized(reason) = self {
-            tracing::warn!(error.msg = %reason, "controller_unauthorized");
+            tracing::warn!(error.msg = %one_line(reason), "controller_unauthorized");
         } else {
             // Never the error's `Debug` text: a database error's holds the row's values.
-            tracing::error!(error.msg = %self, "controller_error");
+            tracing::error!(error.msg = %one_line(self), "controller_error");
         }
     }
 }

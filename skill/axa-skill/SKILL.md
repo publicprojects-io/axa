@@ -285,7 +285,8 @@ in tests, which takes the lookup as a function and leaves the process environmen
 Production fails closed, and these are the usual first-deploy surprises:
 
 - `DB_URL` is required when a service has a database. It must set `sslmode` to
-  `require`, `verify-ca`, or `verify-full`, unless it stays on loopback or a socket.
+  `require`, `verify-ca`, or `verify-full`, unless every host it
+  names is loopback or a socket, and `PGHOSTADDR` names no other machine.
   `DB_ALLOW_INSECURE=true` is the way out for a network that encrypts its own traffic.
 - A set but invalid value, such as `HTTP_HSTS=tru`, stops the boot and names the variable.
 - CORS sends nothing until `CORS_ALLOWED_ORIGINS` lists origins, and `*` is refused.

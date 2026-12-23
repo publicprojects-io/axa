@@ -59,6 +59,23 @@ fn only_a_server_fault_is_an_error_and_a_clients_text_is_not_logged() {
     let _ = Error::wrap(fault).into_response();
     assert!(logs().contains("the insert failed"), "{}", logs());
     assert!(!logs().contains("carol@example.org"), "{}", logs());
+
+    // One failure is one line, whatever its text holds.
+    let before = logs().lines().count();
+    let forged = "gone\n2026-12-22T00:00:00Z  INFO forged\r\x1b[2K";
+    let _ = Error::string(forged).into_response();
+    let _ = Error::Unauthorized(forged.to_string()).into_response();
+    assert_eq!(logs().lines().count(), before + 2, "{}", logs());
+    assert!(
+        logs().contains("gone 2026-12-22T00:00:00Z  INFO forged"),
+        "{}",
+        logs()
+    );
+    assert!(
+        !logs().contains('\r') && !logs().contains('\x1b'),
+        "{}",
+        logs()
+    );
 }
 
 /// Shaped like a database error: its `Debug` text quotes the row, and its message doesn't.
