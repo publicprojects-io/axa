@@ -5,9 +5,65 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-24
+
+The last nine findings of the 22 December audit, named by their numbers there, and a way to
+see a lost post-quantum key exchange. It is a minor version because a write that times out
+answers `504`, where it was a `408` (A27).
+[Upgrading to Axa 0.29](help/upgrading-to-0.29/index.md) says what to do.
+
+This covers `axa` 0.29.0, `axa-test` 0.20.0, `axa-accepts-version-negotiation` 0.3.4,
+`axa-cursor-pagination` 0.1.7, `axa-environment` 0.2.2, `axa-idempotency-key` 0.3.4,
+`axa-keycloak-auth` 0.5.8, `axa-mysql-diesel` 0.3.4, `axa-mysql-job-queue` 0.6.3,
+`axa-mysql-seaorm` 0.2.3, `axa-mysql-toasty` 0.4.3, `axa-opentelemetry` 0.1.5,
+`axa-postgres-diesel` 0.4.5, `axa-postgres-job-queue` 0.7.5, `axa-postgres-seaorm` 0.4.4,
+`axa-postgres-sqlx` 0.2.5, `axa-postgres-toasty` 0.4.2, `axa-redis-cache` 0.3.6,
+`axa-sqlite-seaorm` 0.1.3, `axa-sqlite-sqlx` 0.1.3, and `axa-transactional-outbox` 0.5.5.
+Every other crate keeps its published version.
+
+### Added
+
+- **`axa::tls::install_counting_provider` and `key_exchanges`** count the TLS key exchanges
+  completed on each group, so that a connection that lost the hybrid `X25519MLKEM768` shows
+  (SRV-25). A service calls the first one as the first line of `main` and publishes the
+  second as a metric. Nothing changes for one that does not.
+
+### Changed
+
+- **`axa`: a write that times out answers `504`, not `408` (A27)** (MID-9). Chromium sends a
+  request again, a `POST` too, when a `408` answers it on a connection it has used before, so
+  the write could run twice. `GET`, `HEAD`, `OPTIONS`, and `TRACE` keep the `408`, and the
+  `code` is `request_timeout` for both.
+- **`migrate` and `revert` take turns (A23)** in the Diesel, SeaORM, and Toasty crates for
+  Postgres and MySQL, as they did in the sqlx ones (DB-11). Replicas booting together could
+  fail, each trying to make the same table. The lock is held on one connection beside the
+  pool's.
+- **`dangerously_recreate` drops the same things in every crate (A25)**: views too on MySQL,
+  views and materialized views on Postgres, and enum types in `axa-postgres-toasty`. On
+  Postgres it leaves what an extension owns, where it failed, and on SQLite it takes a
+  full-text table with its shadow tables, where it failed.
+
+### Fixed
+
+- **`axa-postgres-job-queue`: a run that lost its job no longer undoes a retry made at the same
+  moment (A33)** (WRK-9). A person's retry not yet committed was missed, and the job went
+  back to `needs_review`.
+- **`axa-mysql-job-queue`: sweeping stale or finished jobs no longer holds up new ones (A34)**
+  (MYQ-5). The sweeps ran at MySQL's default isolation, which locks the gaps between rows.
+- **`axa-transactional-outbox`: a claim whose decisions were slow is not taken for a dead
+  relay's (A26)** (OBX-5).
+- **Under `Router::nest`, version negotiation sees the whole path (A29)**, where a layer inside
+  `nest("/api", ..)` checked nothing (VER-2), and an idempotency key tells `/v1/things` from
+  `/v2/things` (IDM-3). `CursorPage::new` says to pass it `OriginalUri` there.
+- **A setting that is not UTF-8 is a bad value, not an unset one (A35)** (CFG-13, ENV-1). An
+  unreadable `APP_ENV` is now an unknown name, which is production-like, where a debug build
+  took it for development.
+- **`axa-postgres-sqlx`, `axa-postgres-seaorm`: a percent-encoded `options` or
+  `application_name` in `DB_URL` is seen (A36)** (SQX-12), as in the Diesel and Toasty crates.
+
 ## [0.28.1] - 2026-12-23
 
-Fixes for findings of the [22 December audit](docs/audits/2026-12-22.md), named by their
+Fixes for findings of the 22 December audit, named by their
 numbers there. A service upgrades by changing the version, or with `cargo update`.
 
 Two things that started before are now refused at boot: `--environment development` or

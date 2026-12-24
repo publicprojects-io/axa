@@ -212,3 +212,75 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod properties {
+    use std::net::{IpAddr, SocketAddr};
+
+    use proptest::prelude::*;
+
+    use super::{V1_MAX, V2_FIXED, V2_MAX_REST, read_header, v2};
+
+    fn peer() -> SocketAddr {
+        "10.0.0.9:40000".parse().unwrap()
+    }
+
+    /// What reading `bytes` answers, and how many bytes it took. Bytes in memory are
+    /// always ready, so one poll is enough.
+    fn read(bytes: &[u8]) -> (Option<SocketAddr>, usize) {
+        let mut stream = bytes;
+        let answer = {
+            let mut reading = std::pin::pin!(read_header(&mut stream, peer()));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            match reading.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(answer) => answer.ok(),
+                std::task::Poll::Pending => panic!("bytes in memory are ready"),
+            }
+        };
+        (answer, bytes.len().saturating_sub(stream.len()))
+    }
+
+    proptest! {
+        #[test]
+        fn no_bytes_make_it_panic_or_read_past_its_limit(
+            start in prop_oneof![
+                Just(Vec::new()),
+                Just(b"PROXY ".to_vec()),
+                Just(b"PROXY TCP4 ".to_vec()),
+                Just(b"PROXY TCP6 ".to_vec()),
+                Just(v2::PROTOCOL_PREFIX.to_vec()),
+                Just([v2::PROTOCOL_PREFIX, b"\x21\x11"].concat()),
+                Just([v2::PROTOCOL_PREFIX, b"\x21\x21"].concat()),
+            ],
+            rest in proptest::collection::vec(any::<u8>(), 0..300),
+        ) {
+            let (_, taken) = read(&[start, rest].concat());
+            prop_assert!(taken <= V1_MAX.max(V2_FIXED + V2_MAX_REST));
+        }
+
+        #[test]
+        fn a_header_either_version_writes_names_its_client_and_no_more_is_read(
+            source: IpAddr,
+            port: u16,
+            request in proptest::collection::vec(any::<u8>(), 0..40),
+        ) {
+            let client = SocketAddr::new(source, port);
+            let (kind, family, here, mut addresses) = match source {
+                IpAddr::V4(ip) => ("TCP4", 0x11, "10.0.0.1", [ip.octets(), [10, 0, 0, 1]].concat()),
+                IpAddr::V6(ip) => ("TCP6", 0x21, "::1", [ip.octets(), [1; 16]].concat()),
+            };
+            addresses.extend(port.to_be_bytes());
+            addresses.extend(443_u16.to_be_bytes());
+            let first = format!("PROXY {kind} {source} {here} {port} 443\r\n").into_bytes();
+            let mut second = v2::PROTOCOL_PREFIX.to_vec();
+            second.extend([0x21, family]);
+            second.extend(u16::try_from(addresses.len()).unwrap().to_be_bytes());
+            second.extend(addresses);
+            for header in [first, second] {
+                let (named, taken) = read(&[header.as_slice(), &request].concat());
+                prop_assert_eq!(named, Some(client));
+                prop_assert_eq!(taken, header.len());
+            }
+        }
+    }
+}

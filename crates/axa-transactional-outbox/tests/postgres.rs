@@ -3916,3 +3916,30 @@ async fn a_batch_goes_back_when_a_publish_cannot_be_marked() {
     );
     assert_eq!(outcomes(&pool, &refused).await, ["claimed", "returned"]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_claim_after_slow_decisions_is_dated_from_when_it_was_made() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(OutboxOptions {
+        heartbeat_interval: Duration::from_millis(100),
+        ..quick()
+    })
+    .await;
+    add(&pool, "1").await;
+    let slow = async |_: &Claimed, connection: &mut PgConnection| {
+        sqlx::query("SELECT pg_sleep(0.3)")
+            .execute(connection)
+            .await?;
+        Ok(Decision::Deliver)
+    };
+    assert_eq!(outbox.claim(slow, record::nothing).await.unwrap().len(), 1);
+    // The claim's transaction began at least 0.3 seconds ago.
+    let fresh: bool = sqlx::query_scalar(
+        "SELECT heard_at > clock_timestamp() - interval '0.25 seconds' FROM axa_outbox_leases",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(fresh, "the lease is as old as the claim's first statement");
+}

@@ -666,14 +666,22 @@ pub struct Settings<F> {
     refused: Cell<bool>,
 }
 
+/// A variable of the process environment. One that is set and is not UTF-8 is read with
+/// `U+FFFD` in place of what cannot be, so it is refused as a bad value and not passed
+/// over as an unset one (CFG-13).
+pub(crate) fn process_var(name: &str) -> Option<String> {
+    std::env::var_os(name).map(|value| as_text(&value))
+}
+
+fn as_text(value: &std::ffi::OsStr) -> String {
+    value.to_string_lossy().into_owned()
+}
+
 impl Settings<fn(&str) -> Option<String>> {
     /// Read settings for `environment` from the process environment.
     #[must_use]
     pub fn from_env(environment: &Environment) -> Self {
-        fn var(name: &str) -> Option<String> {
-            std::env::var(name).ok()
-        }
-        Settings::from_lookup(environment, var)
+        Settings::from_lookup(environment, process_var)
     }
 }
 
@@ -1280,7 +1288,7 @@ impl Config {
     ///
     /// Fails in production as [`Config::from_lookup`] does.
     pub fn from_env(environment: &Environment, defaults: &Defaults) -> Result<Self> {
-        Self::from_lookup(environment, defaults, |name| std::env::var(name).ok())
+        Self::from_lookup(environment, defaults, process_var)
     }
 
     /// Build configuration for a task, reading overrides from the process environment.
@@ -1290,7 +1298,7 @@ impl Config {
     ///
     /// As [`Config::for_task_from_lookup`].
     pub fn for_task(environment: &Environment, defaults: &Defaults) -> Result<Self> {
-        Self::for_task_from_lookup(environment, defaults, |name| std::env::var(name).ok())
+        Self::for_task_from_lookup(environment, defaults, process_var)
     }
 
     /// Build configuration for a task, which does not listen: as
@@ -1622,6 +1630,26 @@ mod tests {
         })
         .is_ok();
         assert_eq!(from_env, from_lookup);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_value_that_is_not_utf8_is_refused_and_not_taken_for_unset() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let read = as_text(&std::ffi::OsString::from_vec(b"3\xff0".to_vec()));
+        assert_eq!(read, "3\u{fffd}0");
+        let error = with(
+            &[
+                ("DB_URL", "postgres://db/app?sslmode=verify-full"),
+                ("REQUEST_TIMEOUT_SECONDS", &read),
+            ],
+            &Environment::Production,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("REQUEST_TIMEOUT_SECONDS"),
+            "{error}"
+        );
     }
 
     fn with(pairs: &[(&str, &str)], environment: &Environment) -> Result<Config> {

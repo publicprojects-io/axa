@@ -338,14 +338,37 @@ pub async fn ping(pool: &Pool) -> Result<(), Error> {
     Ok(())
 }
 
+/// The lock held while migrations are applied or reverted, so that processes booting
+/// together take turns. MySQL's named locks are the server's, so the name holds a hash of
+/// the database's.
+const MIGRATION_LOCK: &str =
+    "CONCAT('axa_migrate_', LEFT(SHA2(COALESCE(DATABASE(), ''), 256), 40))";
+
 /// Apply every migration in `migrations` not yet applied, in order, returning how
-/// many were applied.
+/// many were applied. Processes that call this together take turns, under a lock held on a
+/// connection beside the pool's.
 ///
 /// # Errors
 ///
 /// Fails on a database error, and then no later migration is tried.
 pub async fn migrate(pool: &Pool, migrations: &MigrationSet) -> Result<usize, Error> {
-    Ok(migrations.apply(pool).await?.applied())
+    let mut lock = pool.driver().connect(&ConnectContext::default()).await?;
+    // `DO` and not `SELECT`, which the session's `max_execution_time` would cut short.
+    let take = RawSql {
+        sql: format!("DO GET_LOCK({MIGRATION_LOCK}, -1)"),
+        params: Vec::new(),
+        ret: RawSqlRet::None,
+    };
+    lock.exec(pool.schema(), take.into()).await?;
+    let applied = migrations.apply(pool).await;
+    // Closing the connection lets the lock go too, but not before the server notices.
+    let release = RawSql {
+        sql: format!("DO RELEASE_LOCK({MIGRATION_LOCK})"),
+        params: Vec::new(),
+        ret: RawSqlRet::None,
+    };
+    let _ = lock.exec(pool.schema(), release.into()).await;
+    Ok(applied?.applied())
 }
 
 /// The ids Toasty has recorded as applied, from its `__toasty_migrations` table.
@@ -542,8 +565,8 @@ pub async fn truncate<S: AsRef<str>>(pool: &Pool, tables: &[S]) -> Result<(), Er
     without_foreign_key_checks(pool, statements).await
 }
 
-/// Drop every table in the connection's database, `DATABASE()`, Toasty's record of
-/// migrations among them, with foreign key checks off, then apply `migrations` from
+/// Drop every table and view in the connection's database, `DATABASE()`, Toasty's record
+/// of migrations among them, with foreign key checks off, then apply `migrations` from
 /// the start. This destroys data: `axa::cli` allows it only in development and
 /// test, and only when confirmed.
 ///
@@ -553,17 +576,22 @@ pub async fn truncate<S: AsRef<str>>(pool: &Pool, tables: &[S]) -> Result<(), Er
 /// before anything is dropped.
 pub async fn dangerously_recreate(pool: &Pool, migrations: &MigrationSet) -> Result<(), Error> {
     let mut db = pool.clone();
-    let rows = toasty::sql::query(
-        "SELECT CAST(table_name AS CHAR) FROM information_schema.tables
-         WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'",
-    )
-    .column_types([Type::String])
-    .exec(&mut db)
-    .await?;
-    let tables = first_strings(&rows)?;
-    if !tables.is_empty() {
-        let names = quote_all(&tables)?.join(", ");
-        without_foreign_key_checks(pool, vec![format!("DROP TABLE {names}")]).await?;
+    let mut statements = Vec::new();
+    for (what, kind) in [("VIEW", "VIEW"), ("TABLE", "BASE TABLE")] {
+        let rows = toasty::sql::query(format!(
+            "SELECT CAST(table_name AS CHAR) FROM information_schema.tables
+             WHERE table_schema = DATABASE() AND table_type = '{kind}'"
+        ))
+        .column_types([Type::String])
+        .exec(&mut db)
+        .await?;
+        let names = first_strings(&rows)?;
+        if !names.is_empty() {
+            statements.push(format!("DROP {what} {}", quote_all(&names)?.join(", ")));
+        }
+    }
+    if !statements.is_empty() {
+        without_foreign_key_checks(pool, statements).await?;
     }
     migrate(pool, migrations).await?;
     Ok(())

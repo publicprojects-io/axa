@@ -254,13 +254,44 @@ fn session_uri(
     }
 }
 
-/// Whether the query of `uri` names `name`.
+/// Decode percent-escapes in a parameter's name, failing closed (`None`) on invalid `%`.
+fn decode_param_name(raw: &str) -> Option<String> {
+    if !raw.contains('%') {
+        return Some(raw.to_string());
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0_usize;
+    while let Some(&byte) = bytes.get(index) {
+        if byte == b'%' {
+            let hi = bytes.get(index.checked_add(1)?).copied()?;
+            let lo = bytes.get(index.checked_add(2)?).copied()?;
+            if !(hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit()) {
+                return None;
+            }
+            let hex = [hi, lo];
+            let decoded = std::str::from_utf8(&hex)
+                .ok()
+                .and_then(|s| u8::from_str_radix(s, 16).ok())?;
+            out.push(decoded);
+            index = index.checked_add(3)?;
+        } else {
+            out.push(byte);
+            index = index.checked_add(1)?;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Whether the query of `uri` names `name`, treating percent-encoded keys equivalently and
+/// failing closed on malformed `%` escapes.
 fn has_param(uri: &str, name: &str) -> bool {
     let base = uri.split_once('#').map_or(uri, |(before, _)| before);
     base.split_once('?').is_some_and(|(_, query)| {
-        query
-            .split('&')
-            .any(|pair| pair.split('=').next() == Some(name))
+        query.split('&').any(|pair| {
+            let raw_key = pair.split('=').next().unwrap_or("");
+            decode_param_name(raw_key).is_none_or(|key| key == name)
+        })
     })
 }
 
@@ -821,13 +852,33 @@ pub async fn truncate<S: AsRef<str>>(pool: &PgPool, tables: &[S]) -> Result<(), 
     Ok(())
 }
 
-/// Drop every table and enum type in `public`, then migrate from nothing.
+/// The statements that drop `relations`, each a quoted name and its kind in `pg_class`:
+/// views first, then tables. `IF EXISTS`, as one view may go with another.
+fn drop_statements(relations: &[(String, String)]) -> Vec<String> {
+    [
+        ("VIEW", &["v"][..]),
+        ("MATERIALIZED VIEW", &["m"]),
+        ("TABLE", &["r", "p"]),
+    ]
+    .into_iter()
+    .filter_map(|(what, kinds)| {
+        let names: Vec<&str> = relations
+            .iter()
+            .filter(|(_, kind)| kinds.contains(&kind.as_str()))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        (!names.is_empty()).then(|| format!("DROP {what} IF EXISTS {} CASCADE", names.join(", ")))
+    })
+    .collect()
+}
+
+/// Drop every table, view, and enum type in `public`, then migrate from nothing.
 /// This gives each test an empty schema, whatever tables it touched.
 ///
 /// **This destroys all data.** It exists for tests, and a service must never
 /// reach it outside the `test` environment.
 ///
-/// It drops tables and types by name rather than dropping the schema, because
+/// It drops tables, views, and enum types by name rather than dropping the schema, because
 /// `DROP SCHEMA public CASCADE` would also remove the extensions a database
 /// was prepared with, such as `citext`. Functions are left in place, so a
 /// migration that creates one should use `CREATE OR REPLACE`.
@@ -836,14 +887,22 @@ pub async fn truncate<S: AsRef<str>>(pool: &PgPool, tables: &[S]) -> Result<(), 
 ///
 /// Fails on a database error, or a name [`quote_identifier`] refuses.
 pub async fn dangerously_recreate(pool: &PgPool, migrator: &Migrator) -> Result<(), MigrateError> {
-    let tables: Vec<String> =
-        sqlx::query("SELECT tablename::text AS name FROM pg_tables WHERE schemaname = 'public'")
-            .fetch_all(pool)
-            .await?
-            .iter()
-            .map(|row| row.try_get("name"))
-            .collect::<Result<_, _>>()?;
-    // Types owned by an extension (`deptype = 'e'`) belong to that extension.
+    // What an extension owns (`deptype = 'e'`) belongs to that extension.
+    let (names, kinds): (Vec<String>, Vec<String>) = sqlx::query_as::<_, (String, String)>(
+        "SELECT c.relname::text AS name, c.relkind::text AS kind FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE c.relkind IN ('r', 'p', 'v', 'm') AND n.nspname = 'public'
+           AND NOT EXISTS (
+               SELECT 1 FROM pg_depend d
+               WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e'
+           )
+         ORDER BY c.relname",
+    )
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .unzip();
+    let relations: Vec<(String, String)> = quote_all(&names)?.into_iter().zip(kinds).collect();
     let types: Vec<String> = sqlx::query(
         "SELECT t.typname::text AS name FROM pg_type t
          JOIN pg_namespace n ON n.oid = t.typnamespace
@@ -858,9 +917,7 @@ pub async fn dangerously_recreate(pool: &PgPool, migrator: &Migrator) -> Result<
     .map(|row| row.try_get("name"))
     .collect::<Result<_, _>>()?;
 
-    if !tables.is_empty() {
-        let names = quote_all(&tables)?.join(", ");
-        let sql = format!("DROP TABLE {names} CASCADE");
+    for sql in drop_statements(&relations) {
         sqlx::query(AssertSqlSafe(sql)).execute(pool).await?;
     }
     for name in quote_all(&types)? {
@@ -908,6 +965,26 @@ mod tests {
         assert_eq!(
             session_uri(with_options, 0, "", false).unwrap(),
             with_options
+        );
+        // Percent-encoded names must be recognised too, and malformed escapes fail closed.
+        assert!(
+            session_uri(
+                "postgres://db/app?%6fptions=-c%20work_mem%3D64MB",
+                5000,
+                "",
+                false
+            )
+            .is_err()
+        );
+        assert_eq!(
+            session_uri(
+                "postgres://db/app?application%5fname=mine",
+                0,
+                "orders",
+                false
+            )
+            .unwrap(),
+            "postgres://db/app?application%5fname=mine"
         );
         for name in ["has space", "a&b=c", "é", &"a".repeat(64)] {
             assert!(

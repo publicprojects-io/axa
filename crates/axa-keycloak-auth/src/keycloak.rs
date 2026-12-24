@@ -108,7 +108,7 @@ impl KeycloakSettings {
     /// [`VerifyError::Keycloak`] when Keycloak is configured (the URL is
     /// set) but a variable is malformed.
     pub fn from_env(prefix: &str) -> Result<Option<Self>, VerifyError> {
-        settings_from_lookup(prefix, &|name| std::env::var(name).ok())
+        settings_from_lookup(prefix, &crate::process_var)
     }
 }
 

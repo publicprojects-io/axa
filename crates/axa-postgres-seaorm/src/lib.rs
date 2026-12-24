@@ -283,13 +283,44 @@ fn session_uri(
     }
 }
 
-/// Whether the query of `uri` names `name`.
+/// Decode percent-escapes in a parameter's name, failing closed (`None`) on invalid `%`.
+fn decode_param_name(raw: &str) -> Option<String> {
+    if !raw.contains('%') {
+        return Some(raw.to_string());
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0_usize;
+    while let Some(&byte) = bytes.get(index) {
+        if byte == b'%' {
+            let hi = bytes.get(index.checked_add(1)?).copied()?;
+            let lo = bytes.get(index.checked_add(2)?).copied()?;
+            if !(hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit()) {
+                return None;
+            }
+            let hex = [hi, lo];
+            let decoded = std::str::from_utf8(&hex)
+                .ok()
+                .and_then(|s| u8::from_str_radix(s, 16).ok())?;
+            out.push(decoded);
+            index = index.checked_add(3)?;
+        } else {
+            out.push(byte);
+            index = index.checked_add(1)?;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Whether the query of `uri` names `name`, treating percent-encoded keys equivalently and
+/// failing closed on malformed `%` escapes.
 fn has_param(uri: &str, name: &str) -> bool {
     let base = uri.split_once('#').map_or(uri, |(before, _)| before);
     base.split_once('?').is_some_and(|(_, query)| {
-        query
-            .split('&')
-            .any(|pair| pair.split('=').next() == Some(name))
+        query.split('&').any(|pair| {
+            let raw_key = pair.split('=').next().unwrap_or("");
+            decode_param_name(raw_key).is_none_or(|key| key == name)
+        })
     })
 }
 
@@ -349,13 +380,52 @@ pub async fn ping(pool: &Pool) -> Result<(), DbErr> {
     pool.ping().await
 }
 
-/// Apply every pending migration of `M`.
+/// Held while migrations are applied or reverted, so that processes booting together take
+/// turns. It spells `axa_migr`.
+const MIGRATION_LOCK: i64 = 0x6178_615f_6d69_6772;
+
+/// Waits for [`MIGRATION_LOCK`] for as long as another process holds it. The lock is the
+/// session's, so it goes when the connection closes, and the wait is not cut short by the
+/// session's own timeouts.
+fn lock_statement() -> String {
+    format!(
+        "BEGIN; SET LOCAL statement_timeout = 0; SET LOCAL lock_timeout = 0;
+         SELECT pg_advisory_lock({MIGRATION_LOCK}); COMMIT"
+    )
+}
+
+/// A connection of its own that holds [`MIGRATION_LOCK`] until it is dropped.
+async fn migration_lock(pool: &Pool) -> Result<sqlx::PgConnection, DbErr> {
+    let error = |error| DbErr::Conn(sea_orm::RuntimeErr::SqlxError(std::sync::Arc::new(error)));
+    if pool.get_database_backend() != sea_orm::DbBackend::Postgres {
+        return Err(DbErr::Custom(
+            "pool is not a Postgres connection".to_string(),
+        ));
+    }
+    let mut connection = pool
+        .get_postgres_connection_pool()
+        .acquire()
+        .await
+        .map_err(error)?
+        .detach();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(lock_statement()))
+        .execute(&mut connection)
+        .await
+        .map_err(error)?;
+    Ok(connection)
+}
+
+/// Apply every pending migration of `M`. Processes that call this together take turns,
+/// under a lock held on a connection beside the pool's.
 ///
 /// # Errors
 ///
 /// Fails on a database error, and then no later migration is tried.
 pub async fn migrate<M: MigratorTrait>(pool: &Pool) -> Result<(), DbErr> {
-    M::up(pool, None).await
+    let lock = migration_lock(pool).await?;
+    let outcome = M::up(pool, None).await;
+    drop(lock);
+    outcome
 }
 
 /// Revert the last `steps` applied migrations of `M`, newest first.
@@ -364,7 +434,10 @@ pub async fn migrate<M: MigratorTrait>(pool: &Pool) -> Result<(), DbErr> {
 ///
 /// Fails on a database error.
 pub async fn revert<M: MigratorTrait>(pool: &Pool, steps: u32) -> Result<(), DbErr> {
-    M::down(pool, Some(steps)).await
+    let lock = migration_lock(pool).await?;
+    let outcome = M::down(pool, Some(steps)).await;
+    drop(lock);
+    outcome
 }
 
 /// The names of the migrations of `M` not yet applied, in order.
@@ -383,6 +456,10 @@ pub async fn pending<M: MigratorTrait>(pool: &Pool) -> Result<Vec<String>, DbErr
 /// Drop every table, then apply every migration of `M` from the start, as
 /// `Migrator::fresh` does. This destroys data: `axa::cli` allows it only in
 /// development and test, and only when confirmed.
+///
+/// What goes is `Migrator::fresh`'s choice: tables, the views on them, and enum types. A
+/// view on no table stays, so a migration that makes one should use
+/// `CREATE OR REPLACE VIEW`.
 ///
 /// # Errors
 ///
@@ -598,6 +675,26 @@ mod tests {
         assert_eq!(
             session_uri(with_options, 0, "", false).unwrap(),
             with_options
+        );
+        // Percent-encoded names must be recognised too, and malformed escapes fail closed.
+        assert!(
+            session_uri(
+                "postgres://db/app?%6fptions=-c%20work_mem%3D64MB",
+                5000,
+                "",
+                false
+            )
+            .is_err()
+        );
+        assert_eq!(
+            session_uri(
+                "postgres://db/app?application%5fname=mine",
+                0,
+                "orders",
+                false
+            )
+            .unwrap(),
+            "postgres://db/app?application%5fname=mine"
         );
         for name in ["has space", "a&b=c", "é", &"a".repeat(64)] {
             assert!(

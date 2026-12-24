@@ -194,7 +194,9 @@ use std::{
 
 use sqlx::{
     AssertSqlSafe, Connection, MySql, MySqlConnection, MySqlPool, Row, Transaction,
-    mysql::MySqlPoolOptions, pool::PoolConnection,
+    mysql::{MySqlArguments, MySqlPoolOptions},
+    pool::PoolConnection,
+    query::Query,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use uuid::Uuid;
@@ -2283,25 +2285,24 @@ impl Queue {
     ///
     /// Fails on a database error.
     pub async fn requeue_stale(&self) -> Result<u64> {
-        let lost = sqlx::query(REVIEW_STALE)
-            .bind(self.options.stale_minutes)
-            .execute(&self.pool)
-            .await?
-            .rows_affected();
+        let lost = self
+            .sweep(sqlx::query(REVIEW_STALE).bind(self.options.stale_minutes))
+            .await?;
         if lost > 0 {
             tracing::warn!(jobs = lost, "jobs lost with their workers wait for review");
         }
-        sqlx::query(FAIL_STALE)
-            .bind(self.options.stale_minutes)
-            .bind(self.options.max_attempts)
-            .execute(&self.pool)
-            .await?;
-        let result = sqlx::query(REQUEUE_STALE)
-            .bind(self.options.stale_minutes)
-            .bind(self.options.max_attempts)
-            .execute(&self.pool)
-            .await?;
-        Ok(result.rows_affected())
+        self.sweep(
+            sqlx::query(FAIL_STALE)
+                .bind(self.options.stale_minutes)
+                .bind(self.options.max_attempts),
+        )
+        .await?;
+        self.sweep(
+            sqlx::query(REQUEUE_STALE)
+                .bind(self.options.stale_minutes)
+                .bind(self.options.max_attempts),
+        )
+        .await
     }
 
     /// Delete finished and cancelled rows older than the retention period,
@@ -2311,11 +2312,8 @@ impl Queue {
     ///
     /// Fails on a database error.
     pub async fn purge_finished(&self) -> Result<u64> {
-        let result = sqlx::query(PURGE)
-            .bind(self.options.retention_days)
-            .execute(&self.pool)
-            .await?;
-        Ok(result.rows_affected())
+        self.sweep(sqlx::query(PURGE).bind(self.options.retention_days))
+            .await
     }
 
     /// Queue a job for each schedule that is due, returning how many were queued.
@@ -2524,7 +2522,7 @@ impl Queue {
         for schedule in &self.schedules {
             query = query.bind(&schedule.name);
         }
-        Ok(query.execute(&self.pool).await?.rows_affected())
+        self.sweep(query).await
     }
 
     /// Every schedule the table holds, archived or not, with its last job's state.
@@ -2700,6 +2698,16 @@ impl Queue {
                 }
             }
         }
+    }
+
+    /// Run a statement that reads a range of rows, at `READ COMMITTED`, returning how many
+    /// it changed. At MySQL's default it would lock the gaps between them, and a job
+    /// queued meanwhile would wait.
+    async fn sweep(&self, statement: Query<'_, MySql, MySqlArguments>) -> Result<u64> {
+        let mut transaction = self.begin().await?;
+        let changed = statement.execute(&mut *transaction).await?.rows_affected();
+        transaction.commit().await?;
+        Ok(changed)
     }
 
     /// The job names this loop may claim now, holding a place under each limit

@@ -396,3 +396,66 @@ async fn another_database_error_is_not_a_stale_plan() {
         .unwrap_err();
     assert!(!is_stale_plan(&error), "{error:?}");
 }
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL and drops every table in it"]
+async fn services_booting_together_all_migrate() {
+    let pool = pool().await;
+    dangerously_recreate(&pool, migrations()).await.unwrap();
+    revert(&pool, migrations(), 5).await.unwrap();
+    let boots: Vec<_> = (0_i32..6_i32)
+        .map(|_| {
+            tokio::spawn(async {
+                let pool = self::pool().await;
+                migrate(&pool, migrations()).await
+            })
+        })
+        .collect();
+    let mut applied = 0;
+    for boot in boots {
+        applied += boot.await.unwrap().unwrap();
+    }
+    assert_eq!(applied, 2, "each migration ran once");
+    assert!(table_exists(&pool, "notes").await);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL as a superuser, and drops every table in it"]
+async fn recreating_drops_views_and_types_and_keeps_what_an_extension_owns() {
+    let pool = pool().await;
+    dangerously_recreate(&pool, migrations()).await.unwrap();
+    let run = async |sql: &str| {
+        let mut connection = pool.get().await.unwrap();
+        diesel::sql_query(sql)
+            .execute(&mut connection)
+            .await
+            .unwrap();
+    };
+    for sql in [
+        "CREATE EXTENSION IF NOT EXISTS pg_stat_statements SCHEMA public",
+        "CREATE TYPE axa_mood AS ENUM ('ok')",
+        "CREATE VIEW axa_view AS SELECT 1 AS one",
+        "CREATE VIEW axa_view_on_view AS SELECT one FROM axa_view",
+        "CREATE MATERIALIZED VIEW axa_kept_view AS SELECT one FROM axa_view",
+    ] {
+        run(sql).await;
+    }
+    dangerously_recreate(&pool, migrations()).await.unwrap();
+    for (sql, expected) in [
+        (
+            "SELECT count(*) AS n FROM pg_class WHERE relname LIKE 'axa\\_%view'",
+            0,
+        ),
+        (
+            "SELECT count(*) AS n FROM pg_type WHERE typname = 'axa_mood'",
+            0,
+        ),
+        (
+            "SELECT count(*) AS n FROM pg_class WHERE relname = 'pg_stat_statements'",
+            1,
+        ),
+    ] {
+        assert_eq!(count(&pool, sql).await, expected, "{sql}");
+    }
+    run("DROP EXTENSION pg_stat_statements").await;
+}

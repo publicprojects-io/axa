@@ -279,6 +279,27 @@ mod shared {
     }
 
     #[tokio::test]
+    #[ignore = "needs AXA_TEST_DB_URL"]
+    async fn services_booting_together_all_migrate() {
+        let db = fresh().await;
+        let boots: Vec<_> = (0_i32..6_i32)
+            .map(|_| {
+                tokio::spawn(async {
+                    let db = super::database().await;
+                    migrate::<Migrator>(&db).await
+                })
+            })
+            .collect();
+        for boot in boots {
+            boot.await.unwrap().unwrap();
+        }
+        assert_eq!(
+            pending::<Migrator>(&db).await.unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[tokio::test]
     #[ignore = "needs AXA_TEST_DB_URL and drops every table in it"]
     async fn dangerously_recreate_rebuilds_from_the_first_migration() {
         let db = fresh().await;

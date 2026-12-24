@@ -431,7 +431,8 @@ fn timeout_for(config: &Http, path: &str) -> Option<Duration> {
 #[derive(Clone, Default)]
 struct RouteLimit(Arc<AtomicBool>);
 
-/// Answer `408` when a request runs past its timeout.
+/// Answer `408`, or `504` for a request that may have written, when it runs past its
+/// timeout (MID-9).
 ///
 /// An inner layer cannot outlive an outer one, so a route with a longer limit
 /// of its own needs this layer to stand aside, and this layer runs before
@@ -442,6 +443,7 @@ async fn timeout(State(config): State<Arc<Http>>, mut request: Request, next: Ne
     let Some(limit) = timeout_for(&config, request.uri().path()) else {
         return next.run(request).await;
     };
+    let only_reads = request.method().is_safe();
     let taken_over = RouteLimit::default();
     request.extensions_mut().insert(taken_over.clone());
     let run = next.run(request);
@@ -453,7 +455,7 @@ async fn timeout(State(config): State<Arc<Http>>, mut request: Request, next: Ne
     if taken_over.0.load(Ordering::SeqCst) {
         run.await
     } else {
-        crate::error::timeout_response()
+        crate::error::timeout_response(only_reads)
     }
 }
 
@@ -465,9 +467,10 @@ async fn route_timeout(limit: Duration, request: Request, next: Next) -> Respons
     if limit.is_zero() {
         return next.run(request).await;
     }
+    let only_reads = request.method().is_safe();
     tokio::time::timeout(limit, next.run(request))
         .await
-        .unwrap_or_else(|_| crate::error::timeout_response())
+        .unwrap_or_else(|_| crate::error::timeout_response(only_reads))
 }
 
 /// `method` with its own time limit, in place of the stack's. Zero means no
@@ -1437,6 +1440,45 @@ mod tests {
             bytes,
             r#"{"type":"about:blank","title":"Request Timeout","status":408,"code":"request_timeout"}"#
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_past_its_timeout_is_a_504_that_no_browser_sends_again() {
+        async fn slow() -> &'static str {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            "ok"
+        }
+        let app = apply(
+            Router::new().route("/slow", axum::routing::any(slow)),
+            &with_timeout(1),
+        )
+        .unwrap();
+        for (method, expected) in [
+            ("GET", 408),
+            ("HEAD", 408),
+            ("POST", 504),
+            ("PUT", 504),
+            ("PATCH", 504),
+            ("DELETE", 504),
+            ("PURGE", 504),
+        ] {
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri("/slow")
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{method}");
+            if method == "POST" {
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    bytes,
+                    r#"{"type":"about:blank","title":"Gateway Timeout","status":504,"code":"request_timeout"}"#
+                );
+            }
+        }
     }
 
     #[test]

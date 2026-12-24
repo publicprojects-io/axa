@@ -19,7 +19,7 @@
 
 use axa_problem::Problem;
 use axum::{
-    extract::{Request, State},
+    extract::{OriginalUri, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header::VARY},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -150,7 +150,12 @@ pub async fn negotiate_versions(
 const MAX_REQUESTED_VERSION_BYTES: usize = 64;
 
 async fn negotiate(versions: ApiVersions, req: Request, next: Next) -> Response {
-    if !is_versioned_path(req.uri().path()) {
+    // Under `Router::nest` the request's own URI has lost the prefix.
+    let path = req
+        .extensions()
+        .get::<OriginalUri>()
+        .map_or_else(|| req.uri().path(), |uri| uri.path());
+    if !is_versioned_path(path) {
         return next.run(req).await;
     }
     let mut values = req.headers().get_all(VERSION_HEADER).iter();
@@ -209,6 +214,27 @@ mod tests {
     use super::*;
     use axum::{Router, body::Body, http, middleware::from_fn, routing::get};
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn a_layer_inside_a_nested_router_sees_the_whole_path() {
+        let inside = |prefix: &str| {
+            Router::new().nest(
+                prefix,
+                Router::new()
+                    .route("/x", get(|| async { "ok" }))
+                    .layer(from_fn(require_version_mw)),
+            )
+        };
+        for (prefix, expected) in [("/api", 406), ("/fhir", 200)] {
+            let request = http::Request::builder()
+                .uri(format!("{prefix}/x"))
+                .header(VERSION_HEADER, "99.0")
+                .body(Body::empty())
+                .unwrap();
+            let response = inside(prefix).oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{prefix}");
+        }
+    }
 
     #[tokio::test]
     async fn a_service_can_serve_its_own_versions() {

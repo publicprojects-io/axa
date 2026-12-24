@@ -465,7 +465,7 @@ async fn drop_everything(conn: &mut SqliteConnection) -> Result<(), sqlx::Error>
     let objects: Vec<(String, String)> = sqlx::query_as(
         "SELECT type, name FROM sqlite_schema
          WHERE type IN ('view', 'table') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'
-         ORDER BY type DESC",
+         ORDER BY type DESC, name",
     )
     .fetch_all(&mut *conn)
     .await?;
@@ -473,10 +473,11 @@ async fn drop_everything(conn: &mut SqliteConnection) -> Result<(), sqlx::Error>
     let quoted = quote_all(&names)?;
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
     for ((kind, _), name) in objects.iter().zip(quoted) {
+        // A virtual table's shadow tables go with it, so they may be gone.
         let sql = if kind == "view" {
-            format!("DROP VIEW {name}")
+            format!("DROP VIEW IF EXISTS {name}")
         } else {
-            format!("DROP TABLE {name}")
+            format!("DROP TABLE IF EXISTS {name}")
         };
         sqlx::query(AssertSqlSafe(sql)).execute(&mut *tx).await?;
     }

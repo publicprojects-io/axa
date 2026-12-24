@@ -222,7 +222,13 @@ pub enum VerifyError {
 ///
 /// See [`verifier_from_lookup`].
 pub fn verifier_from_env(prefix: &str) -> Result<Option<KeycloakVerifier>, VerifyError> {
-    verifier_from_lookup(prefix, &|name| std::env::var(name).ok())
+    verifier_from_lookup(prefix, &process_var)
+}
+
+/// A variable of the process environment. One that is not UTF-8 is read with `U+FFFD` in
+/// place of what cannot be, so it is a bad value and not an unset one.
+fn process_var(name: &str) -> Option<String> {
+    std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
 }
 
 /// Build a verifier from `<PREFIX>_KEYCLOAK_*` variables read through `lookup`.

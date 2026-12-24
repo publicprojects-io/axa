@@ -146,7 +146,7 @@ use std::{
 use axa_problem::Problem;
 use axum::{
     body::{Body, HttpBody, to_bytes},
-    extract::{Request, State},
+    extract::{OriginalUri, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -755,10 +755,16 @@ pub async fn idempotent(State(keys): State<Idempotency>, request: Request, next:
             );
         }
     };
+    // Under `Router::nest` the request's own URI has lost the prefix, and two routes that
+    // differ only there are two requests.
+    let path = parts
+        .extensions
+        .get::<OriginalUri>()
+        .map_or_else(|| parts.uri.path(), |uri| uri.path());
     let id = Id {
         fingerprint: fingerprint(
             parts.method.as_str(),
-            parts.uri.path(),
+            path,
             parts.uri.query().unwrap_or(""),
             &bytes,
         ),

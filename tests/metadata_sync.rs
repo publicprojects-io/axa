@@ -239,6 +239,25 @@ fn collect_files(
     }
 }
 
+/// Collect the names of the test functions in `source`: each `fn` that follows a `#[test]`,
+/// or an attribute such as `#[tokio::test(..)]`, with no other `fn` between.
+fn collect_test_names(source: &str, out: &mut BTreeSet<String>) {
+    let mut marked = false;
+    for line in source.lines() {
+        let line = line.trim();
+        if line.starts_with("#[test]")
+            || (line.starts_with("#[") && line.contains("::test") && !line.starts_with("#[cfg"))
+        {
+            marked = true;
+        } else if marked && !line.starts_with("//") {
+            let mut names = BTreeSet::new();
+            collect_fn_names(line, &mut names);
+            marked = names.is_empty();
+            out.extend(names);
+        }
+    }
+}
+
 /// Collect Rust `fn <ident>` names from a source string without slicing or regexes.
 fn collect_fn_names(source: &str, out: &mut BTreeSet<String>) {
     let bytes = source.as_bytes();
@@ -316,7 +335,7 @@ fn spec_requirement_tests_exist_in_tree() {
     let mut fn_names = BTreeSet::new();
     for path in rs_files {
         let source = std::fs::read_to_string(&path).unwrap();
-        collect_fn_names(&source, &mut fn_names);
+        collect_test_names(&source, &mut fn_names);
     }
 
     let mut missing = Vec::new();
@@ -362,7 +381,7 @@ fn spec_requirement_tests_exist_in_tree() {
     );
     assert!(
         missing.is_empty(),
-        "missing spec test functions:\n{}",
+        "spec names with no test function:\n{}",
         missing.join("\n")
     );
 }

@@ -821,7 +821,7 @@ mod tests {
         assert_eq!(status(app.clone(), "GET", "/thing").await, StatusCode::OK);
         assert_eq!(
             status(app, "POST", "/thing").await,
-            StatusCode::REQUEST_TIMEOUT
+            StatusCode::GATEWAY_TIMEOUT
         );
     }
 

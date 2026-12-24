@@ -5,6 +5,19 @@ services on Axum and four other frameworks. Each study is in [`spec/compare/`](s
 and the work is in [`tasks.md`](tasks.md). It was written on 10 November 2026. The
 newest section is first.
 
+## After the audit, 24 December 2026
+
+The 22 December audit read the whole workspace. All its findings are fixed but one, which is
+upstream. Two of its lessons shape what comes next:
+
+1. **Test what happens after a failure.** Work was lost where a database was busy, a request
+   was dropped, or a callback failed, and coverage is thinnest on those same branches (T-159).
+2. **Carry a fix to every sibling crate.** Several faults had been answered in one database's
+   crate and not in the next. DB-11 and the `dangerously_recreate` rows now say one thing for
+   all of them.
+
+What is open is in [the tasks](tasks.md#audit-of-22-december-2026), in priority order.
+
 ## Middleware lessons from Roadmaps, 14 December 2026
 
 The [Roadmaps study](spec/lessons/roadmaps/index.md) follows a private editor and

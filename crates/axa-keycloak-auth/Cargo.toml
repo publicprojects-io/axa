@@ -1,6 +1,6 @@
 [package]
 name = "axa-keycloak-auth"
-version = "0.5.7"
+version = "0.5.8"
 edition = "2024"
 rust-version.workspace = true
 authors = ["Joel Parker Henderson <joel@joelparkerhenderson.com>"]
@@ -56,3 +56,7 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "registry"] }
 
 [lints]
 workspace = true
+
+# Named only to choose its TLS features.
+[package.metadata.cargo-machete]
+ignored = ["reqwest"]

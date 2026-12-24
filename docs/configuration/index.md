@@ -114,7 +114,7 @@ orchestrator a longer grace period than that.
 | Field | Environment Variable | Default | Description |
 |-------|---------------------|---------|-------------|
 | `body_limit` | `HTTP_REQUEST_BODY_LIMIT_BYTE_COUNT` | 2,000,000 bytes | Largest accepted request body, counted on decoded bytes |
-| `timeout_seconds` | `REQUEST_TIMEOUT_SECONDS` | 0 (off) in dev/test, 60 in prod | Request timeout. `0` turns it off |
+| `timeout_seconds` | `REQUEST_TIMEOUT_SECONDS` | 0 (off) in dev/test, 60 in prod | Request timeout: a `408`, or a `504` for a method that may have written. `0` turns it off |
 | `hsts` | `HTTP_HSTS` | `false` in dev/test, `true` in prod | Send `Strict-Transport-Security` |
 | `hsts_max_age` | `HSTS_MAX_AGE_SECONDS` | 31,536,000 (1 year) | HSTS header max-age |
 | `compression` | `HTTP_COMPRESSION` | `false` in dev/test, `true` in prod | Compress responses |

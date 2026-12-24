@@ -209,7 +209,39 @@ pub async fn ping(pool: &Pool) -> Result<(), DbErr> {
     pool.ping().await
 }
 
-/// Apply every pending migration of `M`.
+/// The lock held while migrations are applied or reverted, so that processes booting
+/// together take turns. MySQL's named locks are the server's, so the name holds a hash of
+/// the database's.
+const MIGRATION_LOCK: &str =
+    "CONCAT('axa_migrate_', LEFT(SHA2(COALESCE(DATABASE(), ''), 256), 40))";
+
+/// A connection of its own that holds [`MIGRATION_LOCK`] until it is dropped.
+async fn migration_lock(pool: &Pool) -> Result<MySqlConnection, DbErr> {
+    let mut connection = detached(pool).await?;
+    // `DO` and not `SELECT`, which the session's `max_execution_time` would cut short.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DO GET_LOCK({MIGRATION_LOCK}, -1)"
+    )))
+    .execute(&mut connection)
+    .await
+    .map_err(exec_error)?;
+    let held: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT CAST(COALESCE(IS_USED_LOCK({MIGRATION_LOCK}) = CONNECTION_ID(), 0) AS SIGNED)"
+    )))
+    .fetch_one(&mut connection)
+    .await
+    .map_err(exec_error)?;
+    if held == 1 {
+        Ok(connection)
+    } else {
+        Err(DbErr::Custom(
+            "the server did not give the migration lock".to_string(),
+        ))
+    }
+}
+
+/// Apply every pending migration of `M`. Processes that call this together take turns,
+/// under a lock held on a connection beside the pool's.
 ///
 /// # Errors
 ///
@@ -217,7 +249,10 @@ pub async fn ping(pool: &Pool) -> Result<(), DbErr> {
 /// commits each DDL statement as it runs, so the statements of the failing
 /// migration before the failure stay applied.
 pub async fn migrate<M: MigratorTrait>(pool: &Pool) -> Result<(), DbErr> {
-    M::up(pool, None).await
+    let lock = migration_lock(pool).await?;
+    let outcome = M::up(pool, None).await;
+    drop(lock);
+    outcome
 }
 
 /// Revert the last `steps` applied migrations of `M`, newest first.
@@ -226,7 +261,10 @@ pub async fn migrate<M: MigratorTrait>(pool: &Pool) -> Result<(), DbErr> {
 ///
 /// Fails on a database error.
 pub async fn revert<M: MigratorTrait>(pool: &Pool, steps: u32) -> Result<(), DbErr> {
-    M::down(pool, Some(steps)).await
+    let lock = migration_lock(pool).await?;
+    let outcome = M::down(pool, Some(steps)).await;
+    drop(lock);
+    outcome
 }
 
 /// The names of the migrations of `M` not yet applied, in order.
@@ -242,7 +280,7 @@ pub async fn pending<M: MigratorTrait>(pool: &Pool) -> Result<Vec<String>, DbErr
         .collect())
 }
 
-/// Drop every base table in `DATABASE()`, with foreign key checks off, then
+/// Drop every table and view in `DATABASE()`, with foreign key checks off, then
 /// apply every migration of `M` from the start. This destroys data: `axa::cli`
 /// allows it only in development and test, and only when confirmed.
 ///
@@ -269,9 +307,10 @@ async fn drop_every_table(conn: &mut MySqlConnection) -> Result<(), DbErr> {
             "no database is selected: name one in the URL".to_string(),
         ));
     }
-    let tables: Vec<String> = sqlx::query_scalar(
-        "SELECT CAST(TABLE_NAME AS CHAR) FROM information_schema.TABLES
-         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE'",
+    let tables: Vec<(String, String)> = sqlx::query_as(
+        "SELECT CAST(TABLE_NAME AS CHAR), CAST(TABLE_TYPE AS CHAR)
+         FROM information_schema.TABLES
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE IN ('BASE TABLE', 'VIEW')",
     )
     .fetch_all(&mut *conn)
     .await
@@ -280,7 +319,10 @@ async fn drop_every_table(conn: &mut MySqlConnection) -> Result<(), DbErr> {
     // backtick inside it doubled.
     let statements: Vec<String> = tables
         .iter()
-        .map(|name| format!("DROP TABLE `{}`", name.replace('`', "``")))
+        .map(|(name, kind)| {
+            let kind = if kind == "VIEW" { "VIEW" } else { "TABLE" };
+            format!("DROP {kind} `{}`", name.replace('`', "``"))
+        })
         .collect();
     without_foreign_key_checks(conn, &statements).await
 }

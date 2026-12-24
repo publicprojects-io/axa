@@ -1,6 +1,6 @@
 # Architecture Overview
 
-This document explains the architectural principles and design of axa 0.28.1.
+This document explains the architectural principles and design of axa 0.29.0.
 
 **Visual Diagrams**: See [architecture-diagram](../architecture-diagram/index.md) for the same structure as Mermaid diagrams, each with a description in words.
 
@@ -226,7 +226,8 @@ A request passes down this list, and its response back up it.
                         and CSP and HSTS when set; a handler's own value wins
   CORS                  only for origins CORS_ALLOWED_ORIGINS lists
   Cross-site guard      403 for a browser's cross-site unsafe method or WebSocket upgrade
-  Timeout               408 after REQUEST_TIMEOUT_SECONDS, or a route's own
+  Timeout               408 after REQUEST_TIMEOUT_SECONDS, or a route's own;
+                        504 for a method that may have written
   Not modified          304 for a GET or HEAD holding its answer's ETag
   Compression           gzip, Brotli, deflate when on, Zstd with the zstd feature,
                         never a no-store or cookie response
