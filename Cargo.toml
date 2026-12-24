@@ -111,6 +111,11 @@ path = "tests/opentelemetry_span.rs"
 name = "outbox_shutdown"
 path = "tests/outbox_shutdown.rs"
 
+# SRV-25: installs the process's provider, and must be the first to.
+[[test]]
+name = "key_exchanges"
+path = "tests/key_exchanges.rs"
+
 # SRV-23: the group each client agrees on. Installs the process's provider.
 [[test]]
 name = "post_quantum"

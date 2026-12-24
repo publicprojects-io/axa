@@ -145,6 +145,7 @@ mod tests {
     fn a_name_that_is_not_utf8_is_unknown_and_not_unset() {
         use std::os::unix::ffi::OsStringExt as _;
         let name = as_text(&std::ffi::OsString::from_vec(b"stag\xffng".to_vec()));
+        assert_eq!(name, "stag\u{fffd}ng");
         // A debug build with no name would be development.
         let environment = Environment::resolve(Some(&name), true);
         assert!(environment.is_production_like(), "{environment:?}");

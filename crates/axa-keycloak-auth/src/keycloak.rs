@@ -530,6 +530,13 @@ mod tests {
     }
 
     #[test]
+    fn a_variable_is_read_from_the_process() {
+        // One any test process has.
+        assert_eq!(crate::process_var("PATH"), std::env::var("PATH").ok());
+        assert_eq!(crate::process_var("AXA_TEST_NEVER_SET"), None);
+    }
+
+    #[test]
     fn issuer_has_no_double_slash() {
         assert_eq!(
             settings().expected_issuer(),
