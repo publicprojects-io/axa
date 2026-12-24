@@ -1065,6 +1065,16 @@ mod tests {
                         format!("leave out `--environment {chosen}`"),
                         format!("set APP_ENV={chosen}"),
                         "DB_URL".to_string(),
+                        if shown == "production" {
+                            "APP_ENV says this process is a production deployment.".to_string()
+                        } else {
+                            "gets production's rules, as any name but".to_string()
+                        },
+                        if args[1] == "check" {
+                            "Then run `check` again.".to_string()
+                        } else {
+                            format!("Then run `check` in place of `{}`", args[1])
+                        },
                     ] {
                         assert!(message.contains(&said), "{said} is not in {message}");
                     }

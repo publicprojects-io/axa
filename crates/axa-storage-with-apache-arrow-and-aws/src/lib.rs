@@ -210,7 +210,10 @@ pub fn install_provider() {
 }
 
 /// The earlier name of [`install_provider`], from when the provider was ring.
-#[deprecated(note = "renamed to `install_provider`: the provider is aws-lc-rs")]
+#[deprecated(
+    since = "0.1.1",
+    note = "renamed to `install_provider`: the provider is aws-lc-rs"
+)]
 pub fn install_ring_provider() {
     install_provider();
 }

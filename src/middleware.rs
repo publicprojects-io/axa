@@ -1281,6 +1281,35 @@ mod tests {
             .unwrap()
     }
 
+    /// MID-32: one that can be met is left as it was sent, or the answer would go out
+    /// plain to a client that asked for a coding.
+    #[test]
+    fn only_an_accept_encoding_that_nothing_meets_is_refused() {
+        for (lines, refused) in [
+            (&[][..], false),
+            (&["gzip"], false),
+            (&["identity;q=0"], true),
+            (&["identity;q=0, gzip"], false),
+            (&["identity;q=0, x-gzip"], false),
+            (&["identity;q=0", "br;q=0.5"], false),
+            (&["identity;q=0, gzip;q=0"], true),
+            (&["identity;q=0, compress"], true),
+            (&["compress"], false),
+            (&["*;q=0"], true),
+            (&["*;q=0, gzip"], false),
+            (&["*;q=0, identity"], false),
+            (&["gzip;q=0, br;q=0"], false),
+            (&["identity;q=0, *"], false),
+            (&["identity;q=0, gzip;q=x"], true),
+        ] {
+            let mut headers = HeaderMap::new();
+            for line in lines {
+                headers.append(header::ACCEPT_ENCODING, HeaderValue::from_static(line));
+            }
+            assert_eq!(refuses_every_encoding(&headers), refused, "{lines:?}");
+        }
+    }
+
     /// ERR-9, MID-32: every mix of these entries, so that whatever the compression layer
     /// reads as unmeetable is read so here too.
     #[tokio::test]

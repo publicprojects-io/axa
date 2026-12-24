@@ -36,6 +36,10 @@ fn main() -> ExitCode {
                 });
             return cli::exit_code(refused.map(|_| ()));
         }
+        // A `main` that runs `check`, on settings from the process.
+        Ok("check") => {
+            return cli::exit_code(cli::check(&Environment::from_env(), &Defaults::default()));
+        }
         Ok("parse") => {
             let cli = cli::parse("svc", "9.9.9", "A test service.");
             println!("read {:?}", cli.command);
@@ -135,6 +139,23 @@ fn parent() {
         assert!(stderr.contains("To fix this, do one of these:"), "{stderr}");
         assert!(!text(&output.stdout).contains("read"), "{role}");
     }
+    // `check` reads the process's own settings: one that production refuses exits 1, and
+    // the same one in development is reported, and exits 0.
+    for (app_env, code) in [("production", 1_i32), ("development", 0_i32)] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .env(ROLE, "check")
+            .env("APP_ENV", app_env)
+            .env("CORS_ALLOWED_ORIGINS", "*")
+            .env("DB_URL", "postgres://localhost/service")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{app_env}");
+        let refused = text(&output.stderr).contains("CORS_ALLOWED_ORIGINS");
+        assert_eq!(refused, app_env == "production", "{app_env}");
+        assert_eq!(text(&output.stdout).is_empty(), refused, "{app_env}");
+    }
+
     // A refused start, handed to `cli::exit_code`, exits 1 with the message alone on
     // stderr: one line, and none of Rust's debug form. An accepted one exits 0, silent.
     let output = child("exit_code", &[], "production");

@@ -307,6 +307,31 @@ mod tests {
         assert!(!super::install_counting_provider());
     }
 
+    /// A group as a FIPS build has them, and one of finite fields, which aws-lc-rs has not.
+    #[derive(Debug)]
+    struct Approved;
+
+    impl super::SupportedKxGroup for Approved {
+        fn start(&self) -> Result<Box<dyn super::ActiveKeyExchange>, rustls::Error> {
+            Err(rustls::Error::General("a stand-in".to_string()))
+        }
+        fn name(&self) -> rustls::NamedGroup {
+            rustls::NamedGroup::FFDHE2048
+        }
+        fn fips(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_counted_group_is_as_approved_as_the_group_itself() {
+        use super::SupportedKxGroup as _;
+        let counted = super::Counted(&Approved);
+        assert!(counted.fips());
+        assert!(counted.ffdhe_group().is_some());
+        assert!(counted.start().is_err());
+    }
+
     #[test]
     fn a_counted_group_answers_every_question_as_the_group_itself_does() {
         use rustls::ProtocolVersion::{TLSv1_2, TLSv1_3};
