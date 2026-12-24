@@ -357,3 +357,73 @@ async fn the_pool_hands_its_drivers_schema_and_url_on() {
     .unwrap();
     assert_eq!(Person::all().exec(&mut db).await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn services_booting_together_all_migrate() {
+    let db = fresh().await;
+    let boots: Vec<_> = (0_i32..6_i32)
+        .map(|_| {
+            tokio::spawn(async {
+                let db = connect(&PoolConfig::new(uri()), toasty::models!(Person))
+                    .await
+                    .unwrap();
+                migrate(&db, &MIGRATIONS).await
+            })
+        })
+        .collect();
+    let mut applied = 0;
+    for boot in boots {
+        applied += boot.await.unwrap().unwrap();
+    }
+    assert_eq!(applied, 2, "each migration ran once");
+    assert_eq!(
+        pending(&db, &MIGRATIONS).await.unwrap(),
+        Vec::<String>::new()
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL as a superuser, and drops every table in it"]
+async fn recreating_drops_views_and_types_and_keeps_what_an_extension_owns() {
+    let mut db = fresh().await;
+    dangerously_recreate(&db, &MIGRATIONS).await.unwrap();
+    for sql in [
+        "CREATE EXTENSION IF NOT EXISTS pg_stat_statements SCHEMA public",
+        "CREATE TYPE axa_mood AS ENUM ('ok')",
+        "CREATE VIEW axa_view AS SELECT 1 AS one",
+        "CREATE VIEW axa_view_on_view AS SELECT one FROM axa_view",
+        "CREATE MATERIALIZED VIEW axa_kept_view AS SELECT one FROM axa_view",
+    ] {
+        toasty::sql::statement(sql).exec(&mut db).await.unwrap();
+    }
+    dangerously_recreate(&db, &MIGRATIONS).await.unwrap();
+    for (sql, expected) in [
+        (
+            "SELECT count(*) AS n FROM pg_class WHERE relname LIKE 'axa\\_%view'",
+            0,
+        ),
+        (
+            "SELECT count(*) AS n FROM pg_type WHERE typname = 'axa_mood'",
+            0,
+        ),
+        (
+            "SELECT count(*) AS n FROM pg_class WHERE relname = 'pg_stat_statements'",
+            1,
+        ),
+    ] {
+        let rows = toasty::sql::query(sql).exec(&mut db).await.unwrap();
+        match rows.first() {
+            Some(toasty::stmt::Value::Record(record)) => assert_eq!(
+                record.fields.first(),
+                Some(&toasty::stmt::Value::I64(expected)),
+                "{sql}"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+    toasty::sql::statement("DROP EXTENSION pg_stat_statements")
+        .exec(&mut db)
+        .await
+        .unwrap();
+}

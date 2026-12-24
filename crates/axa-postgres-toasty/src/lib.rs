@@ -43,7 +43,10 @@ pub use toasty;
 use toasty::db::{Capability, ConnectContext, Driver};
 use toasty::{Db, ModelSet, Transaction, migration::MigrationSet};
 use toasty_core::{
-    driver::{Connection, ExecResponse, Operation},
+    driver::{
+        Connection, ExecResponse, Operation,
+        operation::{RawSql, RawSqlRet},
+    },
     schema::{
         Schema,
         db::{AppliedMigration, Migration},
@@ -494,14 +497,43 @@ pub async fn ping(pool: &Pool) -> Result<(), Error> {
     Ok(())
 }
 
+/// Held while migrations are applied or reverted, so that processes booting together take
+/// turns. It spells `axa_migr`.
+const MIGRATION_LOCK: i64 = 0x6178_615f_6d69_6772;
+
 /// Apply every migration in `migrations` not yet applied, in order, returning how
-/// many were applied.
+/// many were applied. Processes that call this together take turns, under a lock held on a
+/// connection beside the pool's.
 ///
 /// # Errors
 ///
 /// Fails on a database error, and then no later migration is tried.
 pub async fn migrate(pool: &Pool, migrations: &MigrationSet) -> Result<usize, Error> {
-    Ok(migrations.apply(pool).await?.applied())
+    let mut lock = pool.driver().connect(&ConnectContext::default()).await?;
+    let statement = |sql: String| {
+        Operation::from(RawSql {
+            sql,
+            params: Vec::new(),
+            ret: RawSqlRet::None,
+        })
+    };
+    // The wait is not cut short by the session's own timeouts.
+    for sql in [
+        "SET statement_timeout = 0".to_string(),
+        "SET lock_timeout = 0".to_string(),
+        format!("SELECT pg_advisory_lock({MIGRATION_LOCK})"),
+    ] {
+        lock.exec(pool.schema(), statement(sql)).await?;
+    }
+    let applied = migrations.apply(pool).await;
+    // Closing the connection lets the lock go too, but not before the server notices.
+    let _ = lock
+        .exec(
+            pool.schema(),
+            statement(format!("SELECT pg_advisory_unlock({MIGRATION_LOCK})")),
+        )
+        .await;
+    Ok(applied?.applied())
 }
 
 /// The ids Toasty has recorded as applied, from its `__toasty_migrations` table.
@@ -771,8 +803,28 @@ pub async fn truncate<S: AsRef<str>>(pool: &Pool, tables: &[S]) -> Result<(), Er
     Ok(())
 }
 
-/// Drop every table in the `public` schema, Toasty's record of migrations among
-/// them, then apply `migrations` from the start. This destroys data: `axa::cli`
+/// The statements that drop `relations`, each a quoted name and its kind in `pg_class`:
+/// views first, then tables. `IF EXISTS`, as one view may go with another.
+fn drop_statements(relations: &[(String, String)]) -> Vec<String> {
+    [
+        ("VIEW", &["v"][..]),
+        ("MATERIALIZED VIEW", &["m"]),
+        ("TABLE", &["r", "p"]),
+    ]
+    .into_iter()
+    .filter_map(|(what, kinds)| {
+        let names: Vec<&str> = relations
+            .iter()
+            .filter(|(_, kind)| kinds.contains(&kind.as_str()))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        (!names.is_empty()).then(|| format!("DROP {what} IF EXISTS {} CASCADE", names.join(", ")))
+    })
+    .collect()
+}
+
+/// Drop every table, view, and enum type in the `public` schema, but those an extension
+/// owns, Toasty's record of migrations among them, then apply `migrations` from the start. This destroys data: `axa::cli`
 /// allows it only in development and test, and only when confirmed.
 ///
 /// # Errors
@@ -780,17 +832,44 @@ pub async fn truncate<S: AsRef<str>>(pool: &Pool, tables: &[S]) -> Result<(), Er
 /// Fails on a database error.
 pub async fn dangerously_recreate(pool: &Pool, migrations: &MigrationSet) -> Result<(), Error> {
     let mut db = pool.clone();
-    let rows =
-        toasty::sql::query("SELECT tablename::text FROM pg_tables WHERE schemaname = 'public'")
-            .column_types([Type::String])
-            .exec(&mut db)
-            .await?;
-    let tables = first_strings(&rows)?;
-    if !tables.is_empty() {
-        let names = quote_all(&tables)?.join(", ");
-        toasty::sql::statement(format!("DROP TABLE {names} CASCADE"))
-            .exec(&mut db)
-            .await?;
+    let rows = toasty::sql::query(
+        "SELECT c.relname::text AS name, c.relkind::text AS kind FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE c.relkind IN ('r', 'p', 'v', 'm') AND n.nspname = 'public'
+           AND NOT EXISTS (
+               SELECT 1 FROM pg_depend d
+               WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e'
+           )
+         ORDER BY c.relname",
+    )
+    .column_types([Type::String, Type::String])
+    .exec(&mut db)
+    .await?;
+    let names = quote_all(&first_strings(&rows)?)?;
+    let kinds = rows.iter().map(|row| match row {
+        Value::Record(record) => match record.fields.get(1) {
+            Some(Value::String(kind)) => Ok(kind.clone()),
+            _ => Err(Error::invalid_result("a relation's kind is not text")),
+        },
+        _ => Err(Error::invalid_result("a relation is not a row")),
+    });
+    let kinds = kinds.collect::<Result<Vec<_>, Error>>()?;
+    let relations: Vec<(String, String)> = names.into_iter().zip(kinds).collect();
+    let rows = toasty::sql::query(
+        "SELECT t.typname::text AS name FROM pg_type t
+         JOIN pg_namespace n ON n.oid = t.typnamespace
+         WHERE t.typtype = 'e' AND n.nspname = 'public'
+           AND NOT EXISTS (
+               SELECT 1 FROM pg_depend d WHERE d.objid = t.oid AND d.deptype = 'e'
+           )",
+    )
+    .column_types([Type::String])
+    .exec(&mut db)
+    .await?;
+    let types = quote_all(&first_strings(&rows)?)?;
+    let types = types.iter().map(|name| format!("DROP TYPE {name} CASCADE"));
+    for sql in drop_statements(&relations).into_iter().chain(types) {
+        toasty::sql::statement(sql).exec(&mut db).await?;
     }
     migrate(pool, migrations).await?;
     Ok(())

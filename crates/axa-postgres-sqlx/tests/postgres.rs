@@ -657,3 +657,42 @@ async fn a_closed_pool_fails_its_ping() {
     pool.close().await;
     assert!(ping(&pool).await.is_err());
 }
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL as a superuser, and drops every table in it"]
+async fn recreating_drops_views_and_types_and_keeps_what_an_extension_owns() {
+    let pool = pool().await;
+    let migrator = migrator().await;
+    dangerously_recreate(&pool, &migrator).await.unwrap();
+    for sql in [
+        "CREATE EXTENSION IF NOT EXISTS pg_stat_statements SCHEMA public",
+        "CREATE TYPE axa_mood AS ENUM ('ok')",
+        "CREATE VIEW axa_view AS SELECT 1 AS one",
+        "CREATE VIEW axa_view_on_view AS SELECT one FROM axa_view",
+        "CREATE MATERIALIZED VIEW axa_kept_view AS SELECT one FROM axa_view",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    dangerously_recreate(&pool, &migrator).await.unwrap();
+    for (sql, expected) in [
+        (
+            "SELECT count(*) AS n FROM pg_class WHERE relname LIKE 'axa\\_%view'",
+            0_i64,
+        ),
+        (
+            "SELECT count(*) AS n FROM pg_type WHERE typname = 'axa_mood'",
+            0,
+        ),
+        (
+            "SELECT count(*) AS n FROM pg_class WHERE relname = 'pg_stat_statements'",
+            1,
+        ),
+    ] {
+        let found: i64 = sqlx::query_scalar(sql).fetch_one(&pool).await.unwrap();
+        assert_eq!(found, expected, "{sql}");
+    }
+    sqlx::query("DROP EXTENSION pg_stat_statements")
+        .execute(&pool)
+        .await
+        .unwrap();
+}

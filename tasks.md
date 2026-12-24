@@ -5,6 +5,27 @@ change carries the spec edit, the code edit, and the test. **Effort** is S, M, o
 dependency** names a crate to raise first (P-6). **Sources** are the studies in
 [`spec/compare/`](spec/compare/index.md) that point to it.
 
+## Audit of 22 December 2026
+
+From `docs/audits/2026-12-22.md`, which read the whole workspace at `5d300bc`. Its 16 private
+findings, but for one that is upstream, went out in 0.28.0, and its 41 public ones in 0.28.1
+and 0.29.0. The changelog names each by its number. The page is deleted, and this is what it
+leaves, in priority order.
+
+**Advice.** Nothing here is known to lose work. Do T-158 when the upstream crate moves, and
+T-159 before the next large change to a queue.
+
+| Id | Status | Priority | Effort | Work and acceptance criteria |
+|---|---|---|---|---|
+| T-158 | Open upstream | Low | S | **SEC-10**, a Low finding in `authentication-verifier`, withheld under [`SECURITY.md`](SECURITY.md). Take the release that fixes it. |
+| T-159 | Open | Medium | M | **Cover the failure branches.** With every server running, 97.52% of lines are covered, and 99.07% of `axa`'s own, on 24 December 2026 ([`llvm-cov.json`](docs/coverage/llvm-cov.json)). The workspace is below the 99% asked for. The three queues and the outbox hold a third of what is uncovered, mostly branches where the database fails, which is where the audit found A1, A2, and A4. Then raise CI's floors, 95% for `axa` and 84% for the workspace, to just under what is reached. |
+| T-160 | Open | Medium | S | **The Postgres queue has no index for stale recovery and purging.** MySQL and SQLite have one on `status, updated_at`. `axa_queue_ready` also looks redundant beside `axa_queue_claim`. Settle both with `EXPLAIN` on a large table first: an index on `updated_at` would stop heartbeats from being heap-only updates. |
+| T-161 | Open | Low | S | **Two heartbeat tests only the Postgres queue has** (WRK-12): `a_heartbeat_that_hangs_stops_the_job_before_another_worker_may_take_it` and `a_run_that_cannot_report_in_is_given_up_two_heartbeats_before_stale`. Write them for MySQL and SQLite. |
+| T-162 | Open, needs a decision | Low | S | **Three major updates:** `maud` 0.28, `cruet` 2, and `jsonschema` 0.67. `maud` is in the public interface of `axa-maud-templates`. |
+| T-163 | Open | Low | M | **What the audit did not run:** a full mutation sweep since 28 November, and a real Keycloak and SMTP over TLS. |
+| T-164 | Done, 24 December 2026 (0.29.0) | Low | M | **The last nine Low findings**, A23, A25 to A27, A29, and A33 to A36, each with a test that fails without its fix (A29's cursor part is documentation). A33 is Postgres's alone: MySQL passes the same test unchanged, at both isolation levels. |
+| T-165 | Done, 24 December 2026 (0.29.0) | Low | S | **The checks around the code.** The PROXY protocol reader has property tests (SRV-17). The spec check now asks that each name be a test, and not any function. `cargo machete` passes. RDS-4 says that concurrent misses each load. |
+
 ## Review of 18 December 2026
 
 From `docs/audits/codex-2026-12-03.md` (rechecked at `7e61a3e` on 10 December 2026,
@@ -19,7 +40,7 @@ two-feature consumer compile test remain open waiting for a consumer under P-2).
 | T-151 | Done, 18 December 2026 (unreleased) | High | S | **Refuse a MySQL unique index of the wrong shape.** `axa-mysql-job-queue` checked only the name `axa_queue_unique` and that it was unique, and setup goes by the name too. A unique index with the job's id added passed both, and one `NewJob::unique` key was then queued twice with no error. **Done:** `check`, `connect`, and `connect_existing` ask for the whole of `name` and `unique_slot`, in either order, and nothing else (MYQ-2). `a_unique_index_of_another_shape_is_refused_at_boot` first shows the duplicate, then the refusal, for four wrong shapes, and that both right ones hold a key to one job; it also passed live against local MySQL 8.4 on 20 December 2026. The index is not remade for the service, because jobs queued twice must be settled first: `Queue::check` says how. Postgres and SQLite name the key's columns in each insert, so a wrong index there should fail the insert; that is from reading the source, and is not tested. |
 | T-152 | Open, needs a decision | Medium | S | **Let a write finish when its client hangs up.** A dropped handler can leave a write done in the database and not in a second system ([tuwunel](spec/compare/tuwunel/index.md#what-axa-could-add)). The outbox and the queue already answer this for work that can be recorded. Decide under P-2 whether to add a helper, or to say so in a guide. |
 | T-153 | Open, needs a decision | Medium | S | **Refuse work when full.** A bounded hand-off to background work, with a standard `503` ([Sentry Relay](spec/compare/sentry-relay/index.md#what-axa-could-add)). `MAX_CONNECTIONS` bounds connections, and nothing bounds the jobs waiting in a queue. Decide under P-2, with a consumer. |
-| T-154 | Open, needs a decision | Low | S | **Count the TLS group negotiated.** Rule 9 of [the post-quantum study](spec/post-quantum-cryptography/index.md#rules) asks for it as a metric, so that a lost hybrid is seen. Only a test reads it today. |
+| T-154 | Done, 24 December 2026 (0.29.0) | Low | S | **Count the TLS group negotiated.** Rule 9 of [the post-quantum study](spec/post-quantum-cryptography/index.md#rules) asks for it as a metric, so that a lost hybrid is seen. **Done:** `axa::tls::install_counting_provider` and `key_exchanges` (SRV-25), for a service that asks for them. sqlx and `axa-postgres-diesel` name their own provider, so their connections are not counted. |
 | T-155 | Open, needs a decision | Low | S | **`clamp` in `Queue::limit`.** All three queues hold a limit between 1 and `Semaphore::MAX_PERMITS`, as WRK-2 says. [The arithmetic rules](spec/rust-checked-arithmetic/index.md) forbid `clamp` on an external figure, and the recorded exceptions (ARI) do not name this one. Either record it, as the figure is the service's own code's, or refuse a limit out of range, which breaks the signature. |
 | T-156 | Done, 18 December 2026 (unreleased) | High | S | **The checked-arithmetic step in CI checked nothing.** The runner has no `rg`, and the step read "command not found" as "no match", so it passed (run 49414455248). **Done:** the lint job installs ripgrep, and the step fails on any status but `rg`'s "no match". Run by hand, it passes on this tree, and fails on a planted `wrapping_add` and with no `rg`. It had missed only three lines, all in unit tests. It ran and passed in CI on PR #73 (run 50329914327). |
 | T-157 | Done, 19 December 2026 (unreleased) | Medium | S | **CI's mutation job tested only `axa`.** `bin/mutants-diff` did not pass `--workspace`, so a change to a subcrate was never mutated, and the job failed when nothing in `axa` changed with it (runs 49285043681 and 50329914327). **Done:** it covers every workspace crate but those with a `tests/{postgres,mysql,mssql,redis}.rs`, whose tests need a server CI's job has not got. Those it names in a warning, and `-p` tests one by hand. It no longer fails a change to tests or constants alone, and still fails when cargo-mutants reads none of the changed files. |

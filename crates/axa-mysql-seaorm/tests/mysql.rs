@@ -458,6 +458,27 @@ mod shared {
     }
 
     #[tokio::test]
+    #[ignore = "needs AXA_TEST_MYSQL_URL"]
+    async fn services_booting_together_all_migrate() {
+        let db = fresh().await;
+        let boots: Vec<_> = (0_i32..6_i32)
+            .map(|_| {
+                tokio::spawn(async {
+                    let db = super::database().await;
+                    migrate::<Migrator>(&db).await
+                })
+            })
+            .collect();
+        for boot in boots {
+            boot.await.unwrap().unwrap();
+        }
+        assert_eq!(
+            pending::<Migrator>(&db).await.unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[tokio::test]
     #[ignore = "needs AXA_TEST_MYSQL_URL and drops every table in it"]
     async fn dangerously_recreate_rebuilds_from_the_first_migration() {
         let db = fresh().await;
@@ -469,6 +490,9 @@ mod shared {
             .await
             .unwrap();
         db.execute_unprepared("CREATE TABLE seaorm_stray (id BIGINT PRIMARY KEY)")
+            .await
+            .unwrap();
+        db.execute_unprepared("CREATE VIEW seaorm_stray_view AS SELECT 1 AS one")
             .await
             .unwrap();
         revert::<Migrator>(&db, 1).await.unwrap();
@@ -487,6 +511,11 @@ mod shared {
         // The stray table is gone, every migration is applied, and the tables
         // are empty and as the migrations made them.
         assert!(super::column(&db, "seaorm_stray", "id").await.is_none());
+        assert!(
+            super::column(&db, "seaorm_stray_view", "one")
+                .await
+                .is_none()
+        );
         assert_eq!(
             pending::<Migrator>(&db).await.unwrap(),
             Vec::<String>::new()

@@ -266,6 +266,10 @@ async fn dangerously_recreate_rebuilds_from_the_first_migration() {
         .exec(&mut db)
         .await
         .unwrap();
+    toasty::sql::statement("CREATE VIEW toasty_stray_view AS SELECT 1 AS one")
+        .exec(&mut db)
+        .await
+        .unwrap();
     dangerously_recreate(&db, &MIGRATIONS).await.unwrap();
     assert!(Person::all().exec(&mut db).await.unwrap().is_empty());
     assert_eq!(
@@ -276,7 +280,7 @@ async fn dangerously_recreate_rebuilds_from_the_first_migration() {
         scalar(
             &db,
             "SELECT CAST(COUNT(*) AS SIGNED) FROM information_schema.tables
-             WHERE table_schema = DATABASE() AND table_name = 'toasty_stray'"
+             WHERE table_schema = DATABASE() AND table_name LIKE 'toasty_stray%'"
         )
         .await,
         0,
@@ -385,4 +389,29 @@ async fn the_pool_hands_its_drivers_schema_and_url_on() {
     .await
     .unwrap();
     assert_eq!(Person::all().exec(&mut db).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn services_booting_together_all_migrate() {
+    let db = fresh().await;
+    let boots: Vec<_> = (0_i32..6_i32)
+        .map(|_| {
+            tokio::spawn(async {
+                let db = connect(&PoolConfig::new(uri()), toasty::models!(Person))
+                    .await
+                    .unwrap();
+                migrate(&db, &MIGRATIONS).await
+            })
+        })
+        .collect();
+    let mut applied = 0;
+    for boot in boots {
+        applied += boot.await.unwrap().unwrap();
+    }
+    assert_eq!(applied, 2, "each migration ran once");
+    assert_eq!(
+        pending(&db, &MIGRATIONS).await.unwrap(),
+        Vec::<String>::new()
+    );
 }

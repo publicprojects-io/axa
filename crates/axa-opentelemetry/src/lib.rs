@@ -156,7 +156,8 @@ impl Config {
     #[must_use]
     pub fn from_env(service_name: &str, service_version: &str) -> Self {
         Self::from_lookup(service_name, service_version, &|name| {
-            std::env::var(name).ok()
+            // Not UTF-8 is a bad value, not an unset one.
+            std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
         })
     }
 

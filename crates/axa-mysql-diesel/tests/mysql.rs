@@ -261,9 +261,13 @@ async fn recreating_drops_tables_the_migrations_do_not_know() {
     )
     .await
     .unwrap();
+    execute(&pool, "CREATE VIEW stray_view AS SELECT 1 AS one")
+        .await
+        .unwrap();
     insert_item(&pool, "one").await.unwrap();
     dangerously_recreate(&pool, migrations()).await.unwrap();
     assert!(!table_exists(&pool, "stray").await);
+    assert!(!table_exists(&pool, "stray_view").await);
     assert!(table_exists(&pool, "items").await);
     assert!(table_exists(&pool, "notes").await);
     assert_eq!(count(&pool, "SELECT count(*) AS n FROM items").await, 0);
@@ -377,4 +381,26 @@ async fn every_connection_starts_with_the_session_settings() {
         assert!(refused.to_string().contains("READ ONLY"), "{refused}");
     }
     execute(&writer, "DROP TABLE axa_read_only").await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL and drops every table in it"]
+async fn services_booting_together_all_migrate() {
+    let pool = pool().await;
+    dangerously_recreate(&pool, migrations()).await.unwrap();
+    revert(&pool, migrations(), 5).await.unwrap();
+    let boots: Vec<_> = (0_i32..6_i32)
+        .map(|_| {
+            tokio::spawn(async {
+                let pool = self::pool().await;
+                migrate(&pool, migrations()).await
+            })
+        })
+        .collect();
+    let mut applied = 0;
+    for boot in boots {
+        applied += boot.await.unwrap().unwrap();
+    }
+    assert_eq!(applied, 2, "each migration ran once");
+    assert!(table_exists(&pool, "notes").await);
 }

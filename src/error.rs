@@ -396,13 +396,17 @@ pub(crate) fn internal_response() -> Response {
     problem(status, detail).into_response()
 }
 
-/// The response to a request that ran past its time limit.
-pub(crate) fn timeout_response() -> Response {
-    problem(
-        StatusCode::REQUEST_TIMEOUT,
-        ErrorDetail::with_reason("request_timeout"),
-    )
-    .into_response()
+/// The response to a request that ran past its time limit: a `408` for a method that only
+/// reads, and a `504` for one that may have written. Chromium sends any request again, a
+/// `POST` too, when a `408` answers it on a connection it has used before, and the write
+/// would then run twice. No browser does that for a `504`.
+pub(crate) fn timeout_response(only_reads: bool) -> Response {
+    let status = if only_reads {
+        StatusCode::REQUEST_TIMEOUT
+    } else {
+        StatusCode::GATEWAY_TIMEOUT
+    };
+    problem(status, ErrorDetail::with_reason("request_timeout")).into_response()
 }
 
 /// The problem for a refusal that came with nothing to say, which reads as if `axa`

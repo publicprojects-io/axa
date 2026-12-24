@@ -475,6 +475,7 @@ impl Outbox {
         const MAX_UNOPENED_PAGES: usize = 8;
         self.recover_with(record).await?;
         let claim = Uuid::new_v4();
+        let started = tokio::time::Instant::now();
         let mut transaction = self.pool.begin().await?;
         let mut taken = Taken::default();
         let mut after_id = self.scan_from.load(Ordering::Relaxed);
@@ -535,6 +536,15 @@ impl Outbox {
         }
         transaction.commit().await?;
         self.scan_from.store(resume, Ordering::Relaxed);
+        // The lease is dated from when the claim's transaction began, so after slow
+        // decisions it says so again, or the claim could be taken for a dead relay's. The
+        // claim is made by now, so a failure here must not lose the batch.
+        if !taken.batch.is_empty()
+            && started.elapsed() >= self.options.heartbeat_interval
+            && let Err(error) = self.heartbeat(&taken.batch).await
+        {
+            tracing::warn!(%error, "could not report in for a claim just made");
+        }
         Ok(taken)
     }
 

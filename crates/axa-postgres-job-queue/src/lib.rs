@@ -491,6 +491,8 @@ const MARK_LOST: &str =
           SELECT 1 FROM axa_job_acts
           WHERE job_id = $1 AND act IN ('released', 'retried') AND attempts >= $3
       )";
+/// Wait for whoever is changing the job.
+const JOB_LOCK: &str = "SELECT 1 FROM axa_queue WHERE id = $1 FOR UPDATE";
 /// Cancel a queued job and keep the act, in one statement. A job in any other state
 /// changes nothing and writes no act.
 const CANCEL: &str = "WITH changed AS (
@@ -2460,14 +2462,8 @@ impl Queue {
         let text = Error::Job(format!("stopped: {reason}")).to_string();
         let every = self.options.heartbeat_interval;
         loop {
-            match sqlx::query(MARK_LOST)
-                .bind(claim.id)
-                .bind(&text)
-                .bind(claim.attempts)
-                .execute(&self.pool)
-                .await
-            {
-                Ok(_) => return,
+            match self.write_lost(claim, &text).await {
+                Ok(()) => return,
                 Err(error) => {
                     tracing::error!(id = %claim.id, %error, "could not mark a lost job for review");
                     if matches!(error, sqlx::Error::PoolClosed) {
@@ -2477,6 +2473,24 @@ impl Queue {
                 }
             }
         }
+    }
+
+    /// One try at [`Queue::mark_lost`]. The row is locked first, by a statement of its own,
+    /// so that `MARK_LOST` reads the acts as they are once a person's retry has committed.
+    /// Alone, it would wait on the row and then look for the act in what it saw before.
+    async fn write_lost(&self, claim: &Claimed, text: &str) -> Result<(), sqlx::Error> {
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query(JOB_LOCK)
+            .bind(claim.id)
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query(MARK_LOST)
+            .bind(claim.id)
+            .bind(text)
+            .bind(claim.attempts)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await
     }
 
     /// The job names this loop may claim now, holding a place under each limit

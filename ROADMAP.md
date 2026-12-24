@@ -5,16 +5,22 @@ This document outlines the planned development path for axa. See
 
 ---
 
-## Current Version: 0.28.1
+## Current Version: 0.29.0
 
 ---
 
 ## Recently Completed
 
+### Version 0.29.0
+- The last nine findings of the 22 December audit (`T-164`). A write that times out answers
+  `504` (`MID-9`), `migrate` takes turns in every Postgres and MySQL crate (`DB-11`), and
+  `dangerously_recreate` drops the same things in each
+- `axa::tls::install_counting_provider` counts TLS key exchanges by group (`SRV-25`, `T-154`)
+
 ### Version 0.28.1
 - The public findings of the 22 December audit, A1 to A22 and ten of the Low ones, in `axa`
-  and 20 subcrates. The changelog lists them, and the
-  [audit](docs/audits/2026-12-22.md#status) says which are still open
+  and 20 subcrates. The changelog lists them, and
+  [what is left](tasks.md#audit-of-22-december-2026) is in the tasks
 - The GitHub release is made only once every crate is published
 
 ### Version 0.28.0

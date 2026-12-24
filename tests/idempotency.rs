@@ -353,7 +353,7 @@ async fn a_request_the_stack_cuts_off_frees_its_key_after_the_lease() {
     );
 
     let cut_off = send(&app, write("ana", None)).await;
-    assert_eq!(cut_off.status(), StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(cut_off.status(), StatusCode::GATEWAY_TIMEOUT);
 
     tokio::time::sleep(lease * 2).await;
     let retry = send(&app, write("ana", None)).await;

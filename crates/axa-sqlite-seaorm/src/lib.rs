@@ -242,14 +242,17 @@ fn quote_any(name: &str) -> String {
 async fn drop_every_table(conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
     sqlx::raw_sql("BEGIN IMMEDIATE").execute(&mut *conn).await?;
     let result = async {
-        let tables: Vec<String> = sqlx::query_scalar(
-            "SELECT name FROM sqlite_schema
-             WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'",
+        let objects: Vec<(String, String)> = sqlx::query_as(
+            "SELECT type, name FROM sqlite_schema
+             WHERE type IN ('view', 'table') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'
+             ORDER BY type DESC, name",
         )
         .fetch_all(&mut *conn)
         .await?;
-        for table in tables {
-            let drop = format!("DROP TABLE {}", quote_any(&table));
+        for (kind, name) in objects {
+            let kind = if kind == "view" { "VIEW" } else { "TABLE" };
+            // A virtual table's shadow tables go with it, so they may be gone.
+            let drop = format!("DROP {kind} IF EXISTS {}", quote_any(&name));
             sqlx::raw_sql(AssertSqlSafe(drop))
                 .execute(&mut *conn)
                 .await?;
@@ -263,11 +266,11 @@ async fn drop_every_table(conn: &mut SqliteConnection) -> Result<(), sqlx::Error
     result.map(|_| ())
 }
 
-/// Drop every table, then apply every migration of `M` from the start. This
+/// Drop every table and view, then apply every migration of `M` from the start. This
 /// destroys data: `axa::cli` allows it only in development and test, and only
 /// when confirmed.
 ///
-/// The tables are those in `sqlite_schema` other than SQLite's own, dropped on one
+/// What goes is all in `sqlite_schema` other than SQLite's own, dropped on one
 /// connection with foreign keys off, in one transaction, so a failure drops none.
 /// That connection is closed rather than returned to the pool if anything fails.
 ///

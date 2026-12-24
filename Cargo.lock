@@ -569,7 +569,7 @@ dependencies = [
 
 [[package]]
 name = "axa"
-version = "0.28.1"
+version = "0.29.0"
 dependencies = [
  "async-trait",
  "axa-accepts-version-negotiation",
@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "axa-accepts-version-negotiation"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "axa-problem",
  "axum",
@@ -658,7 +658,7 @@ dependencies = [
 
 [[package]]
 name = "axa-cursor-pagination"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "axa-environment"
-version = "0.2.1"
+version = "0.2.2"
 
 [[package]]
 name = "axa-http-client"
@@ -687,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "axa-idempotency-key"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "axa-problem",
  "axum",
@@ -704,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "axa-keycloak-auth"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "axum",
  "axum-keycloak-auth",
@@ -769,7 +769,7 @@ dependencies = [
 
 [[package]]
 name = "axa-mysql-diesel"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "deadpool",
  "diesel",
@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "axa-mysql-job-queue"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "croner",
  "jiff 1.1.1",
@@ -796,7 +796,7 @@ dependencies = [
 
 [[package]]
 name = "axa-mysql-seaorm"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "cruet",
  "heck 0.5.0",
@@ -817,7 +817,7 @@ dependencies = [
 
 [[package]]
 name = "axa-mysql-toasty"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "rustls",
  "sqlx",
@@ -840,7 +840,7 @@ dependencies = [
 
 [[package]]
 name = "axa-opentelemetry"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "axum",
  "opentelemetry",
@@ -880,7 +880,7 @@ dependencies = [
 
 [[package]]
 name = "axa-postgres-diesel"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "deadpool",
  "diesel",
@@ -896,7 +896,7 @@ dependencies = [
 
 [[package]]
 name = "axa-postgres-job-queue"
-version = "0.7.4"
+version = "0.7.5"
 dependencies = [
  "croner",
  "jiff 1.1.1",
@@ -910,7 +910,7 @@ dependencies = [
 
 [[package]]
 name = "axa-postgres-seaorm"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "cruet",
  "heck 0.5.0",
@@ -922,7 +922,7 @@ dependencies = [
 
 [[package]]
 name = "axa-postgres-sqlx"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "proptest",
  "sqlx",
@@ -931,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "axa-postgres-toasty"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "rustls",
  "toasty",
@@ -963,7 +963,7 @@ dependencies = [
 
 [[package]]
 name = "axa-redis-cache"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "redis",
  "rustls",
@@ -1020,7 +1020,7 @@ dependencies = [
 
 [[package]]
 name = "axa-sqlite-seaorm"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "cruet",
  "heck 0.5.0",
@@ -1032,7 +1032,7 @@ dependencies = [
 
 [[package]]
 name = "axa-sqlite-sqlx"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "sqlx",
  "tokio",
@@ -1066,7 +1066,7 @@ dependencies = [
 
 [[package]]
 name = "axa-test"
-version = "0.19.1"
+version = "0.20.0"
 dependencies = [
  "authentication-verifier",
  "axa",
@@ -1099,7 +1099,7 @@ dependencies = [
 
 [[package]]
 name = "axa-transactional-outbox"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "chacha20poly1305",
  "sea-orm",
@@ -2587,7 +2587,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5419,15 +5419,15 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.6"
+version = "1.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
 dependencies = [
  "bitflags",
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5494,7 +5494,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6457,7 +6457,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7572,7 +7572,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

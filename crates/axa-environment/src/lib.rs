@@ -68,10 +68,12 @@ impl Environment {
     }
 
     /// The name set in the process environment, read as
-    /// [`Environment::name_from`] reads it.
+    /// [`Environment::name_from`] reads it. A name that is not UTF-8 is read with
+    /// `U+FFFD` in place of what cannot be, so it is an unknown name, which is
+    /// production-like, and not an unset one.
     #[must_use]
     pub fn name() -> Option<String> {
-        Self::name_from(|variable| std::env::var(variable).ok())
+        Self::name_from(|variable| std::env::var_os(variable).map(|name| as_text(&name)))
     }
 
     /// The first non-blank name among [`VARIABLES`], read through `lookup`.
@@ -130,9 +132,24 @@ impl fmt::Display for Environment {
     }
 }
 
+fn as_text(value: &std::ffi::OsStr) -> String {
+    value.to_string_lossy().into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_is_not_utf8_is_unknown_and_not_unset() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let name = as_text(&std::ffi::OsString::from_vec(b"stag\xffng".to_vec()));
+        assert_eq!(name, "stag\u{fffd}ng");
+        // A debug build with no name would be development.
+        let environment = Environment::resolve(Some(&name), true);
+        assert!(environment.is_production_like(), "{environment:?}");
+    }
 
     fn lookup(pairs: &[(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
         let pairs = pairs.to_vec();

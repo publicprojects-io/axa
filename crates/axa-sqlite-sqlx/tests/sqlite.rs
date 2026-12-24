@@ -297,6 +297,8 @@ async fn dangerously_recreate_rebuilds_from_the_first_migration() {
     for sql in [
         "CREATE TABLE stray (id INTEGER PRIMARY KEY)",
         "CREATE VIEW item_names AS SELECT name FROM items",
+        // Its shadow tables go when it does.
+        "CREATE VIRTUAL TABLE item_search USING fts5(name)",
     ] {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }

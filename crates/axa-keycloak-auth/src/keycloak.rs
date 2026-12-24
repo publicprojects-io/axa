@@ -108,7 +108,7 @@ impl KeycloakSettings {
     /// [`VerifyError::Keycloak`] when Keycloak is configured (the URL is
     /// set) but a variable is malformed.
     pub fn from_env(prefix: &str) -> Result<Option<Self>, VerifyError> {
-        settings_from_lookup(prefix, &|name| std::env::var(name).ok())
+        settings_from_lookup(prefix, &crate::process_var)
     }
 }
 
@@ -527,6 +527,13 @@ mod tests {
 
     fn realm(r: &str) -> KeycloakRole<String> {
         KeycloakRole::Realm { role: r.into() }
+    }
+
+    #[test]
+    fn a_variable_is_read_from_the_process() {
+        // One any test process has.
+        assert_eq!(crate::process_var("PATH"), std::env::var("PATH").ok());
+        assert_eq!(crate::process_var("AXA_TEST_NEVER_SET"), None);
     }
 
     #[test]

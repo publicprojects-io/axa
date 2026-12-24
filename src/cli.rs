@@ -242,7 +242,7 @@ where
 
 /// [`read_from`] on this process's arguments and environment.
 fn read(command: clap::Command) -> std::result::Result<Cli, Stop> {
-    let confirmed = std::env::var(DESTROY_DATA_VAR).ok();
+    let confirmed = crate::config::process_var(DESTROY_DATA_VAR);
     read_from(
         command,
         std::env::args_os(),
@@ -356,7 +356,7 @@ impl Cli {
     ///
     /// As [`Config::from_lookup`].
     pub fn config(&self, environment: &Environment, defaults: &Defaults) -> Result<Config> {
-        self.config_from_lookup(environment, defaults, |name| std::env::var(name).ok())
+        self.config_from_lookup(environment, defaults, crate::config::process_var)
     }
 
     /// The configuration for this command: [`Config::for_task_from_lookup`] for `task`,
@@ -405,7 +405,7 @@ pub async fn answer(
     environment: &Environment,
     defaults: &Defaults,
 ) -> Option<Result<()>> {
-    answer_from(cli, environment, defaults, |name| std::env::var(name).ok()).await
+    answer_from(cli, environment, defaults, crate::config::process_var).await
 }
 
 /// [`answer`], reading settings through `lookup` rather than the process environment.
@@ -434,7 +434,7 @@ pub async fn answer_from(
 ///
 /// Fails when the configuration is refused, so `main` exits non-zero.
 pub fn check(environment: &Environment, defaults: &Defaults) -> Result<()> {
-    check_with(environment, defaults, |name| std::env::var(name).ok())
+    check_with(environment, defaults, crate::config::process_var)
 }
 
 /// [`check`], reading settings through `lookup` rather than the process environment,

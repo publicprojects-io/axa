@@ -44,7 +44,8 @@ use diesel::{
 };
 pub use diesel_async;
 use diesel_async::{
-    AsyncConnection, AsyncMigrationHarness, AsyncPgConnection, RunQueryDsl, TransactionManager,
+    AsyncConnection, AsyncMigrationHarness, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection,
+    TransactionManager,
     pooled_connection::{
         AsyncDieselConnectionManager, ManagerConfig,
         deadpool::{BuildError, Hook, HookError, Object, Pool as DeadPool, PoolError},
@@ -502,7 +503,38 @@ where
         .map_err(Error::Migration)
 }
 
+/// Held while migrations are applied or reverted, so that processes booting together take
+/// turns. It spells `axa_migr`.
+const MIGRATION_LOCK: i64 = 0x6178_615f_6d69_6772;
+
+/// Waits for [`MIGRATION_LOCK`] for as long as another process holds it. The lock is the
+/// session's, so it goes when the connection closes, and the wait is not cut short by the
+/// session's own timeouts.
+fn lock_statement() -> String {
+    format!(
+        "BEGIN; SET LOCAL statement_timeout = 0; SET LOCAL lock_timeout = 0;
+         SELECT pg_advisory_lock({MIGRATION_LOCK}); COMMIT"
+    )
+}
+
+/// [`with_harness`] on a connection of its own that holds [`MIGRATION_LOCK`]. It is taken
+/// out of the pool, so it closes, and lets the lock go, however this ends.
+async fn with_locked_harness<T, F>(pool: &Pool, work: F) -> Result<T, Error>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut AsyncMigrationHarness<AsyncPgConnection>) -> Result<T, String> + Send + 'static,
+{
+    let mut connection = Object::take(pool.get().await?);
+    connection.batch_execute(&lock_statement()).await?;
+    tokio::task::spawn_blocking(move || work(&mut AsyncMigrationHarness::new(connection)))
+        .await
+        .map_err(|error| Error::Migration(error.to_string()))?
+        .map_err(Error::Migration)
+}
+
 /// Apply pending migrations, returning how many ran.
+///
+/// Processes that call this together take turns, on a connection beside the pool's.
 ///
 /// # Errors
 ///
@@ -511,7 +543,7 @@ pub async fn migrate<M>(pool: &Pool, migrations: M) -> Result<usize, Error>
 where
     M: MigrationSource<Pg> + Send + 'static,
 {
-    with_harness(pool, move |harness| {
+    with_locked_harness(pool, move |harness| {
         harness
             .run_pending_migrations(migrations)
             .map(|applied| applied.len())
@@ -529,7 +561,7 @@ pub async fn revert<M>(pool: &Pool, migrations: M, steps: usize) -> Result<usize
 where
     M: MigrationSource<Pg> + Clone + Send + 'static,
 {
-    with_harness(pool, move |harness| {
+    with_locked_harness(pool, move |harness| {
         for reverted in 0..steps {
             let applied = harness
                 .applied_migrations()
@@ -747,13 +779,42 @@ struct Name {
     name: String,
 }
 
-/// Drop every table and enum type in `public`, then migrate from nothing.
+/// One table or view from the catalog, and its kind.
+#[derive(QueryableByName)]
+struct Relation {
+    #[diesel(sql_type = Text)]
+    name: String,
+    #[diesel(sql_type = Text)]
+    kind: String,
+}
+
+/// The statements that drop `relations`, each a quoted name and its kind in `pg_class`:
+/// views first, then tables. `IF EXISTS`, as one view may go with another.
+fn drop_statements(relations: &[(String, String)]) -> Vec<String> {
+    [
+        ("VIEW", &["v"][..]),
+        ("MATERIALIZED VIEW", &["m"]),
+        ("TABLE", &["r", "p"]),
+    ]
+    .into_iter()
+    .filter_map(|(what, kinds)| {
+        let names: Vec<&str> = relations
+            .iter()
+            .filter(|(_, kind)| kinds.contains(&kind.as_str()))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        (!names.is_empty()).then(|| format!("DROP {what} IF EXISTS {} CASCADE", names.join(", ")))
+    })
+    .collect()
+}
+
+/// Drop every table, view, and enum type in `public`, then migrate from nothing.
 /// This gives each test an empty schema, whatever tables it touched.
 ///
 /// **This destroys all data.** It exists for tests, and a service must never
 /// reach it outside the `test` environment.
 ///
-/// It drops tables and types by name rather than dropping the schema, which
+/// It drops tables, views, and enum types by name rather than dropping the schema, which
 /// would also remove extensions such as `citext`.
 ///
 /// # Errors
@@ -765,12 +826,19 @@ where
     M: MigrationSource<Pg> + Send + 'static,
 {
     let mut connection = pool.get().await?;
-    let tables: Vec<Name> = diesel::sql_query(
-        "SELECT tablename::text AS name FROM pg_tables WHERE schemaname = 'public'",
+    // What an extension owns (`deptype = 'e'`) belongs to that extension.
+    let found: Vec<Relation> = diesel::sql_query(
+        "SELECT c.relname::text AS name, c.relkind::text AS kind FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE c.relkind IN ('r', 'p', 'v', 'm') AND n.nspname = 'public'
+           AND NOT EXISTS (
+               SELECT 1 FROM pg_depend d
+               WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e'
+           )
+         ORDER BY c.relname",
     )
     .load(&mut connection)
     .await?;
-    // Types owned by an extension (`deptype = 'e'`) belong to that extension.
     let types: Vec<Name> = diesel::sql_query(
         "SELECT t.typname::text AS name FROM pg_type t
          JOIN pg_namespace n ON n.oid = t.typnamespace
@@ -781,12 +849,14 @@ where
     )
     .load(&mut connection)
     .await?;
-    let table_names: Vec<&str> = tables.iter().map(|table| table.name.as_str()).collect();
-    if !table_names.is_empty() {
-        let names = quote_all(&table_names)?.join(", ");
-        diesel::sql_query(format!("DROP TABLE {names} CASCADE"))
-            .execute(&mut connection)
-            .await?;
+    let names: Vec<&str> = found
+        .iter()
+        .map(|relation| relation.name.as_str())
+        .collect();
+    let kinds = found.iter().map(|relation| relation.kind.clone());
+    let relations: Vec<(String, String)> = quote_all(&names)?.into_iter().zip(kinds).collect();
+    for sql in drop_statements(&relations) {
+        diesel::sql_query(sql).execute(&mut connection).await?;
     }
     let type_names: Vec<&str> = types.iter().map(|name| name.name.as_str()).collect();
     for name in quote_all(&type_names)? {

@@ -1336,3 +1336,28 @@ async fn an_empty_answer_replays_as_an_empty_answer() {
     assert_eq!(bytes(replay).await, b"");
     assert_eq!(runs.count(), 1);
 }
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn under_a_nested_router_the_whole_path_tells_two_requests_apart() {
+    let pool = pool().await;
+    let keys = Idempotency::new(pool, |_| Some("ana".to_string()));
+    let things = || {
+        Router::new()
+            .route("/things", post(|| async { "made" }))
+            .layer(from_fn_with_state(keys.clone(), idempotent))
+    };
+    let app = Router::new().nest("/v1", things()).nest("/v2", things());
+    let send = async |path: &str| {
+        let request = Request::post(path)
+            .header(HEADER, "k")
+            .body(Body::empty())
+            .unwrap();
+        app.clone().oneshot(request).await.unwrap()
+    };
+    assert_eq!(send("/v1/things").await.status(), StatusCode::OK);
+    let replay = send("/v1/things").await;
+    assert!(replay.headers().contains_key(REPLAYED));
+    let other = send("/v2/things").await;
+    assert_eq!(other.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}

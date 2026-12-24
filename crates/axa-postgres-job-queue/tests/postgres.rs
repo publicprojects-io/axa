@@ -2659,3 +2659,53 @@ async fn a_dropped_index_is_made_again_at_boot() {
     let found = "SELECT count(*) FROM pg_indexes WHERE indexname = 'axa_queue_claim'";
     assert_eq!(count(queue.pool(), found).await, 1);
 }
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_lost_run_waits_for_a_retry_being_made_and_leaves_it_alone() {
+    let mut queue = fresh(QueueOptions {
+        heartbeat_interval: Duration::from_millis(50),
+        ..quick()
+    })
+    .await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    {
+        let entered = entered.clone();
+        queue.handle("Slow", move |_| {
+            let entered = entered.clone();
+            async move {
+                entered.notify_one();
+                std::future::pending::<()>().await;
+                Ok::<(), String>(())
+            }
+        });
+    }
+    let id = queue
+        .enqueue("Slow", serde_json::Value::Null)
+        .await
+        .unwrap();
+    let queue = Arc::new(queue);
+    let run = tokio::spawn({
+        let queue = queue.clone();
+        async move { queue.run_one().await }
+    });
+    entered.notified().await;
+    sqlx::query("UPDATE axa_queue SET status = 'failed' WHERE id = $1")
+        .bind(id)
+        .execute(queue.pool())
+        .await
+        .unwrap();
+    // A person's retry, not yet committed when the run finds its claim gone.
+    let mut transaction = queue.pool().begin().await.unwrap();
+    assert!(
+        axa_postgres_job_queue::retry(&mut transaction, id, "ops:alice", "test_retry")
+            .await
+            .unwrap()
+    );
+    // Long enough for the run to report in, find its claim gone, and try to mark the job.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    transaction.commit().await.unwrap();
+
+    let _ = run.await.unwrap();
+    assert_eq!(state(&queue, id).await, JobState::Queued);
+}

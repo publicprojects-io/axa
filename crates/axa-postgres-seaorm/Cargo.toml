@@ -1,6 +1,6 @@
 [package]
 name = "axa-postgres-seaorm"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2024"
 rust-version.workspace = true
 authors = ["Joel Parker Henderson <joel@joelparkerhenderson.com>"]
@@ -23,3 +23,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true
+
+# Named only to choose its TLS features.
+[package.metadata.cargo-machete]
+ignored = ["sqlx"]

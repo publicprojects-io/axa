@@ -334,6 +334,10 @@ fn value(part: &str) -> &str {
 impl CursorPage {
     /// Read `limit` and `cursor` from `uri`, the request's URI.
     ///
+    /// In a handler under `Router::nest`, extract `axum::extract::OriginalUri` and pass the
+    /// `Uri` in it. A plain `Uri` there has lost the prefix, so the next link would lead to
+    /// another path, and a cursor would fit the same list under any prefix.
+    ///
     /// # Errors
     ///
     /// [`PageError::BadLimit`] for a limit that is zero, not a number, above

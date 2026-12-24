@@ -402,15 +402,20 @@ mod shared {
         migrate::<Migrator>(&db).await.unwrap();
         db.execute_unprepared(INSERT_PERSON).await.unwrap();
         db.execute_unprepared(INSERT_NOTE).await.unwrap();
-        db.execute_unprepared("CREATE TABLE stray (id INTEGER PRIMARY KEY)")
-            .await
-            .unwrap();
+        for sql in [
+            "CREATE TABLE stray (id INTEGER PRIMARY KEY)",
+            "CREATE VIEW stray_view AS SELECT 1 AS one",
+            // Its shadow tables go when it does.
+            "CREATE VIRTUAL TABLE stray_search USING fts5(name)",
+        ] {
+            db.execute_unprepared(sql).await.unwrap();
+        }
         dangerously_recreate::<Migrator>(&db).await.unwrap();
         assert_eq!(count(&db, "seaorm_people").await, 0_i32);
         assert_eq!(
             scalar::<i32>(
                 &db,
-                "SELECT count(*) FROM sqlite_schema WHERE name = 'stray'"
+                "SELECT count(*) FROM sqlite_schema WHERE name LIKE 'stray%'"
             )
             .await,
             0_i32

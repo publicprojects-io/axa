@@ -117,7 +117,7 @@ pub fn init_env_filter(
     override_filter: Option<&String>,
     level: &LogLevel,
 ) -> EnvFilter {
-    let rust_log = std::env::var(EnvFilter::DEFAULT_ENV).ok();
+    let rust_log = crate::config::process_var(EnvFilter::DEFAULT_ENV);
     choose_filter(rust_log.as_deref(), app_name, override_filter, *level, &[])
 }
 
@@ -205,7 +205,7 @@ pub fn init_with(
     if layers.is_empty() {
         return;
     }
-    let rust_log = std::env::var(EnvFilter::DEFAULT_ENV).ok();
+    let rust_log = crate::config::process_var(EnvFilter::DEFAULT_ENV);
     let filter = choose_filter(
         rust_log.as_deref(),
         app_name,

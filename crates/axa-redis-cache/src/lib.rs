@@ -581,6 +581,9 @@ impl Cache {
     /// not two. Only the loader's own error is returned, and a failed load stores
     /// nothing.
     ///
+    /// Calls that miss at the same moment each load. Where a load is dear and many may
+    /// ask at once, have one task load ahead of the entry's end.
+    ///
     /// # Errors
     ///
     /// Returns the loader's error.

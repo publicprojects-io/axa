@@ -74,6 +74,28 @@ PostgreSQL 18 and 19 do not offer the hybrid until told to. With OpenSSL 3.5 or 
 ssl_groups = 'X25519MLKEM768:X25519:prime256v1'
 ```
 
+### Count what your connections agree on
+
+An old peer takes a classical group and nothing says so. To see it, count the groups. Make
+this the first line of `main`, before anything connects:
+
+```rust
+if !axa::tls::install_counting_provider() {
+    // Something installed a provider first, and nothing is counted.
+}
+```
+
+`axa::tls::key_exchanges()` then answers pairs such as `("X25519MLKEM768", 12)`, one for
+each group agreed so far. Publish them as a counter, with the group as its label, and
+alert when `X25519` grows where every peer should have the hybrid. The key exchange is
+aws-lc-rs's own, passed on unchanged.
+
+It counts what takes the process's provider: HTTP clients, object stores, Redis, mail,
+Keycloak, OpenTelemetry, Postgres through Toasty, MySQL through Diesel, and SQL Server.
+sqlx, with everything built on it, and Postgres through Diesel name aws-lc-rs themselves and
+are not counted, nor is the TLS a proxy ends. It cannot name the peer: compare the count
+before and after you connect to one.
+
 ## Inventory
 
 "At risk" means from a quantum computer. The service owns the other end of each.

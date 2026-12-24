@@ -1,6 +1,6 @@
 # axa Visual Architecture Diagram
 
-Mermaid diagrams of axa 0.28.1's structure. Each diagram follows a description in words
+Mermaid diagrams of axa 0.29.0's structure. Each diagram follows a description in words
 that carries the same content, so nothing here depends on seeing the picture or its
 colours. [architecture](../architecture/index.md) has the detail.
 
@@ -210,7 +210,7 @@ flowchart TD
     L4 --> L5["5. Security headers<br/>nosniff, DENY, no-referrer, COOP, CORP, permissions-policy,<br/>CSP and HSTS when set; a handler's own value wins"]
     L5 --> L6["6. CORS<br/>only for origins CORS_ALLOWED_ORIGINS lists"]
     L6 --> L7["7. Cross-site guard<br/>403 for a cross-site unsafe method or WebSocket upgrade"]
-    L7 --> L8["8. Timeout<br/>408 after REQUEST_TIMEOUT_SECONDS, or a route's own"]
+    L7 --> L8["8. Timeout<br/>408 after REQUEST_TIMEOUT_SECONDS, or a route's own;<br/>504 for a method that may have written"]
     L8 --> L9["9. Not modified<br/>304 for a GET or HEAD holding its answer's ETag"]
     L9 --> L10["10. Compression<br/>when on, never a no-store or cookie response"]
     L10 --> L11["11. No store<br/>cache-control: no-store on a response that sets a cookie"]

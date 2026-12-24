@@ -2877,3 +2877,93 @@ async fn a_job_claimed_as_the_process_stops_is_given_back() {
     assert_eq!(job.attempts, 1_i32);
     assert_eq!(job.max_attempts, Some(quick().max_attempts + 1_i32));
 }
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn a_lost_run_waits_for_a_retry_being_made_and_leaves_it_alone() {
+    let mut queue = fresh(QueueOptions {
+        heartbeat_interval: Duration::from_millis(50),
+        ..quick()
+    })
+    .await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    {
+        let entered = entered.clone();
+        queue.handle("Slow", move |_| {
+            let entered = entered.clone();
+            async move {
+                entered.notify_one();
+                std::future::pending::<()>().await;
+                Ok::<(), String>(())
+            }
+        });
+    }
+    let id = queue
+        .enqueue("Slow", serde_json::Value::Null)
+        .await
+        .unwrap();
+    let queue = Arc::new(queue);
+    let run = tokio::spawn({
+        let queue = queue.clone();
+        async move { queue.run_one().await }
+    });
+    entered.notified().await;
+    sqlx::query("UPDATE axa_queue SET status = 'failed' WHERE id = ?")
+        .bind(id)
+        .execute(queue.pool())
+        .await
+        .unwrap();
+    // A person's retry, not yet committed when the run finds its claim gone.
+    let mut transaction = queue.pool().begin().await.unwrap();
+    assert!(
+        axa_mysql_job_queue::retry(&mut transaction, id, "ops:alice", "test_retry")
+            .await
+            .unwrap()
+    );
+    // Long enough for the run to report in, find its claim gone, and try to mark the job.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    transaction.commit().await.unwrap();
+
+    let _ = run.await.unwrap();
+    assert_eq!(state(&queue, id).await, JobState::Queued);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn a_sweep_that_waits_holds_up_no_new_job() {
+    let queue = Arc::new(fresh(quick()).await);
+    let add = async |id: u128, days: i64| {
+        sqlx::query(
+            "INSERT INTO axa_queue (id, name, args, status, attempts, run_at, created_at, updated_at)
+             VALUES (?, 'Any', 'null', 'running', 1, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6),
+                     UTC_TIMESTAMP(6) - INTERVAL ? DAY)",
+        )
+        .bind(Uuid::from_u128(id))
+        .bind(days)
+        .execute(queue.pool())
+        .await
+    };
+    // Two lost jobs, the one found last held by somebody.
+    add(1, 9).await.unwrap();
+    add(3, 7).await.unwrap();
+    let mut holder = queue.pool().begin().await.unwrap();
+    sqlx::query("SELECT id FROM axa_queue WHERE id = ? FOR UPDATE")
+        .bind(Uuid::from_u128(3))
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let sweep = tokio::spawn({
+        let queue = queue.clone();
+        async move { queue.requeue_stale().await }
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!sweep.is_finished(), "the sweep waits for the held row");
+    // A new job sorts right before the first running one, in each index a sweep may read.
+    let job = queue.enqueue("Any", serde_json::Value::Null);
+    tokio::time::timeout(Duration::from_secs(3), job)
+        .await
+        .expect("the sweep locked the gap")
+        .unwrap();
+    holder.rollback().await.unwrap();
+    sweep.await.unwrap().unwrap();
+}

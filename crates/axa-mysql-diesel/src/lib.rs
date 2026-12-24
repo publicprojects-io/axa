@@ -451,7 +451,52 @@ where
         .map_err(Error::Migration)
 }
 
+/// The lock held while migrations are applied or reverted, so that processes booting
+/// together take turns. MySQL's named locks are the server's, so the name holds a hash of
+/// the database's.
+const MIGRATION_LOCK: &str =
+    "CONCAT('axa_migrate_', LEFT(SHA2(COALESCE(DATABASE(), ''), 256), 40))";
+
+/// [`with_harness`] on a connection of its own that holds [`MIGRATION_LOCK`]. It is taken
+/// out of the pool, so it closes, and lets the lock go, however this ends.
+async fn with_locked_harness<T, F>(pool: &Pool, work: F) -> Result<T, Error>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut AsyncMigrationHarness<AsyncMysqlConnection>) -> Result<T, String>
+        + Send
+        + 'static,
+{
+    let mut connection = Object::take(pool.get().await?);
+    // `DO` and not `SELECT`, which the session's `max_execution_time` would cut short.
+    connection
+        .batch_execute(&format!("DO GET_LOCK({MIGRATION_LOCK}, -1)"))
+        .await?;
+    let held: Held = diesel::sql_query(format!(
+        "SELECT CAST(COALESCE(IS_USED_LOCK({MIGRATION_LOCK}) = CONNECTION_ID(), 0) AS SIGNED) AS held"
+    ))
+    .get_result(&mut connection)
+    .await?;
+    if held.held != 1 {
+        return Err(Error::Migration(
+            "the server did not give the migration lock".to_string(),
+        ));
+    }
+    tokio::task::spawn_blocking(move || work(&mut AsyncMigrationHarness::new(connection)))
+        .await
+        .map_err(|error| Error::Migration(error.to_string()))?
+        .map_err(Error::Migration)
+}
+
+/// Whether this connection holds the lock.
+#[derive(QueryableByName)]
+struct Held {
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    held: i64,
+}
+
 /// Apply pending migrations, returning how many ran.
+///
+/// Processes that call this together take turns, on a connection beside the pool's.
 ///
 /// # Errors
 ///
@@ -461,7 +506,7 @@ pub async fn migrate<M>(pool: &Pool, migrations: M) -> Result<usize, Error>
 where
     M: MigrationSource<Mysql> + Send + 'static,
 {
-    with_harness(pool, move |harness| {
+    with_locked_harness(pool, move |harness| {
         harness
             .run_pending_migrations(migrations)
             .map(|applied| applied.len())
@@ -479,7 +524,7 @@ pub async fn revert<M>(pool: &Pool, migrations: M, steps: usize) -> Result<usize
 where
     M: MigrationSource<Mysql> + Clone + Send + 'static,
 {
-    with_harness(pool, move |harness| {
+    with_locked_harness(pool, move |harness| {
         for reverted in 0..steps {
             let applied = harness
                 .applied_migrations()
@@ -574,7 +619,8 @@ struct Name {
 /// reach it outside the `test` environment.
 ///
 /// Tables are dropped with foreign key checks off, so their order does not
-/// matter. Views, routines, and events are left alone.
+/// matter. Views go too. Routines and events are left alone, so a migration that creates
+/// one should drop it first with `DROP ... IF EXISTS`.
 ///
 /// # Errors
 ///
@@ -584,19 +630,21 @@ pub async fn dangerously_recreate<M>(pool: &Pool, migrations: M) -> Result<(), E
 where
     M: MigrationSource<Mysql> + Send + 'static,
 {
-    let tables: Vec<Name> = {
-        let mut connection = pool.get().await?;
-        diesel::sql_query(
+    let mut statements = Vec::new();
+    for (what, kind) in [("VIEW", "VIEW"), ("TABLE", "BASE TABLE")] {
+        let found: Vec<Name> = diesel::sql_query(format!(
             "SELECT CAST(table_name AS CHAR) AS name FROM information_schema.tables
-             WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'",
-        )
-        .load(&mut connection)
-        .await?
-    };
-    let names: Vec<&str> = tables.iter().map(|table| table.name.as_str()).collect();
-    if !names.is_empty() {
-        let names = quote_all(&names)?.join(", ");
-        without_foreign_key_checks(pool, &[format!("DROP TABLE {names}")]).await?;
+             WHERE table_schema = DATABASE() AND table_type = '{kind}'"
+        ))
+        .load(&mut pool.get().await?)
+        .await?;
+        let names: Vec<&str> = found.iter().map(|one| one.name.as_str()).collect();
+        if !names.is_empty() {
+            statements.push(format!("DROP {what} {}", quote_all(&names)?.join(", ")));
+        }
+    }
+    if !statements.is_empty() {
+        without_foreign_key_checks(pool, &statements).await?;
     }
     migrate(pool, migrations).await?;
     Ok(())
