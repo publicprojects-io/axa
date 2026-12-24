@@ -37,6 +37,9 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (WRK-52), a `LISTEN` connection that is dropped (WRK-42), a pool closed under a running
   job (WRK-47), and a retry that loses its unique key to a job being queued (WRK-33). None
   needed a change to the code (T-159).
+- The same sweep of nine crates that need Postgres or MySQL found one gap. Tests now hold
+  that a connection URL's parameter names are compared once decoded, and that a malformed
+  one is taken for the setting asked about (SQX-12, DSL-7, SOR-6, TOA-5) (T-163).
 - The same sweep of `axa` itself: `check` is run as a process, with settings read from it
   (CLI-9), the refusal of `--environment` says the right thing for each command and name
   (CLI-17), and only an `accept-encoding` that nothing meets is dropped (MID-32) (T-163).
