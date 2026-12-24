@@ -273,4 +273,37 @@ mod tests {
             Environment::resolve(None, cfg!(debug_assertions))
         );
     }
+
+    /// This test, run again in a process of its own with `APP_ENV` as given, as nothing
+    /// may change the variables of a process with other threads.
+    #[test]
+    fn the_environment_is_read_from_the_process() {
+        const EXPECTED: &str = "AXA_ENVIRONMENT_TEST_EXPECTS";
+        const UNSET: &str = "(unset)";
+        if let Ok(expected) = std::env::var(EXPECTED) {
+            let expected = (expected != UNSET).then_some(expected);
+            assert_eq!(Environment::name(), expected);
+            assert_eq!(
+                Environment::from_env(),
+                Environment::resolve(expected.as_deref(), cfg!(debug_assertions))
+            );
+            return;
+        }
+        for name in [Some("production"), Some("staging"), Some("test"), None] {
+            let mut child = std::process::Command::new(std::env::current_exe().expect("a path"));
+            child
+                .args(["--exact", "tests::the_environment_is_read_from_the_process"])
+                .env(EXPECTED, name.unwrap_or(UNSET))
+                .env_remove("APP_ENV");
+            if let Some(name) = name {
+                child.env("APP_ENV", name);
+            }
+            let output = child.output().expect("the test binary starts again");
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && said.contains("1 passed"),
+                "{name:?}: {said}"
+            );
+        }
+    }
 }

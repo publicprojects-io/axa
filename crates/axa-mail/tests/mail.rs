@@ -251,6 +251,41 @@ async fn a_refusal_shows_its_code_and_never_the_servers_words() {
     }
 }
 
+// MAIL-10 for a server that answers the refused recipient with words that are not SMTP.
+#[tokio::test]
+async fn an_answer_that_is_not_smtp_is_said_to_be_so_and_not_quoted() {
+    use std::error::Error as _;
+    let port = refusing_server("someone@example.org is unknown here\r\n").await;
+    let send = async |port: u16| {
+        Mailer::from_url(&format!("smtp://127.0.0.1:{port}"), false)
+            .unwrap()
+            .send(&message("Garbled"))
+            .await
+            .unwrap_err()
+    };
+    let garbled = send(port).await;
+    assert_eq!(
+        garbled.to_string(),
+        "the mail server: its answer was not SMTP"
+    );
+    assert!(
+        !format!("{garbled:?}").contains("example.org"),
+        "{garbled:?}"
+    );
+    assert!(garbled.source().is_none());
+
+    // One that never answered is not said to have answered badly.
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let unreachable = send(port).await;
+    assert!(
+        !unreachable.to_string().contains("not SMTP"),
+        "{unreachable}"
+    );
+    assert!(unreachable.source().is_some());
+}
+
 #[tokio::test]
 async fn a_failure_says_whether_sending_again_later_may_work() {
     let send = async |url: String| {

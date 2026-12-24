@@ -44,6 +44,19 @@ async fn check(session: Session<SessionNullPool>, query: RawQuery) -> String {
     csrf_verify(&session, &query.0.unwrap_or(String::new())).to_string()
 }
 
+/// Signs in by a clock that runs ahead of this one by the milliseconds in the query, as
+/// another replica's may.
+async fn signed_in_ahead(session: Session<SessionNullPool>, query: RawQuery) {
+    let ahead: u128 = query.0.unwrap().parse().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    sign_in(&session);
+    let at = u64::try_from(now.as_millis().checked_add(ahead).unwrap()).unwrap();
+    session.set("axa.signed_in_at", at);
+    session.set("name", "ada");
+}
+
 async fn read(session: Session<SessionNullPool>) -> String {
     session.get::<String>("name").unwrap_or(String::new())
 }
@@ -73,6 +86,7 @@ async fn app(options: &SessionOptions) -> Router {
         .route("/anonymous", get(anonymous))
         .route("/token", get(token))
         .route("/check", get(check))
+        .route("/signed-in-ahead", get(signed_in_ahead))
         .layer(layer(store, options))
 }
 
@@ -257,6 +271,18 @@ async fn a_busy_session_ends_at_its_sign_in_lifetime() {
         "ada",
         "direct sign-in on an expired cookie starts a fresh session"
     );
+}
+
+#[tokio::test]
+async fn a_sign_in_time_ahead_of_the_clock_is_allowed_for_skew_and_no_more() {
+    let app = app(&production()).await;
+    for (ahead, name) in [("10000", "ada"), ("60000", ""), ("86400000", "")] {
+        let mut browser = Browser::new();
+        browser
+            .get(&app, &format!("/signed-in-ahead?{ahead}"))
+            .await;
+        assert_eq!(browser.get(&app, "/read").await, name, "{ahead} ms ahead");
+    }
 }
 
 #[tokio::test]
@@ -879,6 +905,39 @@ mod replicas {
         browser.get(&first, "/sign-out").await;
         assert_eq!(stolen.get(&second, "/read").await, "");
         assert_eq!(rows.all().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_production_row_shows_nothing_of_its_session() {
+        let in_the_clear = SessionOptions::development().table_name("crm_sessions");
+        for (options, readable) in [(options(), false), (in_the_clear, true)] {
+            let (rows, gate) = (Rows::default(), Gate::default());
+            let app = replica(Some(rows.clone()), &options, &gate).await;
+            let mut browser = Browser::new();
+            browser.get(&app, "/put").await;
+            assert_eq!(rows.all().len(), 1);
+            assert!(
+                rows.all()
+                    .values()
+                    .all(|row| row.contains("ada") == readable)
+            );
+            assert_eq!(browser.get(&app, "/read").await, "ada");
+        }
+    }
+
+    /// A cookie whose session is gone makes no visitor less than one with no cookie.
+    #[tokio::test]
+    async fn a_visitor_with_an_old_cookie_is_stored_only_when_every_visitor_is() {
+        for (options, name) in [(options(), ""), (options().store_every_visitor(), "grace")] {
+            let (rows, gate) = (Rows::default(), Gate::default());
+            let app = replica(Some(rows.clone()), &options, &gate).await;
+            let mut browser = Browser::new();
+            browser.get(&app, "/put").await;
+            rows.held.lock().unwrap().clear();
+            browser.get(&app, "/rename").await;
+            assert_eq!(browser.get(&app, "/read").await, name);
+            assert_eq!(rows.all().len(), usize::from(!name.is_empty()));
+        }
     }
 
     #[tokio::test]

@@ -24,6 +24,13 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (WRK-52), a `LISTEN` connection that is dropped (WRK-42), a pool closed under a running
   job (WRK-47), and a retry that loses its unique key to a job being queued (WRK-33). None
   needed a change to the code (T-159).
+- A mutation sweep of the lines changed since 0.27.0, in the fifteen crates whose tests need
+  no server, found 21 changes to the code that no test noticed. None was a fault. Tests now
+  hold that the environment and Keycloak's settings are read from the process (ENV-1,
+  KCK-21), that a mail server's answer that is not SMTP is never quoted (MAIL-10), that a
+  finished request's session cookie is forgotten (SES-14), that a sign-in time may be 30
+  seconds ahead and no more (SES-11), and that an in-memory SQLite queue keeps its
+  connections (SQJ-8) (T-163).
 
 ## [0.29.0] - 2026-12-24
 

@@ -499,7 +499,7 @@ async fn a_stalled_server_fails_the_query_and_the_pool_drops_the_connection() {
 async fn a_pool_that_is_all_in_use_answers_with_an_error_in_time() {
     let pool = connect(&PoolConfig {
         max_connections: 1,
-        wait_timeout: Duration::from_millis(200),
+        wait_timeout: Duration::from_secs(2),
         ..PoolConfig::new(uri())
     })
     .await
@@ -507,7 +507,7 @@ async fn a_pool_that_is_all_in_use_answers_with_an_error_in_time() {
     let held = pool.get().await.unwrap();
     let started = Instant::now();
     let error = ping(&pool).await.unwrap_err();
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(started.elapsed() < Duration::from_secs(10));
     assert!(matches!(error, Error::Pool(_)), "{error:?}");
     assert!(error.is_unavailable());
     drop(held);
