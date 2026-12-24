@@ -1,7 +1,8 @@
 #!/bin/sh
 # Check every target on Rust N-2, the minimum supported version (`rust-version` in
 # Cargo.toml), and on N-1, where N is the version `rust-toolchain.toml` pins.
-# RUSTUP_TOOLCHAIN overrides that pin for each run.
+# Each run puts that toolchain's own directory first on PATH: a cargo from elsewhere, such
+# as Homebrew's, takes no notice of RUSTUP_TOOLCHAIN, and would check its own version.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -33,5 +34,12 @@ toolchain_for() {
 for minor_version in "$n2" "$n1"; do
   version=$(toolchain_for "$minor_version")
   echo "== Rust $version"
-  RUSTUP_TOOLCHAIN=$version cargo check --workspace --all-targets --all-features
+  bin=$(rustup run "$version" rustc --print sysroot)/bin
+  found=$("$bin/rustc" --version)
+  case $found in
+    "rustc $minor_version."*) ;;
+    *) echo "wanted Rust $minor_version, but found $found"; exit 1 ;;
+  esac
+  PATH=$bin:$PATH RUSTC=$bin/rustc RUSTUP_TOOLCHAIN=$version \
+    "$bin/cargo" check --workspace --all-targets --all-features
 done

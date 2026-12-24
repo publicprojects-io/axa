@@ -9,7 +9,7 @@ set up your development environment, run tests, and submit changes.
 
 ### Prerequisites
 
-- Rust 1.98 or newer (axa's `rust-version` in `Cargo.toml`)
+- Rust 1.99 or newer (axa's `rust-version` in `Cargo.toml`)
 - Podman (for local development with containers)
 - Git
 
@@ -21,9 +21,9 @@ set up your development environment, run tests, and submit changes.
    cd axa
    ```
 
-2. **Install Rust:** `rust-toolchain.toml` pins the current stable, 1.100.1, with
+2. **Install Rust:** `rust-toolchain.toml` pins the current stable, 1.101.0, with
    clippy, llvm-tools, and rustfmt, and rustup installs it on the first `cargo` in the
-   repository. To check the minimum supported version, 1.98, and 1.99 as well:
+   repository. To check the minimum supported version, 1.99, and 1.100 as well:
    ```sh
    make ci-minimum-supported-rust-version
    ```

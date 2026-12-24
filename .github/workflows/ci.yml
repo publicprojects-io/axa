@@ -24,12 +24,12 @@ jobs:
       RUSTDOCFLAGS: -D warnings
       # The minimum supported version, over the pin in `rust-toolchain.toml`, which
       # `rustup default` would not override.
-      RUSTUP_TOOLCHAIN: "1.98"
+      RUSTUP_TOOLCHAIN: "1.99"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.98 --profile minimal --component rustfmt,clippy
+      - run: rustup toolchain install 1.99 --profile minimal --component rustfmt,clippy
       # Clippy differs between versions, so check the minimum supported
       # version and current stable: a lint can pass on one and fail on the other.
       - run: rustup toolchain install stable --profile minimal --component clippy
@@ -117,12 +117,12 @@ jobs:
       RUSTDOCFLAGS: -D warnings
       # The minimum supported version, over the pin in `rust-toolchain.toml`, which
       # `rustup default` would not override.
-      RUSTUP_TOOLCHAIN: "1.98"
+      RUSTUP_TOOLCHAIN: "1.99"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.98 --profile minimal --component rustfmt,clippy
+      - run: rustup toolchain install 1.99 --profile minimal --component rustfmt,clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -150,12 +150,12 @@ jobs:
       RUSTDOCFLAGS: -D warnings
       # The minimum supported version, over the pin in `rust-toolchain.toml`, which
       # `rustup default` would not override.
-      RUSTUP_TOOLCHAIN: "1.98"
+      RUSTUP_TOOLCHAIN: "1.99"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.98 --profile minimal --component rustfmt,clippy
+      - run: rustup toolchain install 1.99 --profile minimal --component rustfmt,clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -205,12 +205,12 @@ jobs:
       RUSTDOCFLAGS: -D warnings
       # The minimum supported version, over the pin in `rust-toolchain.toml`, which
       # `rustup default` would not override.
-      RUSTUP_TOOLCHAIN: "1.98"
+      RUSTUP_TOOLCHAIN: "1.99"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.98 --profile minimal --component rustfmt,clippy
+      - run: rustup toolchain install 1.99 --profile minimal --component rustfmt,clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -247,12 +247,12 @@ jobs:
       RUSTDOCFLAGS: -D warnings
       # The minimum supported version, over the pin in `rust-toolchain.toml`, which
       # `rustup default` would not override.
-      RUSTUP_TOOLCHAIN: "1.98"
+      RUSTUP_TOOLCHAIN: "1.99"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.98 --profile minimal --component rustfmt,clippy
+      - run: rustup toolchain install 1.99 --profile minimal --component rustfmt,clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -299,12 +299,12 @@ jobs:
       RUSTDOCFLAGS: -D warnings
       # The minimum supported version, over the pin in `rust-toolchain.toml`, which
       # `rustup default` would not override.
-      RUSTUP_TOOLCHAIN: "1.98"
+      RUSTUP_TOOLCHAIN: "1.99"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.98 --profile minimal --component rustfmt,clippy
+      - run: rustup toolchain install 1.99 --profile minimal --component rustfmt,clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -330,7 +330,7 @@ jobs:
       RUSTDOCFLAGS: -D warnings
       # The minimum supported version, over the pin in `rust-toolchain.toml`, which
       # `rustup default` would not override.
-      RUSTUP_TOOLCHAIN: "1.98"
+      RUSTUP_TOOLCHAIN: "1.99"
     services:
       postgres:
         image: postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
@@ -349,7 +349,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.98 --profile minimal --component rustfmt,clippy
+      - run: rustup toolchain install 1.99 --profile minimal --component rustfmt,clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -368,7 +368,7 @@ jobs:
       RUSTDOCFLAGS: -D warnings
       # The minimum supported version, over the pin in `rust-toolchain.toml`, which
       # `rustup default` would not override.
-      RUSTUP_TOOLCHAIN: "1.98"
+      RUSTUP_TOOLCHAIN: "1.99"
     services:
       postgres:
         image: postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
@@ -387,7 +387,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.98 --profile minimal --component rustfmt,clippy
+      - run: rustup toolchain install 1.99 --profile minimal --component rustfmt,clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -406,7 +406,7 @@ jobs:
       RUSTDOCFLAGS: -D warnings
       # The minimum supported version, over the pin in `rust-toolchain.toml`, which
       # `rustup default` would not override.
-      RUSTUP_TOOLCHAIN: "1.98"
+      RUSTUP_TOOLCHAIN: "1.99"
     services:
       postgres:
         image: postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
@@ -434,7 +434,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.98 --profile minimal --component rustfmt,clippy
+      - run: rustup toolchain install 1.99 --profile minimal --component rustfmt,clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -459,7 +459,7 @@ jobs:
       RUSTDOCFLAGS: -D warnings
       # The minimum supported version, over the pin in `rust-toolchain.toml`, which
       # `rustup default` would not override.
-      RUSTUP_TOOLCHAIN: "1.98"
+      RUSTUP_TOOLCHAIN: "1.99"
     services:
       mysql:
         image: mysql:8.4@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
@@ -480,7 +480,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.98 --profile minimal --component rustfmt,clippy
+      - run: rustup toolchain install 1.99 --profile minimal --component rustfmt,clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -503,7 +503,7 @@ jobs:
       RUSTDOCFLAGS: -D warnings
       # The minimum supported version, over the pin in `rust-toolchain.toml`, which
       # `rustup default` would not override.
-      RUSTUP_TOOLCHAIN: "1.98"
+      RUSTUP_TOOLCHAIN: "1.99"
     services:
       mssql:
         image: mcr.microsoft.com/mssql/server:2022-latest@sha256:aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff
@@ -521,7 +521,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.98 --profile minimal --component rustfmt,clippy
+      - run: rustup toolchain install 1.99 --profile minimal --component rustfmt,clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -545,7 +545,7 @@ jobs:
       RUSTDOCFLAGS: -D warnings
       # The minimum supported version, over the pin in `rust-toolchain.toml`, which
       # `rustup default` would not override.
-      RUSTUP_TOOLCHAIN: "1.98"
+      RUSTUP_TOOLCHAIN: "1.99"
     services:
       redis:
         image: redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
@@ -568,7 +568,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.98 --profile minimal --component rustfmt,clippy
+      - run: rustup toolchain install 1.99 --profile minimal --component rustfmt,clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -609,7 +609,7 @@ jobs:
         shard: ["1/3", "2/3", "3/3"]
     env:
       CARGO_TERM_COLOR: always
-      RUSTUP_TOOLCHAIN: "1.98"
+      RUSTUP_TOOLCHAIN: "1.99"
       SHARD: ${{ matrix.shard }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -617,7 +617,7 @@ jobs:
           # The whole history, to see what a push or a pull request changed.
           fetch-depth: 0
           persist-credentials: false
-      - run: rustup toolchain install 1.98 --profile minimal
+      - run: rustup toolchain install 1.99 --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -675,7 +675,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       # The minimum supported version, over the pin in `rust-toolchain.toml`.
-      RUSTUP_TOOLCHAIN: "1.98"
+      RUSTUP_TOOLCHAIN: "1.99"
       # One target directory for all of them, so they share the axa build.
       CARGO_TARGET_DIR: ${{ github.workspace }}/target-examples
     services:
@@ -696,7 +696,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.98 --profile minimal --component clippy,rustfmt
+      - run: rustup toolchain install 1.99 --profile minimal --component clippy,rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}

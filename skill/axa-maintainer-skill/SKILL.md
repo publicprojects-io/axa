@@ -75,7 +75,7 @@ These come from the principles in section 3 of the spec, and each is a reason to
 and the worker tests only without `queue` as well. A single `--all-features` run is
 not verification, so run all three test sets from section 5.
 
-**Clippy differs by version.** CI runs it on 1.98 and on stable, and a lint can pass on
+**Clippy differs by version.** CI runs it on 1.99 and on stable, and a lint can pass on
 one and fail on the other.
 
 **Library code may not unwrap.** CI's library-only Clippy step denies `unwrap`, `dbg!`,

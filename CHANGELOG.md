@@ -14,6 +14,19 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   cheap as they were. `SETUP_STATEMENTS` is `[&str; 22]`, so this waits for a minor version.
   `Queue::connect` makes the index. A service on `Queue::connect_existing` works without
   it, and gains it by [running the statements again](help/background-jobs/index.md#upgrading).
+- The minimum Rust is 1.99, two releases behind stable 1.101, in every crate, example, and
+  the service template, and CI's minimum toolchain with it.
+
+### Fixed
+
+- The service template, nine guides, and two crates' READMEs ask for `axa` 0.29. They still
+  named 0.28 or 0.27, so a new service began on an old version, and CI built the template
+  against the published `axa` and not this repository's. A test now holds every
+  requirement shown to this version. The guide from Loco names `validator` 0.21, which
+  `axa` uses; a type deriving 0.20's `Validate` did not compile with `axa`'s extractors.
+- `make ci-minimum-supported-rust-version` checks the versions it names where another cargo,
+  such as Homebrew's, comes first on `PATH`. That one ignored the version asked for, and
+  checked its own.
 
 ### Tests
 

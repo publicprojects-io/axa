@@ -12,7 +12,7 @@ matching that file. The responses shown are from a run on 10 December 2026.
 
 ## What you need
 
-- Rust 1.98 or later, and a C compiler, which Axa's TLS library needs.
+- Rust 1.99 or later, and a C compiler, which Axa's TLS library needs.
 - Postgres. The repository's `podman-compose.yml` starts one, or use your own.
 - This repository, because the example builds against the `axa` beside it:
 
