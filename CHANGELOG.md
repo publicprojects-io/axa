@@ -20,6 +20,10 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The MySQL and SQLite queues have the two heartbeat tests that only the Postgres one had
   (T-161): a run whose heartbeats hang, or all fail, stops two heartbeats before another
   worker may take its job. Both queues already did.
+- The job queues are tested against a database that fails every statement for a while
+  (WRK-52), a `LISTEN` connection that is dropped (WRK-42), a pool closed under a running
+  job (WRK-47), and a retry that loses its unique key to a job being queued (WRK-33). None
+  needed a change to the code (T-159).
 
 ## [0.29.0] - 2026-12-24
 

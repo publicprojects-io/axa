@@ -3022,3 +3022,137 @@ async fn a_sweep_that_waits_holds_up_no_new_job() {
     holder.rollback().await.unwrap();
     sweep.await.unwrap().unwrap();
 }
+
+/// Take one of the queue's tables away from under it, or put it back.
+async fn rename(pool: &MySqlPool, from: &str, to: &str) {
+    let statement = format!("RENAME TABLE {from} TO {to}");
+    sqlx::query(sqlx::AssertSqlSafe(statement))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+// WRK-52: a database that fails every statement for a while stops no loop.
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn a_queue_outlasts_a_database_that_refuses_it_for_a_while() {
+    let mut queue = fresh(QueueOptions {
+        maintenance_interval: Duration::from_millis(30),
+        ..quick()
+    })
+    .await;
+    let gauge = Gauge::default();
+    queue.handle("Fine", gauge.handler(0));
+    every(&mut queue, "through", Duration::from_secs(1));
+    let (queue, stop, run) = start(queue);
+    until(async || jobs_named(queue.pool(), "Tick").await == 1).await;
+
+    for (from, to) in [
+        ("axa_queue", "axa_queue_away"),
+        ("axa_schedule", "axa_schedule_away"),
+    ] {
+        rename(queue.pool(), from, to).await;
+    }
+    // Long enough for every loop, the housekeeping, and the schedule to fail many times.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(queue.run_one().await.is_err(), "the table is away");
+    assert!(!run.is_finished(), "a loop ended the run");
+    for (from, to) in [
+        ("axa_queue_away", "axa_queue"),
+        ("axa_schedule_away", "axa_schedule"),
+    ] {
+        rename(queue.pool(), from, to).await;
+    }
+
+    let stale = queue
+        .enqueue("Fine", serde_json::Value::Null)
+        .await
+        .unwrap();
+    until(async || state(&queue, stale).await == JobState::Completed).await;
+    assert_eq!(gauge.done(), 1);
+    // Housekeeping is back too: a finished job past its time goes.
+    let old =
+        "UPDATE axa_queue SET updated_at = UTC_TIMESTAMP(6) - INTERVAL 30 DAY WHERE name = 'Fine'";
+    sqlx::query(old).execute(queue.pool()).await.unwrap();
+    until(async || jobs_named(queue.pool(), "Fine").await == 0).await;
+    stop.send(true).unwrap();
+    run.await.unwrap();
+}
+
+// A pool closed while a job runs: no try at writing its result could succeed, so the run
+// ends with the error, and the job is left to stale recovery.
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn a_run_whose_pool_is_closed_ends_with_the_error() {
+    let mut queue = fresh(quick()).await;
+    let pool = queue.pool().clone();
+    queue.handle("Closes", move |_| {
+        let pool = pool.clone();
+        async move {
+            pool.close().await;
+            Ok::<(), String>(())
+        }
+    });
+    let id = queue
+        .enqueue("Closes", serde_json::Value::Null)
+        .await
+        .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(10), queue.run_one())
+        .await
+        .expect("the run ended");
+    assert!(
+        matches!(ended, Err(Error::Database(sqlx::Error::PoolClosed))),
+        "{ended:?}"
+    );
+    let again = replica(quick()).await;
+    assert_eq!(state(&again, id).await, JobState::Running);
+}
+
+// A retry that waits on another transaction's job of the same key, and loses to it when
+// that commits, answers `false`, and leaves the caller's own transaction usable.
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn a_retry_that_loses_its_key_to_a_job_being_queued_leaves_the_transaction_usable() {
+    let queue = fresh(quick()).await;
+    let job = NewJob::new("Sync", serde_json::Value::Null).unique("sync:7");
+    let failed = queue.enqueue_job(&job).await.unwrap();
+    let note = queue
+        .enqueue("Note", serde_json::Value::Null)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE axa_queue SET status = 'failed' WHERE name = 'Sync'")
+        .execute(queue.pool())
+        .await
+        .unwrap();
+
+    let mut other = queue.pool().begin().await.unwrap();
+    enqueue_all_on(&mut other, std::slice::from_ref(&job))
+        .await
+        .unwrap();
+    let mut mine = queue.pool().begin().await.unwrap();
+    sqlx::query("UPDATE axa_queue SET priority = 7 WHERE name = 'Note'")
+        .execute(&mut *mine)
+        .await
+        .unwrap();
+    let retrying = async {
+        let retried =
+            axa_mysql_job_queue::retry(&mut mine, failed, "ops:alice", "test_retry").await;
+        (retried, mine)
+    };
+    let committing = async {
+        // Long enough for the retry to reach the key and wait there.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        other.commit().await.unwrap();
+    };
+    let ((retried, mine), ()) = tokio::join!(retrying, committing);
+    assert!(!retried.unwrap(), "two jobs of one key");
+    mine.commit().await.unwrap();
+
+    assert_eq!(state(&queue, failed).await, JobState::Failed);
+    assert!(queue.acts(failed).await.unwrap().is_empty());
+    assert_eq!(
+        queue.job(note).await.unwrap().unwrap().priority,
+        7,
+        "the caller's own change was lost"
+    );
+}

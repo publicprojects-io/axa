@@ -2836,3 +2836,85 @@ async fn a_job_claimed_as_the_process_stops_is_given_back() {
     assert_eq!(job.attempts, 1_i32);
     assert_eq!(job.max_attempts, Some(quick().max_attempts + 1_i32));
 }
+
+/// Take one of the queue's tables away from under it, or put it back.
+async fn rename(pool: &SqlitePool, from: &str, to: &str) {
+    let statement = format!("ALTER TABLE {from} RENAME TO {to}");
+    sqlx::query(sqlx::AssertSqlSafe(statement))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+// WRK-52: a database that fails every statement for a while stops no loop.
+#[tokio::test]
+async fn a_queue_outlasts_a_database_that_refuses_it_for_a_while() {
+    let mut queue = fresh(QueueOptions {
+        maintenance_interval: Duration::from_millis(30),
+        ..quick()
+    })
+    .await;
+    let gauge = Gauge::default();
+    queue.handle("Fine", gauge.handler(0));
+    every(&mut queue, "through", Duration::from_secs(1));
+    let (queue, stop, run) = start(queue);
+    until(async || jobs_named(queue.pool(), "Tick").await == 1).await;
+
+    for (from, to) in [
+        ("axa_queue", "axa_queue_away"),
+        ("axa_schedule", "axa_schedule_away"),
+    ] {
+        rename(queue.pool(), from, to).await;
+    }
+    // Long enough for every loop, the housekeeping, and the schedule to fail many times.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(queue.run_one().await.is_err(), "the table is away");
+    assert!(!run.is_finished(), "a loop ended the run");
+    for (from, to) in [
+        ("axa_queue_away", "axa_queue"),
+        ("axa_schedule_away", "axa_schedule"),
+    ] {
+        rename(queue.pool(), from, to).await;
+    }
+
+    let stale = queue
+        .enqueue("Fine", serde_json::Value::Null)
+        .await
+        .unwrap();
+    until(async || state(&queue, stale).await == JobState::Completed).await;
+    assert_eq!(gauge.done(), 1);
+    // Housekeeping is back too: a finished job past its time goes.
+    let old = "UPDATE axa_queue SET updated_at = updated_at - 2592000000000 WHERE name = 'Fine'";
+    sqlx::query(old).execute(queue.pool()).await.unwrap();
+    until(async || jobs_named(queue.pool(), "Fine").await == 0).await;
+    stop.send(true).unwrap();
+    run.await.unwrap();
+}
+
+// A pool closed while a job runs: no try at writing its result could succeed, so the run
+// ends with the error, and the job is left to stale recovery.
+#[tokio::test]
+async fn a_run_whose_pool_is_closed_ends_with_the_error() {
+    let mut queue = fresh(quick()).await;
+    let pool = queue.pool().clone();
+    queue.handle("Closes", move |_| {
+        let pool = pool.clone();
+        async move {
+            pool.close().await;
+            Ok::<(), String>(())
+        }
+    });
+    let id = queue
+        .enqueue("Closes", serde_json::Value::Null)
+        .await
+        .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(10), queue.run_one())
+        .await
+        .expect("the run ended");
+    assert!(
+        matches!(ended, Err(Error::Database(sqlx::Error::PoolClosed))),
+        "{ended:?}"
+    );
+    let again = replica(quick()).await;
+    assert_eq!(state(&again, id).await, JobState::Running);
+}
