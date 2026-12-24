@@ -3693,4 +3693,40 @@ mod tests {
         );
         assert!(!finished.load(AtomicOrdering::SeqCst), "the job ran on");
     }
+
+    /// WRK-47: a try that failed may still have been written, so the row says.
+    #[tokio::test]
+    async fn a_result_is_read_back_from_the_row_only_after_a_try_that_failed() {
+        let queue = Queue::connect("sqlite::memory:", QueueOptions::default())
+            .await
+            .unwrap();
+        let id = queue.enqueue("J", serde_json::Value::Null).await.unwrap();
+        let claim = queue.claim(&["J".to_string()]).await.unwrap().unwrap();
+        assert_eq!(claim.id, id);
+        let done = Ending::Completed;
+        assert!(queue.write_ending(&claim, &done, false).await.unwrap());
+        // This run's own result, written by a try whose answer never came.
+        assert!(queue.write_ending(&claim, &done, true).await.unwrap());
+        // With no such try, a row out of this run's hands means that it lost its claim.
+        assert!(!queue.write_ending(&claim, &done, false).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_in_memory_queue_keeps_its_connections_and_a_file_does_not() {
+        let dir = std::env::temp_dir().join(format!("axa-sqlite-q-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = format!("sqlite://{}", dir.join("q.sqlite3").display());
+        for (uri, kept) in [
+            ("sqlite::memory:", true),
+            ("sqlite://q?mode=memory", true),
+            (file.as_str(), false),
+        ] {
+            let queue = Queue::connect(uri, QueueOptions::default()).await.unwrap();
+            let options = queue.pool().options();
+            assert_eq!(options.get_idle_timeout().is_none(), kept, "{uri}");
+            assert_eq!(options.get_max_lifetime().is_none(), kept, "{uri}");
+            queue.pool().close().await;
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

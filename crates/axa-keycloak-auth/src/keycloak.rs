@@ -529,6 +529,37 @@ mod tests {
         KeycloakRole::Realm { role: r.into() }
     }
 
+    /// This test, run again in a process of its own with a Keycloak URL and no realm set.
+    /// Settings read as absent would turn token checks off without a word.
+    #[test]
+    fn settings_come_from_the_process_and_incomplete_ones_are_refused() {
+        const CHILD: &str = "AXA_KEYCLOAK_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let settings = KeycloakSettings::from_env("AXATEST").map(|found| found.is_some());
+            let verifier = crate::verifier_from_env("AXATEST").map(|found| found.is_some());
+            for answer in [settings, verifier] {
+                let error = answer.expect_err("no realm is set").to_string();
+                assert!(error.contains("AXATEST_KEYCLOAK_REALM"), "{error}");
+            }
+            assert!(KeycloakSettings::from_env("OTHER").is_ok_and(|found| found.is_none()));
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("a path"))
+            .args([
+                "--exact",
+                "keycloak::tests::settings_come_from_the_process_and_incomplete_ones_are_refused",
+            ])
+            .env(CHILD, "1")
+            .env("AXATEST_KEYCLOAK_URL", "https://id.example")
+            .output()
+            .expect("the test binary starts again");
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && said.contains("1 passed"),
+            "{said}"
+        );
+    }
+
     #[test]
     fn a_variable_is_read_from_the_process() {
         // One any test process has.
