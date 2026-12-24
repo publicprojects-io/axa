@@ -928,6 +928,33 @@ mod tests {
         assert!(!opened_before(at_five, 6 * second));
     }
 
+    /// A name that cannot be decoded is taken for the one asked about, and any other is told
+    /// apart from it, however it is written.
+    #[test]
+    fn a_parameter_name_is_compared_once_decoded() {
+        for (query, named) in [
+            ("options=x", true),
+            ("%6fptions=x", true),
+            ("%6Fption%73=x", true),
+            ("a=b&option%73", true),
+            ("%6frder=x", false),
+            ("a%2Bb=x&c=options", false),
+            ("option=x", false),
+            ("%=x", true),
+            ("a%6=x", true),
+            ("%6gptions=x", true),
+            ("%g6ptions=x", true),
+            // Rust's own parser would read this one as 15.
+            ("%+foo=x", true),
+            ("%ff=x", true),
+        ] {
+            let uri = format!("postgres://db/app?{query}");
+            assert_eq!(has_param(&uri, "options"), named, "{query}");
+        }
+        assert!(!has_param("postgres://db/app", "options"));
+        assert!(!has_param("postgres://db/app#?options=x", "options"));
+    }
+
     #[test]
     fn a_url_that_sets_them_already_is_kept_or_refused() {
         // Its own application name wins.
