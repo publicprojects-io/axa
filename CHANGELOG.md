@@ -14,6 +14,19 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   cheap as they were. `SETUP_STATEMENTS` is `[&str; 22]`, so this waits for a minor version.
   `Queue::connect` makes the index. A service on `Queue::connect_existing` works without
   it, and gains it by [running the statements again](help/background-jobs/index.md#upgrading).
+- **`axa-maud-templates` 0.2.0 is on `maud` 0.28** (T-162), which renames what this crate
+  passes on. A service moves its own `maud` to 0.28 with it, and changes these names:
+
+  | `maud` 0.27 | `maud` 0.28 |
+  |---|---|
+  | `Markup` | `Html` |
+  | `PreEscaped("<b>")`, of a constant | `Html::from_already_escaped_const("<b>")` |
+  | `PreEscaped(string)` | `Html::from_already_escaped(string)` |
+  | `Render`, with `render_to(&self, buffer: &mut String)` | `ToHtml`, with `append_html_to(&self, output: &mut Output)` |
+
+  `html_lazy!`, `HtmlLazy`, `Output`, and `display` are new, and passed on too. A value that
+  is only `Display` can now be spliced in as it is, and is escaped (MAU-1).
+- `axa-test` is on `jsonschema` 0.67, which is not in its interface.
 - The minimum Rust is 1.99, two releases behind stable 1.101, in every crate, example, and
   the service template, and CI's minimum toolchain with it.
 
@@ -30,6 +43,9 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Tests
 
+- The table and column names that the SeaORM schema helpers make are held as they are
+  (SEA-1, MYO-11, SLO-10). `cruet` 2 would change some, such as `people_id` to `person_id`,
+  so the crates stay on `cruet` 1, as Loco does (T-162).
 - The MySQL and SQLite queues have the two heartbeat tests that only the Postgres one had
   (T-161): a run whose heartbeats hang, or all fail, stops two heartbeats before another
   worker may take its job. Both queues already did.
