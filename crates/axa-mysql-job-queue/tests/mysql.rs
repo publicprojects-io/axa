@@ -1962,7 +1962,13 @@ async fn a_key_that_is_not_a_code_is_refused() {
         .execute(queue.pool())
         .await
         .unwrap();
-    assert!(Queue::connect_existing(&uri(), quick()).await.is_err());
+    let refused = Queue::connect_existing(&uri(), quick()).await;
+    let error = refused.map(|_| ()).expect_err("no index").to_string();
+    assert!(error.contains("axa_queue_unique"), "{error}");
+    // It is missing, which setup puts right, and not one of the wrong shape, which a person
+    // must replace.
+    assert!(!error.contains("is not a unique index"), "{error}");
+    assert!(Queue::connect(&uri(), quick()).await.is_ok());
 }
 
 /// Put `definition` in place of the index that keeps a key to one job.

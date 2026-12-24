@@ -2620,6 +2620,32 @@ async fn slowest_enqueue(queue: &Queue, span: Duration) -> Duration {
     slowest
 }
 
+/// WRK-50: only a lock is waited for. A service that may not make the tables is told so when
+/// it starts, and does not try for ever.
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_setup_the_database_refuses_fails_at_once() {
+    let queue = fresh(quick()).await;
+    sqlx::query("DROP TABLE axa_job_acts")
+        .execute(queue.pool())
+        .await
+        .unwrap();
+    let separator = if uri().contains('?') { '&' } else { '?' };
+    let read_only = format!(
+        "{}{separator}options=-c%20default_transaction_read_only%3Don",
+        uri()
+    );
+    let tried = tokio::time::timeout(Duration::from_secs(10), Queue::connect(&read_only, quick()))
+        .await
+        .expect("connect gave up");
+    let Err(Error::Database(sqlx::Error::Database(error))) = tried else {
+        panic!("not the database's own error");
+    };
+    assert_eq!(error.code().as_deref(), Some("25006"), "{error}");
+    // One that may makes them.
+    assert!(Queue::connect(&uri(), quick()).await.is_ok());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs AXA_TEST_DB_URL"]
 async fn a_booting_replica_does_not_stop_the_queue() {
