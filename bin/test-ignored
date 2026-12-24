@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run the workspace's `--ignored` integration tests against running database/cache/object servers.
 # Usage: bin/test-ignored [--list] [SUITE...]
-# Suites: postgres-job-queue, postgres-outbox, postgres, shared-rate-limit, mysql, sqlserver, redis, s3, all
+# Suites: postgres-job-queue, postgres-outbox, postgres, shared-rate-limit, mysql, sqlite, sqlserver, redis, s3, all
 set -euf
 BASE=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P) && cd "$BASE"
 
@@ -57,6 +57,10 @@ run_suite() {
       emit cargo test -p axa-mysql-toasty -- --ignored --test-threads=1
       emit cargo test --features mysql-sqlx,mysql-toasty --test main -- --ignored --test-threads=1 other_databases::
       ;;
+    sqlite)
+      # It needs no server, but a real minute.
+      emit cargo test -p axa-sqlite-job-queue -- --ignored
+      ;;
     sqlserver)
       emit cargo test -p axa-mssql -- --ignored --test-threads=1
       emit cargo test --features mssql --test main -- --ignored broken_sql_server
@@ -68,7 +72,7 @@ run_suite() {
       emit cargo test -p axa-storage-with-apache-arrow-and-aws --test storage -- --ignored
       ;;
     all)
-      for suite in postgres-job-queue postgres-outbox postgres shared-rate-limit mysql sqlserver redis s3; do
+      for suite in postgres-job-queue postgres-outbox postgres shared-rate-limit mysql sqlite sqlserver redis s3; do
         run_suite "$suite"
       done
       ;;

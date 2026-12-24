@@ -2951,6 +2951,8 @@ impl<T> Drop for AbortOnDrop<T> {
 #[cfg(test)]
 #[expect(clippy::string_slice, reason = "RCA-SCOPE-4: tests may slice strings")]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
     use super::*;
 
     #[test]
@@ -3640,5 +3642,55 @@ mod tests {
             .await
             .expect("the loop stopped instead of waiting out its gap");
         assert_eq!(rounds.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// WRK-12 on a paused clock: a run whose every heartbeat fails is given up two
+    /// heartbeats before `stale_minutes`, not sooner, and the job is stopped unfinished.
+    /// `a_heartbeat_that_hangs_stops_the_job_before_another_worker_may_take_it` checks
+    /// the same against a held write lock and the real clock.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_that_cannot_report_in_is_given_up_two_heartbeats_before_stale() {
+        // There is no such file, so every heartbeat fails or times out.
+        let pool = SqlitePoolOptions::new()
+            .connect_lazy("sqlite:///nowhere/none.db")
+            .unwrap();
+        let every = Duration::from_secs(1);
+        let options = QueueOptions {
+            heartbeat_interval: every,
+            stale_minutes: 1,
+            ..QueueOptions::default()
+        };
+        let queue = Queue::from_pool(pool, options).unwrap();
+        let claim = Claimed {
+            id: Uuid::nil(),
+            name: "J".to_string(),
+            args: serde_json::Value::Null,
+            attempts: 1,
+            limit: 1,
+            timeout: None,
+            tenant: None,
+        };
+        let finished = Arc::new(AtomicBool::new(false));
+        let job: JobFuture = {
+            let finished = finished.clone();
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(90)).await;
+                finished.store(true, AtomicOrdering::SeqCst);
+                Ok(())
+            })
+        };
+        let started = tokio::time::Instant::now();
+        let outcome = queue.supervise(job, &claim).await;
+        let waited = started.elapsed();
+        let give_up = Duration::from_secs(58);
+        assert!(
+            waited >= give_up && waited <= give_up + every,
+            "given up after {waited:?}"
+        );
+        assert!(
+            matches!(&outcome, Outcome::Lost(why) if why.contains("could not report in for 58s")),
+            "the run was not given up as unheard"
+        );
+        assert!(!finished.load(AtomicOrdering::SeqCst), "the job ran on");
     }
 }

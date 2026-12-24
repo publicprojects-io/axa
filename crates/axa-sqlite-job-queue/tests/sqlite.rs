@@ -945,6 +945,56 @@ async fn a_scheduled_job_is_an_ordinary_job_and_shutdown_stops_the_ticks() {
 }
 
 #[tokio::test]
+#[ignore = "waits out a real minute"]
+async fn a_heartbeat_that_hangs_stops_the_job_before_another_worker_may_take_it() {
+    let mut queue = fresh(QueueOptions {
+        heartbeat_interval: Duration::from_millis(30),
+        // The least stale time, a minute, so the run stops two heartbeats before it.
+        stale_minutes: 1,
+        ..quick()
+    })
+    .await;
+    let finished = Arc::new(AtomicUsize::new(0));
+    {
+        let finished = finished.clone();
+        queue.handle("Long", move |_| {
+            let finished = finished.clone();
+            async move {
+                tokio::time::sleep(Duration::from_secs(90)).await;
+                finished.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), String>(())
+            }
+        });
+    }
+    let id = queue
+        .enqueue("Long", serde_json::Value::Null)
+        .await
+        .unwrap();
+    let queue = Arc::new(queue);
+    let run = {
+        let queue = queue.clone();
+        tokio::spawn(async move { queue.run_one().await.unwrap() })
+    };
+    until(async || state(&queue, id).await == JobState::Running).await;
+    // Another process holds the file's one write lock, so each heartbeat waits.
+    let holder = queue.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+    tokio::time::sleep(Duration::from_secs(62)).await;
+    assert_eq!(
+        finished.load(Ordering::SeqCst),
+        0,
+        "the job ran on while its heartbeat hung"
+    );
+    holder.rollback().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("the run stopped once it could mark the job")
+        .unwrap();
+    let info = queue.job(id).await.unwrap().unwrap();
+    assert_eq!(info.state, JobState::NeedsReview);
+    assert!(info.error.unwrap().contains("could not report in"));
+}
+
+#[tokio::test]
 async fn a_run_that_loses_its_claim_is_stopped_and_waits_for_review() {
     let mut queue = fresh(QueueOptions {
         heartbeat_interval: Duration::from_millis(30),
@@ -2785,4 +2835,86 @@ async fn a_job_claimed_as_the_process_stops_is_given_back() {
     // It was claimed, and keeps every try it had.
     assert_eq!(job.attempts, 1_i32);
     assert_eq!(job.max_attempts, Some(quick().max_attempts + 1_i32));
+}
+
+/// Take one of the queue's tables away from under it, or put it back.
+async fn rename(pool: &SqlitePool, from: &str, to: &str) {
+    let statement = format!("ALTER TABLE {from} RENAME TO {to}");
+    sqlx::query(sqlx::AssertSqlSafe(statement))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+// WRK-52: a database that fails every statement for a while stops no loop.
+#[tokio::test]
+async fn a_queue_outlasts_a_database_that_refuses_it_for_a_while() {
+    let mut queue = fresh(QueueOptions {
+        maintenance_interval: Duration::from_millis(30),
+        ..quick()
+    })
+    .await;
+    let gauge = Gauge::default();
+    queue.handle("Fine", gauge.handler(0));
+    every(&mut queue, "through", Duration::from_secs(1));
+    let (queue, stop, run) = start(queue);
+    until(async || jobs_named(queue.pool(), "Tick").await == 1).await;
+
+    for (from, to) in [
+        ("axa_queue", "axa_queue_away"),
+        ("axa_schedule", "axa_schedule_away"),
+    ] {
+        rename(queue.pool(), from, to).await;
+    }
+    // Long enough for every loop, the housekeeping, and the schedule to fail many times.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(queue.run_one().await.is_err(), "the table is away");
+    assert!(!run.is_finished(), "a loop ended the run");
+    for (from, to) in [
+        ("axa_queue_away", "axa_queue"),
+        ("axa_schedule_away", "axa_schedule"),
+    ] {
+        rename(queue.pool(), from, to).await;
+    }
+
+    let stale = queue
+        .enqueue("Fine", serde_json::Value::Null)
+        .await
+        .unwrap();
+    until(async || state(&queue, stale).await == JobState::Completed).await;
+    assert_eq!(gauge.done(), 1);
+    // Housekeeping is back too: a finished job past its time goes.
+    let old = "UPDATE axa_queue SET updated_at = updated_at - 2592000000000 WHERE name = 'Fine'";
+    sqlx::query(old).execute(queue.pool()).await.unwrap();
+    until(async || jobs_named(queue.pool(), "Fine").await == 0).await;
+    stop.send(true).unwrap();
+    run.await.unwrap();
+}
+
+// A pool closed while a job runs: no try at writing its result could succeed, so the run
+// ends with the error, and the job is left to stale recovery.
+#[tokio::test]
+async fn a_run_whose_pool_is_closed_ends_with_the_error() {
+    let mut queue = fresh(quick()).await;
+    let pool = queue.pool().clone();
+    queue.handle("Closes", move |_| {
+        let pool = pool.clone();
+        async move {
+            pool.close().await;
+            Ok::<(), String>(())
+        }
+    });
+    let id = queue
+        .enqueue("Closes", serde_json::Value::Null)
+        .await
+        .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(10), queue.run_one())
+        .await
+        .expect("the run ended");
+    assert!(
+        matches!(ended, Err(Error::Database(sqlx::Error::PoolClosed))),
+        "{ended:?}"
+    );
+    let again = replica(quick()).await;
+    assert_eq!(state(&again, id).await, JobState::Running);
 }

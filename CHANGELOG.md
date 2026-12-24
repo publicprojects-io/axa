@@ -5,6 +5,26 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **The Postgres job queue finds abandoned jobs through an index** (T-160, WRK-51).
+  Recovery read the whole table three times every `maintenance_interval`, with every
+  finished job kept for `retention_days`. `axa_queue_running` holds the running jobs alone,
+  and takes each read from about 180 ms to under 1 ms on a million rows. Heartbeats stay as
+  cheap as they were. `SETUP_STATEMENTS` is `[&str; 22]`, so this waits for a minor version.
+  `Queue::connect` makes the index. A service on `Queue::connect_existing` works without
+  it, and gains it by [running the statements again](help/background-jobs/index.md#upgrading).
+
+### Tests
+
+- The MySQL and SQLite queues have the two heartbeat tests that only the Postgres one had
+  (T-161): a run whose heartbeats hang, or all fail, stops two heartbeats before another
+  worker may take its job. Both queues already did.
+- The job queues are tested against a database that fails every statement for a while
+  (WRK-52), a `LISTEN` connection that is dropped (WRK-42), a pool closed under a running
+  job (WRK-47), and a retry that loses its unique key to a job being queued (WRK-33). None
+  needed a change to the code (T-159).
+
 ## [0.29.0] - 2026-12-24
 
 The last nine findings of the 22 December audit, named by their numbers there, and a way to

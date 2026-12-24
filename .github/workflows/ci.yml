@@ -286,6 +286,10 @@ jobs:
           cargo test --workspace --all-features --doc
           cargo test --test cli_exit --all-features
 
+      # One test of a heartbeat that hangs, which waits out a real minute.
+      - name: Test, SQLite queue, the slow one
+        run: bin/test-ignored sqlite
+
   test-databases:
     name: tests with each other database alone
     runs-on: ubuntu-latest
