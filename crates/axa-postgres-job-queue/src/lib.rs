@@ -318,6 +318,11 @@ const SETUP_UNIQUE_INDEX: &str = "CREATE UNIQUE INDEX IF NOT EXISTS axa_queue_un
     WHERE unique_key IS NOT NULL AND status IN ('queued', 'running')";
 const SETUP_CLAIM_INDEX: &str = "CREATE INDEX IF NOT EXISTS axa_queue_claim
     ON axa_queue (priority DESC, run_at) WHERE status = 'queued'";
+/// The running jobs, few beside the finished ones kept for `retention_days`, for stale
+/// recovery to read. It is on `id`, which a heartbeat does not change: with `updated_at`
+/// in any index, each heartbeat would write a new entry in every index (WRK-51).
+const SETUP_RUNNING_INDEX: &str = "CREATE INDEX IF NOT EXISTS axa_queue_running
+    ON axa_queue (id) WHERE status = 'running'";
 const SETUP_SCHEDULE: &str = "CREATE TABLE IF NOT EXISTS axa_schedule (
     name TEXT PRIMARY KEY,
     due_at TIMESTAMPTZ NOT NULL,
@@ -412,10 +417,11 @@ const SETUP_FOUND: &str = "SELECT hash,
                   AND tgenabled <> 'D'
             ), false) AS found
     FROM (SELECT encode(sha256(convert_to($1, 'UTF8')), 'hex') AS hash) AS setup";
-const SETUP_INDEXES: [&str; 4] = [
+const SETUP_INDEXES: [&str; 5] = [
     "axa_queue_ready",
     "axa_queue_unique",
     "axa_queue_claim",
+    "axa_queue_running",
     "axa_job_acts_job",
 ];
 
@@ -590,7 +596,7 @@ const SCHEDULE_END: &str = "UPDATE axa_schedule
 /// The statements that make the queue's tables, in order, each safe to repeat. A
 /// service whose role may not change the schema runs these in a migration, and calls
 /// [`Queue::connect_existing`]. They need Postgres 14 or later.
-pub const SETUP_STATEMENTS: [&str; 21] = [
+pub const SETUP_STATEMENTS: [&str; 22] = [
     SETUP,
     SETUP_ATTEMPTS,
     SETUP_MAX_ATTEMPTS,
@@ -602,6 +608,7 @@ pub const SETUP_STATEMENTS: [&str; 21] = [
     SETUP_UNIQUE_KEY,
     SETUP_UNIQUE_INDEX,
     SETUP_CLAIM_INDEX,
+    SETUP_RUNNING_INDEX,
     SETUP_SCHEDULE,
     SETUP_SCHEDULE_CRON,
     SETUP_ACTS,

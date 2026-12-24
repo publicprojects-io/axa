@@ -2709,3 +2709,36 @@ async fn a_lost_run_waits_for_a_retry_being_made_and_leaves_it_alone() {
     let _ = run.await.unwrap();
     assert_eq!(state(&queue, id).await, JobState::Queued);
 }
+
+// WRK-51: stale recovery reads the running jobs alone, however many finished ones are
+// kept, and a heartbeat writes to no index.
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn stale_recovery_has_an_index_that_a_heartbeat_does_not_write_to() {
+    let queue = fresh(quick()).await;
+    sqlx::query(
+        "INSERT INTO axa_queue (id, name, args, status)
+         SELECT gen_random_uuid(), 'Kept', '{}', 'completed' FROM generate_series(1, 20000)",
+    )
+    .execute(queue.pool())
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE axa_queue")
+        .execute(queue.pool())
+        .await
+        .unwrap();
+    let plan: Vec<String> = sqlx::query_scalar(
+        "EXPLAIN SELECT 1 FROM axa_queue
+         WHERE status = 'running' AND updated_at < now() - make_interval(mins => 60)",
+    )
+    .fetch_all(queue.pool())
+    .await
+    .unwrap();
+    let plan = plan.join("\n");
+    assert!(plan.contains("axa_queue_running"), "{plan}");
+
+    let on_updated_at = "SELECT count(*) FROM pg_index i
+        JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
+        WHERE i.indrelid = 'axa_queue'::regclass AND a.attname = 'updated_at'";
+    assert_eq!(count(queue.pool(), on_updated_at).await, 0);
+}

@@ -413,6 +413,19 @@ triggers, and `Queue::connect_existing` refuses to start without them, or with a
 trigger turned off. They also add the `safe_to_repeat` column. `Queue::connect` adds them by itself. They need Postgres 14 or
 later.
 
+They also add `axa_queue_running`, an index of the running jobs that stale recovery reads
+in place of the whole table. Making it reads the table once, and nothing can be queued or
+claimed while it does: a fraction of a second for a million rows. To avoid that on a much
+larger table, make it first, outside a transaction, and `SETUP_STATEMENTS` finds it there:
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS axa_queue_running
+    ON axa_queue (id) WHERE status = 'running';
+```
+
+Do not add an index on `updated_at`. Each heartbeat changes that column, and would then
+write to every index of the table.
+
 Stop old workers before new ones take over, or drain the queue first. An old worker
 does not know `needs_review` or `cancelled`, but it never claims them either, as it
 claims only `queued` rows.
