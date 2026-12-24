@@ -1083,7 +1083,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::same_text;
+    use super::*;
 
     #[test]
     fn only_the_same_text_is_the_same() {
@@ -1114,5 +1114,74 @@ mod tests {
             format!("{:?}", service.clone()),
             "SignInDeadlineService { deadline: SignInDeadline { lifetime_ms: 90000 }, .. }"
         );
+    }
+
+    /// A session database that keeps nothing.
+    #[derive(Debug, Clone)]
+    struct Nothing;
+
+    #[async_trait::async_trait]
+    impl DatabasePool for Nothing {
+        async fn initiate(&self, _: &str) -> Result<(), DatabaseError> {
+            Ok(())
+        }
+        async fn count(&self, _: &str) -> Result<i64, DatabaseError> {
+            Ok(0)
+        }
+        async fn store(&self, _: &str, _: &str, _: i64, _: &str) -> Result<(), DatabaseError> {
+            Ok(())
+        }
+        async fn load(&self, _: &str, _: &str) -> Result<Option<String>, DatabaseError> {
+            Ok(None)
+        }
+        async fn delete_one_by_id(&self, _: &str, _: &str) -> Result<(), DatabaseError> {
+            Ok(())
+        }
+        async fn exists(&self, _: &str, _: &str) -> Result<bool, DatabaseError> {
+            Ok(false)
+        }
+        async fn delete_by_expiry(&self, _: &str) -> Result<Vec<String>, DatabaseError> {
+            Ok(Vec::new())
+        }
+        async fn delete_all(&self, _: &str) -> Result<(), DatabaseError> {
+            Ok(())
+        }
+        async fn get_ids(&self, _: &str) -> Result<Vec<String>, DatabaseError> {
+            Ok(Vec::new())
+        }
+        fn auto_handles_expiry(&self) -> bool {
+            false
+        }
+    }
+
+    /// SES-14: anyone may send any cookie, so one kept after its request would let a
+    /// stranger fill the memory of the service.
+    #[tokio::test]
+    async fn a_cookie_is_forgotten_when_the_last_request_that_sent_it_ends() {
+        let options = SessionOptions::development();
+        let scope = SessionScope {
+            store: store(Some(Nothing), &options).await.expect("a store"),
+            cookie_name: options.cookie_name.clone(),
+            live: Live::default(),
+        };
+        let kept = || scope.live.lock().expect("no panic").len();
+        let hold = async |cookie: Option<String>| scope.hold(cookie).await.expect("a hold");
+
+        let first = hold(Some("one".to_string())).await;
+        let second = hold(Some("one".to_string())).await;
+        let other = hold(Some("two".to_string())).await;
+        let none = hold(None).await;
+        assert!(Arc::ptr_eq(&first.store, &second.store));
+        assert!(!Arc::ptr_eq(&first.store, &other.store));
+        assert!(!Arc::ptr_eq(&first.store, &none.store));
+        assert_eq!(kept(), 2);
+        drop(first);
+        assert_eq!(kept(), 2, "a request that sent it is still running");
+        drop((second, other, none));
+        assert_eq!(kept(), 0);
+        for number in 0..100_u8 {
+            drop(hold(Some(number.to_string())).await);
+        }
+        assert_eq!(kept(), 0);
     }
 }
