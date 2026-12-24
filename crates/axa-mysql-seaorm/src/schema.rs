@@ -231,6 +231,36 @@ mod tests {
         assert_eq!(normalize_table("CarePathway"), "care_pathways");
     }
 
+    /// The names services have in their databases already, as Loco makes them too. Not all
+    /// are good English. A `cruet` that corrects one would give a new database other names
+    /// than a migration gave the old one, and a later migration would miss its table.
+    #[test]
+    fn the_names_a_migration_makes_do_not_change() {
+        for (table, made) in [
+            ("person", "people"),
+            ("people", "people"),
+            ("child", "children"),
+            ("men", "mens"),
+            ("status", "statuses"),
+            ("address", "addresses"),
+            ("address2", "address2s"),
+            ("diagnosis", "diagnoses"),
+            ("series", "series"),
+        ] {
+            assert_eq!(normalize_table(table), made, "{table}");
+        }
+        for (table, column) in [
+            ("people", "people_id"),
+            ("children", "children_id"),
+            ("statuses", "status_id"),
+            ("addresses", "address_id"),
+            ("diagnoses", "diagnosis_id"),
+            ("care_pathways", "care_pathway_id"),
+        ] {
+            assert_eq!(reference_id(table), column, "{table}");
+        }
+    }
+
     #[test]
     fn reference_columns_are_singular() {
         assert_eq!(reference_id("users"), "user_id");

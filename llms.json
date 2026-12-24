@@ -652,7 +652,7 @@
     },
     {
       "name": "axa-maud-templates",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "description": "Maud compile-time HTML templates with safe escaping and generic errors for Axum services.",
       "feature": "maud",
       "readme": "crates/axa-maud-templates/README.md"

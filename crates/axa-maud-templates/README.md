@@ -14,7 +14,7 @@ at the version this crate uses:
 ```toml
 [dependencies]
 axa = { version = "0.29", features = ["maud"] }
-maud = "0.27"
+maud = "0.28"
 ```
 
 ```rust

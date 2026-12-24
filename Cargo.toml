@@ -244,7 +244,7 @@ axa-postgres-seaorm = { version = "0.4.4", path = "crates/axa-postgres-seaorm", 
 axa-web-session = { version = "0.4.0", path = "crates/axa-web-session", optional = true }
 axa-postgres-sqlx = { version = "0.2.5", path = "crates/axa-postgres-sqlx", optional = true }
 axa-tera-templates = { version = "0.2.4", path = "crates/axa-tera-templates", optional = true }
-axa-maud-templates = { version = "0.1.1", path = "crates/axa-maud-templates", optional = true }
+axa-maud-templates = { version = "0.2.0", path = "crates/axa-maud-templates", optional = true }
 axa-minijinja-templates = { version = "0.1.3", path = "crates/axa-minijinja-templates", optional = true }
 axa-postgres-toasty = { version = "0.4.2", path = "crates/axa-postgres-toasty", optional = true }
 axa-mysql-sqlx = { version = "0.2.2", path = "crates/axa-mysql-sqlx", optional = true }
@@ -299,7 +299,7 @@ rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 validator = { version = "0.21", features = ["derive"] }
 # `html!` names the `maud` crate, so the `maud` feature's test depends on it as a service does.
-maud = { version = "0.27", default-features = false }
+maud = { version = "0.28", default-features = false }
 tokio = { version = "1", features = ["io-util", "test-util"] }
 tower = { version = "0.5", features = ["util"] }
 

@@ -2,13 +2,13 @@
 //!
 //! A template is Rust code, written with [`html!`], so the compiler checks it.
 //! `html!` expands to code that names the `maud` crate, so a service depends on
-//! `maud` too, at the version this crate uses, 0.27, so that its `Markup` is this
+//! `maud` too, at the version this crate uses, 0.28, so that its [`Html`] is this
 //! crate's:
 //!
 //! ```toml
 //! [dependencies]
-//! axa = { version = "0.27", features = ["maud"] }
-//! maud = "0.27"
+//! axa = { version = "0.29", features = ["maud"] }
+//! maud = "0.28"
 //! ```
 //!
 //! ```
@@ -22,7 +22,7 @@
 //! # What this crate promises
 //!
 //! - **HTML is escaped by default.** Every value spliced into [`html!`] is escaped,
-//!   in text and in attributes, unless it is wrapped in [`PreEscaped`]. Only wrap
+//!   in text and in attributes, unless it is an [`Html`] already. Only make one from
 //!   markup your own code produced, because it turns the protection off.
 //! - **A template is checked when it compiles.** A syntax error, a missing value,
 //!   or a value of the wrong type is a compile error, not a failure at run time or
@@ -37,13 +37,13 @@
 //!   `HTTP_CONTENT_SECURITY_POLICY` can name another. It allows no inline
 //!   script, and files only from the page's own origin.
 //!
-//! [`Markup`] alone does not answer as a response here: wrap it in [`Page`], so
+//! [`Html`] alone does not answer as a response here: wrap it in [`Page`], so
 //! that every page sends its policy.
 //!
 //! ```
-//! use axa_maud_templates::{DOCTYPE, Error, Markup, Page, html};
+//! use axa_maud_templates::{DOCTYPE, Error, Html, Page, html};
 //!
-//! fn layout(title: &str, body: Markup) -> Markup {
+//! fn layout(title: &str, body: Html) -> Html {
 //!     html! {
 //!         (DOCTYPE)
 //!         html lang="en" {
@@ -59,11 +59,11 @@
 //! }
 //! ```
 
-pub use maud::{self, DOCTYPE, Markup, PreEscaped, Render, html};
+pub use maud::{self, DOCTYPE, Html, HtmlLazy, Output, ToHtml, display, html, html_lazy};
 
 use axum::{
     http::{StatusCode, header},
-    response::{Html, IntoResponse, Response},
+    response::{self, IntoResponse, Response},
 };
 
 /// The policy a [`Page`] sends: its own origin's files, and no inline script.
@@ -72,11 +72,11 @@ pub const PAGE_CSP: &str = "default-src 'self'; object-src 'none'; base-uri 'sel
 
 /// A rendered HTML page, which answers with [`PAGE_CSP`].
 #[derive(Debug, Clone)]
-pub struct Page(pub Markup);
+pub struct Page(pub Html);
 
-impl From<Markup> for Page {
-    fn from(markup: Markup) -> Self {
-        Self(markup)
+impl From<Html> for Page {
+    fn from(html: Html) -> Self {
+        Self(html)
     }
 }
 
@@ -84,7 +84,7 @@ impl IntoResponse for Page {
     fn into_response(self) -> Response {
         (
             [(header::CONTENT_SECURITY_POLICY, PAGE_CSP)],
-            Html(self.0.into_string()),
+            response::Html(self.0.into_string()),
         )
             .into_response()
     }
@@ -128,7 +128,7 @@ impl IntoResponse for Error {
         tracing::error!(error = %self, "page failed");
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Html("Internal Server Error"),
+            response::Html("Internal Server Error"),
         )
             .into_response()
     }
@@ -161,9 +161,41 @@ mod tests {
     }
 
     #[test]
-    fn pre_escaped_turns_escaping_off() {
-        let page = html! { p { (PreEscaped("<b>")) } }.into_string();
-        assert_eq!(page, "<p><b></p>");
+    fn html_already_escaped_is_not_escaped_again() {
+        let fixed = Html::from_already_escaped_const("<b>");
+        let made = Html::from_already_escaped("<i>".to_string());
+        let page = html! { p { (fixed) (made) } }.into_string();
+        assert_eq!(page, "<p><b><i></p>");
+    }
+
+    /// The other ways a value reaches a page: `display`, a value that is only `Display`, a
+    /// type's own `ToHtml`, and a lazy part.
+    #[test]
+    fn every_way_to_splice_a_value_escapes_it() {
+        struct Shown(&'static str);
+        impl std::fmt::Display for Shown {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        struct Item(&'static str);
+        impl ToHtml for Item {
+            fn append_html_to(&self, output: &mut Output) {
+                output.push(self.0);
+            }
+        }
+        let bad = "\"><script>";
+        for page in [
+            html! { a title=(display(Shown(bad))) { (display(Shown(bad))) } },
+            html! { a title=(Shown(bad)) { (Shown(bad)) } },
+            html! { a title=(Item(bad)) { (Item(bad)) } },
+            html! { (html_lazy! { a title=(bad) { (bad) } }) },
+        ] {
+            assert_eq!(
+                page.into_string(),
+                "<a title=\"&quot;&gt;&lt;script&gt;\">&quot;&gt;&lt;script&gt;</a>"
+            );
+        }
     }
 
     #[tokio::test]
