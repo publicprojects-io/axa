@@ -89,7 +89,7 @@ services:
   mssql:
     # The same image as CI's SQL Server job. It is built for x86-64 only, so on Apple
     # silicon it runs under emulation.
-    image: mcr.microsoft.com/mssql/server:2022-latest@sha256:f30bcdd9ede0bc9edcea5423ce88a9aa1d67dd9ff91d0fd69b137a902b27acbb
+    image: mcr.microsoft.com/mssql/server:2022-latest@sha256:aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff
     platform: linux/amd64
     container_name: axa-mssql
     environment:
