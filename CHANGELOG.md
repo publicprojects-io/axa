@@ -53,6 +53,10 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (WRK-52), a `LISTEN` connection that is dropped (WRK-42), a pool closed under a running
   job (WRK-47), and a retry that loses its unique key to a job being queued (WRK-33). None
   needed a change to the code (T-159).
+- The same sweep of the Postgres and MySQL job queues and the Redis cache. Tests now hold
+  that `Queue::connect` fails at once where the database refuses to make the tables, and
+  waits only for a lock (WRK-50), and that the MySQL queue tells a missing unique index from
+  a wrong one (MYQ-2) (T-163).
 - The same sweep of nine crates that need Postgres or MySQL found one gap. Tests now hold
   that a connection URL's parameter names are compared once decoded, and that a malformed
   one is taken for the setting asked about (SQX-12, DSL-7, SOR-6, TOA-5) (T-163).
