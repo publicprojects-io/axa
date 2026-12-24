@@ -835,7 +835,7 @@ boot, and `Operator::or` holds a second while one is rotated.
 
 ## Requirements
 
-- Rust 1.98 or newer, on edition 2024
+- Rust 1.99 or newer, on edition 2024
 - A C compiler: TLS runs on aws-lc-rs, which builds AWS-LC
 - PostgreSQL for the `queue`, `outbox`, and `postgres-seaorm` features
 

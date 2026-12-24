@@ -23,21 +23,21 @@ For the rest of the move (routes, boot, configuration, tests), see
 
 ```toml
 [dependencies]
-axa = { version = "0.28", features = ["postgres-seaorm"] }
+axa = { version = "0.29", features = ["postgres-seaorm"] }
 ```
 
 In a separate migration crate:
 
 ```toml
 [dependencies]
-axa = { version = "0.28", features = ["postgres-seaorm"] }
+axa = { version = "0.29", features = ["postgres-seaorm"] }
 sea-orm-migration = { version = "2.0", features = ["runtime-tokio-rustls", "sqlx-postgres"] }
 ```
 
 The `Validate` derive needs `validator` in your own manifest, with `derive`:
 
 ```toml
-validator = { version = "0.20", features = ["derive"] }
+validator = { version = "0.21", features = ["derive"] }
 ```
 
 Loco was enabling some features for you, so also expect to add `uuid`'s `serde`.

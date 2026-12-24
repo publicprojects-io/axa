@@ -1185,8 +1185,8 @@ answers every refusal with the same `401`.
 ## 5. Verification
 
 CI runs all of this on every push, in `.github/workflows/ci.yml`, on the minimum supported
-Rust, 1.98, which it sets with `RUSTUP_TOOLCHAIN` over the 1.100.1 that `rust-toolchain.toml`
-pins. `make ci-minimum-supported-rust-version` checks every target on 1.98 and 1.99 locally.
+Rust, 1.99, which it sets with `RUSTUP_TOOLCHAIN` over the 1.101.0 that `rust-toolchain.toml`
+pins. `make ci-minimum-supported-rust-version` checks every target on 1.99 and 1.100 locally.
 
 ```sh
 cargo fmt --all --check
@@ -1266,7 +1266,9 @@ newcomer types first is what this job builds and tests. The
 the same way, by `tutorial_listings_are_copied_from_the_todo_api_example`. Every
 variable that `Config::settings` reports is named on the
 [configuration page](../docs/configuration/index.md), which
-`every_setting_is_on_the_configuration_page` checks. Every other Rust listing under
+`every_setting_is_on_the_configuration_page` checks. Every `axa` requirement a page or the
+service template shows names this version, which
+`every_axa_requirement_shown_names_this_version` checks. Every other Rust listing under
 `docs/` and `help/`, but those in the two guides that are doctests, is compiled by `bin/docs-listings`, as a module of a throwaway crate, with its
 tests, against this repository's `axa`: a listing that needs a database feature names it
 in a comment before its fence, one that carries on from the listing before it says so,

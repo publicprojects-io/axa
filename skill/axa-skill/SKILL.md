@@ -50,7 +50,7 @@ axa-test = "0.20"
 ```
 
 Turn on only the features a service uses, since each one adds to what an auditor must
-read. It needs Rust 1.98 or newer, on edition 2024.
+read. It needs Rust 1.99 or newer, on edition 2024.
 
 | Need | Feature |
 |---|---|

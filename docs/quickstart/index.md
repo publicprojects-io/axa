@@ -12,7 +12,7 @@ than type, run that example.
 
 ## Before you start
 
-- Rust 1.98 or newer. `rustc --version` says which you have, and `rustup update`
+- Rust 1.99 or newer. `rustc --version` says which you have, and `rustup update`
   gets the newest.
 - Some Axum helps, but is not needed to follow along.
 

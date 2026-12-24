@@ -580,6 +580,67 @@ fn the_regulated_services_guide_cites_only_requirements_the_spec_has() {
     );
 }
 
+/// The version each `axa = "…"` and `axa = { version = "…"` in `text` asks for, without its
+/// `=`. A placeholder, such as `X.Y.Z`, is not one.
+fn axa_requirements(text: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_start_matches("// ");
+        for part in line.split('`') {
+            let Some(after) = part.strip_prefix("axa = ") else {
+                continue;
+            };
+            let quoted = after.strip_prefix("{ version = ").unwrap_or(after);
+            let Some(version) = quoted
+                .strip_prefix('"')
+                .and_then(|rest| rest.split('"').next())
+            else {
+                continue;
+            };
+            let version = version.trim_start_matches('=');
+            if version.starts_with(|c: char| c.is_ascii_digit()) {
+                found.push(version);
+            }
+        }
+    }
+    found
+}
+
+/// What a reader copies asks for this version, and so does the service template, which
+/// Cargo would otherwise build against the published `axa` and not this one: a patch whose
+/// version does not meet the requirement is left unused, with only a warning. The pages
+/// that tell of older versions are left out.
+#[test]
+fn every_axa_requirement_shown_names_this_version() {
+    let root = repo_root();
+    let (_, version) =
+        manifest_name_version(&std::fs::read_to_string(root.join("Cargo.toml")).unwrap());
+    let (minor, _) = version.rsplit_once('.').unwrap();
+    let skip = |path: &Path| {
+        path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            n == ".git" || n == "target" || n == "node_modules" || n.starts_with("upgrading-to-")
+        })
+    };
+    let mut files = vec![root.join("templates/service-template/Cargo.toml")];
+    collect_files(root, "md", &skip, &mut files);
+    let history = ["CHANGELOG.md", "ROADMAP.md", "tasks.md"].map(|name| root.join(name));
+    files.retain(|path| !history.contains(path));
+
+    let mut checked = 0_usize;
+    let mut stale = Vec::new();
+    for path in files {
+        let text = std::fs::read_to_string(&path).unwrap();
+        for asked in axa_requirements(&text) {
+            checked += 1;
+            if asked != minor && asked != version {
+                stale.push(format!("{}: {asked}", path.display()));
+            }
+        }
+    }
+    assert!(stale.is_empty(), "not {version}:\n{}", stale.join("\n"));
+    assert!(checked > 40, "found only {checked}: has the form changed?");
+}
+
 #[test]
 fn relative_markdown_links_resolve() {
     let root = repo_root();

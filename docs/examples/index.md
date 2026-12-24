@@ -422,7 +422,7 @@ The entity derives need `sea-orm` as a dependency of the service too:
 ```rust
 // In your Cargo.toml:
 // [dependencies]
-// axa = { version = "0.28.1", features = ["postgres-seaorm"] }
+// axa = { version = "0.29.0", features = ["postgres-seaorm"] }
 // sea-orm = "2.0"
 // serde = { version = "1", features = ["derive"] }
 
@@ -460,7 +460,7 @@ These use the `paseto` feature. The verifier and policy types come from the
 
 ```toml
 [dependencies]
-axa = { version = "0.28.1", features = ["paseto"] }
+axa = { version = "0.29.0", features = ["paseto"] }
 authentication-verifier = "0.10"
 ```
 
