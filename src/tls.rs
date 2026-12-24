@@ -80,7 +80,10 @@ pub fn key_exchanges() -> Vec<(String, u64)> {
 fn count(group: NamedGroup) {
     let mut agreed = AGREED.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((_, count)) = agreed.iter_mut().find(|(known, _)| *known == group) {
-        *count = count.saturating_add(1);
+        // Past what a `u64` holds, the count stays where it is: ARI-13.
+        if let Some(next) = count.checked_add(1) {
+            *count = next;
+        }
     } else {
         agreed.push((group, 1));
     }

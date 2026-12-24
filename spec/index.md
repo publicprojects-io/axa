@@ -274,6 +274,7 @@ compute is such a figure.
 | ARI-11 | The seconds until a rate limiter's window resets, rounded up, when rounding up does not fit | The whole seconds, not rounded up | A reset time is a wait to try again, and the whole seconds is within one second of it |
 | ARI-7 | A figure counted in a function that returns a `Result`, such as the schedules queued, when it does not fit | None: `Error::Overflow`, naming the figure | There is no correct count to give |
 | ARI-12 | Converting a `u32` pool size into `usize` for a pool builder when it does not fit | `usize::MAX` | A platform narrower than 32 bits caps the pool size at `usize::MAX`, above what memory can hold |
+| ARI-13 | The TLS key exchanges completed on a group, when one more does not fit | The count as it is | It is a figure for a person to watch, and a connection must not fail for it |
 
 
 ### 4.8 Command line and tasks

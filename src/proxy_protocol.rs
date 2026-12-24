@@ -225,7 +225,7 @@ mod properties {
         "10.0.0.9:40000".parse().unwrap()
     }
 
-    /// What reading `bytes` answers, and how many bytes it took. Bytes in memory are
+    /// What reading `bytes` answers, and how many bytes it left. Bytes in memory are
     /// always ready, so one poll is enough.
     fn read(bytes: &[u8]) -> (Option<SocketAddr>, usize) {
         let mut stream = bytes;
@@ -237,7 +237,7 @@ mod properties {
                 std::task::Poll::Pending => panic!("bytes in memory are ready"),
             }
         };
-        (answer, bytes.len().saturating_sub(stream.len()))
+        (answer, stream.len())
     }
 
     proptest! {
@@ -254,8 +254,10 @@ mod properties {
             ],
             rest in proptest::collection::vec(any::<u8>(), 0..300),
         ) {
-            let (_, taken) = read(&[start, rest].concat());
-            prop_assert!(taken <= V1_MAX.max(V2_FIXED + V2_MAX_REST));
+            let bytes = [start, rest].concat();
+            let (_, left) = read(&bytes);
+            let taken = bytes.len().checked_sub(left);
+            prop_assert!(taken.is_some_and(|taken| taken <= V1_MAX.max(V2_FIXED + V2_MAX_REST)));
         }
 
         #[test]
@@ -277,9 +279,9 @@ mod properties {
             second.extend(u16::try_from(addresses.len()).unwrap().to_be_bytes());
             second.extend(addresses);
             for header in [first, second] {
-                let (named, taken) = read(&[header.as_slice(), &request].concat());
+                let (named, left) = read(&[header.as_slice(), &request].concat());
                 prop_assert_eq!(named, Some(client));
-                prop_assert_eq!(taken, header.len());
+                prop_assert_eq!(left, request.len());
             }
         }
     }
