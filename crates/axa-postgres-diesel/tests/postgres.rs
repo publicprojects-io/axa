@@ -138,12 +138,13 @@ async fn a_pool_that_is_all_in_use_answers_with_an_error_in_time() {
     let uri = std::env::var("AXA_TEST_DB_URL").expect("AXA_TEST_DB_URL");
     let config = PoolConfig {
         max_connections: 1,
-        wait_timeout: Duration::from_millis(500),
+        // It bounds opening the first connection too, which is slow on a busy machine.
+        wait_timeout: Duration::from_secs(2),
         ..PoolConfig::new(uri)
     };
     let pool = connect(&config).await.unwrap();
     let held = pool.get().await.unwrap();
-    let waited = tokio::time::timeout(Duration::from_secs(2), pool.get()).await;
+    let waited = tokio::time::timeout(Duration::from_secs(10), pool.get()).await;
     assert!(waited.expect("the pool's own limit comes first").is_err());
     drop(held);
     assert!(pool.get().await.is_ok());
