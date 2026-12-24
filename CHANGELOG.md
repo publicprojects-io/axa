@@ -24,6 +24,9 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (WRK-52), a `LISTEN` connection that is dropped (WRK-42), a pool closed under a running
   job (WRK-47), and a retry that loses its unique key to a job being queued (WRK-33). None
   needed a change to the code (T-159).
+- The same sweep of `axa` itself: `check` is run as a process, with settings read from it
+  (CLI-9), the refusal of `--environment` says the right thing for each command and name
+  (CLI-17), and only an `accept-encoding` that nothing meets is dropped (MID-32) (T-163).
 - A mutation sweep of the lines changed since 0.27.0, in the fifteen crates whose tests need
   no server, found 21 changes to the code that no test noticed. None was a fault. Tests now
   hold that the environment and Keycloak's settings are read from the process (ENV-1,
