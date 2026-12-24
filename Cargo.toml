@@ -299,7 +299,7 @@ rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 validator = { version = "0.21", features = ["derive"] }
 # `html!` names the `maud` crate, so the `maud` feature's test depends on it as a service does.
-maud = { version = "0.27", default-features = false }
+maud = { version = "0.28", default-features = false }
 tokio = { version = "1", features = ["io-util", "test-util"] }
 tower = { version = "0.5", features = ["util"] }
 
