@@ -191,6 +191,19 @@ async fn send(app: &Router, request: Request) -> Response {
     app.clone().oneshot(request).await.unwrap()
 }
 
+/// A refused claim can return before the handler or the body signals entry.
+/// Report its status instead of waiting for a notification that cannot arrive.
+async fn wait_for_start(started: &Notify, first: &mut tokio::task::JoinHandle<Response>) {
+    let result = tokio::select! {
+        ready = tokio::time::timeout(Duration::from_secs(10), started.notified()) => {
+            ready.expect("the first request did not signal entry within ten seconds");
+            Ok(())
+        }
+        response = first => Err(response.unwrap().status()),
+    };
+    result.expect("the request finished before signalling entry");
+}
+
 async fn bytes(response: Response) -> Vec<u8> {
     to_bytes(response.into_body(), usize::MAX)
         .await
@@ -377,11 +390,11 @@ async fn a_duplicate_while_the_first_runs_is_told_to_wait() {
     };
     let app = routes.layer(from_fn_with_state(keys(&pool), idempotent));
 
-    let first = tokio::spawn({
+    let mut first = tokio::spawn({
         let app = app.clone();
         async move { send(&app, write("/slow", "ana", Some("k"), "x")).await }
     });
-    started.notified().await;
+    wait_for_start(&started, &mut first).await;
 
     let waiting = send(&app, write("/slow", "ana", Some("k"), "x")).await;
     assert_eq!(waiting.headers()[header::RETRY_AFTER], "1");
@@ -614,13 +627,13 @@ async fn of_many_retries_of_an_abandoned_claim_exactly_one_takes_it() {
 #[ignore = "needs AXA_TEST_DB_URL"]
 async fn a_run_that_reports_in_outlives_its_lease() {
     let (_, app, runs, started, finish) = long_request().await;
-    let first = tokio::spawn({
+    let mut first = tokio::spawn({
         let app = app.clone();
         async move { send(&app, write("/long", "ana", Some("k"), "x")).await }
     });
     // The spawned request must hold the key before the test sends its own. If the
     // test's request claimed it first, that request would be run 1 and wait forever.
-    started.notified().await;
+    wait_for_start(&started, &mut first).await;
     // Several leases go by while the first still runs.
     for _ in 0_i32..4_i32 {
         tokio::time::sleep(LONG_LEASE).await;
@@ -708,17 +721,18 @@ async fn a_slow_response_body_keeps_its_lease_until_settled() {
             }),
         )
     };
-    let lease = Duration::from_millis(300);
+    // Give a loaded CI database time to commit before the half-lease guard.
+    let lease = Duration::from_secs(1);
     let app = routes.layer(from_fn_with_state(
         keys(&pool).rerun_abandoned_after(lease).unwrap(),
         idempotent,
     ));
 
-    let first = tokio::spawn({
+    let mut first = tokio::spawn({
         let app = app.clone();
         async move { send(&app, write("/slow-body", "ana", Some("k"), "x")).await }
     });
-    started.notified().await;
+    wait_for_start(&started, &mut first).await;
     for _ in 0_i32..4_i32 {
         tokio::time::sleep(lease).await;
         let waiting = send(&app, write("/slow-body", "ana", Some("k"), "x")).await;
@@ -847,11 +861,11 @@ async fn a_run_that_lost_its_claim_cannot_overwrite_the_next_runs_answer() {
     // The default lease is the ttl, so only this test takes the first run's claim away.
     let app = routes.layer(from_fn_with_state(keys(&pool), idempotent));
 
-    let first = tokio::spawn({
+    let mut first = tokio::spawn({
         let app = app.clone();
         async move { send(&app, write("/slow", "ana", Some("k"), "x")).await }
     });
-    started.notified().await;
+    wait_for_start(&started, &mut first).await;
     sqlx::query("UPDATE axa_idempotency SET lease_until = now() - interval '1 second'")
         .execute(&pool)
         .await
@@ -1378,7 +1392,7 @@ async fn waiting_for_a_release_does_not_use_up_the_new_lease() {
         .execute(&mut *tx)
         .await
         .unwrap();
-    let first = tokio::spawn({
+    let mut first = tokio::spawn({
         let app = app.clone();
         async move { send(&app, write("/long", "ana", Some("k"), "x")).await }
     });
@@ -1392,9 +1406,7 @@ async fn waiting_for_a_release_does_not_use_up_the_new_lease() {
     }).await.unwrap();
     tokio::time::sleep(Duration::from_millis(450)).await;
     tx.commit().await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), started.notified())
-        .await
-        .unwrap();
+    wait_for_start(&started, &mut first).await;
     let duplicate = send(&app, write("/long", "ana", Some("k"), "x")).await;
     finish.notify_one();
     assert_eq!(first.await.unwrap().status(), StatusCode::OK);
