@@ -603,15 +603,24 @@ impl Turn {
         }
     }
 
-    /// Wait for a turn, and hold it until [`Turn::end`], or until the request is over and has
-    /// dropped this, however it ends.
+    /// Wait for a turn, and hold it until the request is over and has dropped this, however it
+    /// ends.
     async fn take(&self) {
         let turn = Arc::clone(&self.turns).lock_owned().await;
         *self.taken.lock().unwrap_or_else(PoisonError::into_inner) = Some(turn);
     }
 
-    fn end(&self) {
-        *self.taken.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    /// Give up the turn while `handler` runs, and wait for another once it has.
+    async fn pause<F: Future>(&self, handler: F) -> F::Output {
+        drop(
+            self.taken
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+        let output = handler.await;
+        self.take().await;
+        output
     }
 }
 
@@ -877,8 +886,8 @@ where
                         return Ok(unavailable());
                     }
                 };
-                // Taken for the reading. [`SignInDeadlineService`] ends it before the handler
-                // runs, and takes another for the writing, which ends here.
+                // Taken for the reading. [`SignInDeadlineService`] gives it up while the handler
+                // runs, and takes another for the writing.
                 let turn = Turn::new(&hold.shared.turns);
                 turn.take().await;
                 let stop = Stop {
@@ -1120,12 +1129,8 @@ where
         Box::pin(async move {
             let (session, stop) = match (session, stop) {
                 (Some(session), Some(stop)) => (session, stop),
-                (_, stop) => {
-                    if let Some(stop) = stop {
-                        stop.turn.end();
-                    }
-                    return inner.call(request).await;
-                }
+                (_, Some(stop)) => return stop.turn.pause(inner.call(request)).await,
+                (_, None) => return inner.call(request).await,
             };
             let client = session.get_store().client.clone();
             if let Some(client) = &client
@@ -1163,10 +1168,7 @@ where
             deadline.apply(&session, sent_cookie);
             let kept = is_marked(&session);
             let signed_in = session.get::<u64>(SIGNED_IN_KEY);
-            stop.turn.end();
-            let response = inner.call(request).await;
-            stop.turn.take().await;
-            let response = response?;
+            let response = stop.turn.pause(inner.call(request)).await?;
             if let Some(client) = &client
                 && let Err(error) = deadline.settle(client, &session, kept, signed_in).await
             {
