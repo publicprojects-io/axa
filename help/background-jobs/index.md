@@ -388,6 +388,14 @@ A schedule name keys its row, so keep it stable. A name that is empty, over 200
 characters, or used twice, or an interval under a second, is an `Error::Schedule` at
 boot: `Schedule::every`, `Schedule::cron` and `Queue::schedule` return it.
 
+### Changing a schedule
+
+The first sync by a new queue can replace the stored pattern or interval.
+A running queue checks the definition under lock and skips a mismatch.
+The database cannot identify which binary is newer. Stop old binaries
+before changing cadence and keep them from restarting. See
+[Upgrading from 0.30](../upgrading-from-0.30/index.md) for index checks.
+
 ### Removing a schedule
 
 A schedule taken out of code is **archived**, never deleted, so its history can be

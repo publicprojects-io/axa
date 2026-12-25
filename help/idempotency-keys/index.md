@@ -76,6 +76,10 @@ request has run so far, from 1 second up to the end of its lease, so a client th
 asks about a lost run some 17 times in a day, not once a second. A client that has checked the write did not
 happen can send it again under a new key.
 
+The new lease starts after the wait for a previous release. If setting its
+deadlines and committing take half a lease or more, the handler stays idle
+and the layer returns `503 idempotency_unavailable`. Retry with the same key.
+
 A run reports in while it works, every third of its lease, so a long handler is never
 taken for lost. The lease is the `ttl` unless you choose a shorter one, and choosing one
 lets the write run a second time:

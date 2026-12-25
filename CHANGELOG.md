@@ -5,6 +5,22 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A claim for an idempotency key starts its lease after waiting for a release.
+  A slow commit can no longer start a handler with an expired lease (A42).
+- Postgres and SQLite queues refuse a broader unique index that can make an
+  enqueue return the ID of a completed job (A43).
+- Outbox leases start after decisions, and heartbeats continue during settlement
+  and hand-back (A44, A45). A 24-hour hold survives clock changes (A49).
+  The tenant ordering query now uses a matching expression index.
+  **Run the outbox setup statements before `connect_existing`.** See
+  [Upgrading from 0.30](help/upgrading-from-0.30/index.md).
+- Across all three queues a running replica skips a changed schedule (A46).
+  Returning a job at shutdown respects the largest representable attempt
+  number (A47). In the queues and outbox short retry delays keep doubling
+  until the duration cap (A48).
+
 ## [0.30.0] - 2026-12-25
 
 A fix for signed-in users being signed out, a faster Postgres job queue, `maud` 0.28, and

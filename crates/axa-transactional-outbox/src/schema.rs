@@ -83,23 +83,24 @@ const OWED_SENDING: &str =
 const OWED_READY: &str = "CREATE INDEX IF NOT EXISTS axa_outbox_owed_ready
     ON axa_outbox_owed (id) WHERE state = 'pending'";
 /// Finds an earlier event for a key within a tenant. A failed one frees its key.
-/// Rebuilds a three-column index written by pre-tenant releases (0.4.x).
+/// Rebuild both the pre-tenant index and the old plain tenant column.
+/// Tenant ids cannot be empty, so an absent tenant has its own index key.
 const OWED_LINE: &str = "DO $$
 DECLARE
-    cols smallint;
+    legacy boolean;
 BEGIN
-    SELECT i.indnatts INTO cols
+    SELECT i.indnkeyatts = 3 OR (i.indnkeyatts = 4 AND i.indexprs IS NULL) INTO legacy
     FROM pg_class idx
     JOIN pg_namespace n ON n.oid = idx.relnamespace
     JOIN pg_index i ON i.indexrelid = idx.oid
     WHERE n.nspname = current_schema()
       AND idx.relname = 'axa_outbox_owed_line'
       AND idx.relkind = 'i';
-    IF cols = 3 THEN
+    IF legacy THEN
         DROP INDEX axa_outbox_owed_line;
     END IF;
     CREATE INDEX IF NOT EXISTS axa_outbox_owed_line
-        ON axa_outbox_owed (topic, key, tenant, id) WHERE state <> 'failed';
+        ON axa_outbox_owed (topic, key, (coalesce(tenant, '')), id) WHERE state <> 'failed';
 END
 $$";
 /// What recovery looks at, on every claim.
@@ -254,7 +255,7 @@ $$";
 /// Keeps `axa_outbox_owed` what the record says. Only the record's own triggers, which
 /// run one level down, may add, remove, or change its rows. From outside them an update
 /// may change only a hold, `held_since` and `recheck_at`, and only to a time no later
-/// than a day ahead, so that a hold set by hand cannot stop an event for good, or mark a
+/// than 24 hours ahead, so that a hold set by hand cannot stop an event for good, or mark a
 /// claimed event as being sent. Only a new attempt takes that mark away.
 /// `pg_trigger_depth()` is 1 for a statement sent directly, and 2 for one sent by
 /// `axa_outbox_owe` or `axa_outbox_follow`.
@@ -274,7 +275,7 @@ BEGIN
             OR (OLD.sending_since IS NULL AND OLD.state = 'claimed'
                 AND NEW.sending_since <= now()))
         AND (NEW.held_since IS NULL OR NEW.held_since <= now())
-        AND (NEW.recheck_at IS NULL OR NEW.recheck_at <= now() + interval '1 day')
+        AND (NEW.recheck_at IS NULL OR NEW.recheck_at <= now() + interval '24 hours')
     THEN
         RETURN NEW;
     END IF;
@@ -289,7 +290,7 @@ $$";
 const LEASES_GUARD: &str = "CREATE OR REPLACE FUNCTION axa_outbox_leases_guard() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
-    IF NEW.heard_at > now() THEN
+    IF NEW.heard_at > clock_timestamp() THEN
         RAISE EXCEPTION 'a lease in axa_outbox_leases cannot be heard from in the future';
     END IF;
     IF TG_OP = 'UPDATE' AND (NEW.claim <> OLD.claim OR NEW.relay <> OLD.relay) THEN

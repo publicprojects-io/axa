@@ -23,6 +23,10 @@ schema, run `axa::outbox::SETUP_STATEMENTS` in a migration, in order, and call
 `Outbox::connect_existing`, which refuses to start if a table, an index, or a trigger is
 missing or turned off. They need Postgres 14 or later.
 
+When [upgrading from 0.30](../upgrading-from-0.30/index.md), rerun setup
+for the time guards and the ordering index. The first lease is dated after
+the batch's decisions, and `run` reports in throughout settlement.
+
 | Table | Is | Holds |
 |---|---|---|
 | `axa_outbox_events` | A record | Each event, without its payload, and its fingerprint |

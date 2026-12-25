@@ -48,7 +48,7 @@
 //! | No caller could be named | `401` `idempotency_no_caller` |
 //! | The body is over [`Idempotency::max_request_bytes`] | `413` `idempotency_body_too_large` |
 //! | The body could not be read, as when the client hung up | `400` `idempotency_body_unreadable` |
-//! | The store cannot be reached | `503` `idempotency_unavailable`, and nothing runs |
+//! | The store cannot be reached or the claim commits too slowly | `503` `idempotency_unavailable`, and nothing runs |
 //!
 //! # The caller
 //!
@@ -198,7 +198,7 @@ const SETUP_INDEX: &str =
 const SETUP_LOCK: i64 = 0x0061_7861_5F69;
 const CHECK: &str = "SELECT caller, key, fingerprint, claim, state, status, headers, body,
     lease_until, expires_at, created_at FROM axa_idempotency LIMIT 0";
-/// One statement, so that of any number of requests exactly one takes the key. A row
+/// The upsert gives one transaction the key and the lock on its row. A row
 /// that says nothing any more is reused in place: one past its expiry, or a run that
 /// stopped reporting in, which only the same request may take.
 const CLAIM: &str = "INSERT INTO axa_idempotency
@@ -218,6 +218,13 @@ const CLAIM: &str = "INSERT INTO axa_idempotency
       AND (axa_idempotency.expires_at <= now()
            OR (axa_idempotency.state = 'running'
                AND axa_idempotency.fingerprint = EXCLUDED.fingerprint))
+    RETURNING claim";
+/// The upsert can wait on an uncommitted release even on the insert path.
+/// Date the claim once it owns the row, before any other caller can see it.
+const START: &str = "UPDATE axa_idempotency SET created_at = statement_timestamp(),
+        lease_until = statement_timestamp() + make_interval(secs => $4),
+        expires_at = statement_timestamp() + make_interval(secs => $5)
+    WHERE caller = $1 AND key = $2 AND claim = $3 AND state = 'running'
     RETURNING claim";
 const LOOKUP: &str = "SELECT fingerprint, state, status, headers::text AS headers, body,
         expires_at <= now() AS expired,
@@ -523,6 +530,7 @@ impl Idempotency {
     async fn claim(&self, id: &Id) -> Result<Claimed, sqlx::Error> {
         let claim = Uuid::new_v4();
         for _ in 0..CLAIM_TRIES {
+            let mut transaction = self.pool.begin().await?;
             let taken = sqlx::query(CLAIM)
                 .bind(&id.caller)
                 .bind(&id.key)
@@ -530,11 +538,32 @@ impl Idempotency {
                 .bind(claim)
                 .bind(self.lease().as_secs_f64())
                 .bind(self.ttl.as_secs_f64())
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *transaction)
                 .await?;
             if taken.is_some() {
+                let started = tokio::time::Instant::now();
+                sqlx::query(START)
+                    .bind(&id.caller)
+                    .bind(&id.key)
+                    .bind(claim)
+                    .bind(self.lease().as_secs_f64())
+                    .bind(self.ttl.as_secs_f64())
+                    .fetch_one(&mut *transaction)
+                    .await?;
+                transaction.commit().await?;
+                // Leave time for the first heartbeat even after a slow commit.
+                if started
+                    .elapsed()
+                    .checked_mul(2)
+                    .is_none_or(|twice| twice >= self.lease())
+                {
+                    return Err(sqlx::Error::Protocol(
+                        "idempotency lease too short after commit".into(),
+                    ));
+                }
                 return Ok(Claimed::Run(claim));
             }
+            transaction.commit().await?;
             let row = sqlx::query(LOOKUP)
                 .bind(&id.caller)
                 .bind(&id.key)
