@@ -191,6 +191,19 @@ async fn send(app: &Router, request: Request) -> Response {
     app.clone().oneshot(request).await.unwrap()
 }
 
+/// A refused claim can return before the handler or the body signals entry.
+/// Report its status instead of waiting for a notification that cannot arrive.
+async fn wait_for_start(started: &Notify, first: &mut tokio::task::JoinHandle<Response>) {
+    let result = tokio::select! {
+        ready = tokio::time::timeout(Duration::from_secs(10), started.notified()) => {
+            ready.expect("the first request did not signal entry within ten seconds");
+            Ok(())
+        }
+        response = first => Err(response.unwrap().status()),
+    };
+    result.expect("the request finished before signalling entry");
+}
+
 async fn bytes(response: Response) -> Vec<u8> {
     to_bytes(response.into_body(), usize::MAX)
         .await
@@ -377,11 +390,11 @@ async fn a_duplicate_while_the_first_runs_is_told_to_wait() {
     };
     let app = routes.layer(from_fn_with_state(keys(&pool), idempotent));
 
-    let first = tokio::spawn({
+    let mut first = tokio::spawn({
         let app = app.clone();
         async move { send(&app, write("/slow", "ana", Some("k"), "x")).await }
     });
-    started.notified().await;
+    wait_for_start(&started, &mut first).await;
 
     let waiting = send(&app, write("/slow", "ana", Some("k"), "x")).await;
     assert_eq!(waiting.headers()[header::RETRY_AFTER], "1");
@@ -613,40 +626,17 @@ async fn of_many_retries_of_an_abandoned_claim_exactly_one_takes_it() {
 #[tokio::test]
 #[ignore = "needs AXA_TEST_DB_URL"]
 async fn a_run_that_reports_in_outlives_its_lease() {
-    let pool = pool().await;
-    let runs = Runs::default();
-    let (started, finish) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let routes = {
-        let (started, finish, runs) = (started.clone(), finish.clone(), runs.clone());
-        Router::new().route(
-            "/long",
-            post(move || async move {
-                // Only the first run waits, so that a take-over fails below and does not hang.
-                let run = runs.add();
-                if run == 1 {
-                    started.notify_one();
-                    finish.notified().await;
-                }
-                run.to_string()
-            }),
-        )
-    };
-    let lease = Duration::from_millis(300);
-    let app = routes.layer(from_fn_with_state(
-        keys(&pool).rerun_abandoned_after(lease).unwrap(),
-        idempotent,
-    ));
-
-    let first = tokio::spawn({
+    let (_, app, runs, started, finish) = long_request().await;
+    let mut first = tokio::spawn({
         let app = app.clone();
         async move { send(&app, write("/long", "ana", Some("k"), "x")).await }
     });
     // The spawned request must hold the key before the test sends its own. If the
     // test's request claimed it first, that request would be run 1 and wait forever.
-    started.notified().await;
+    wait_for_start(&started, &mut first).await;
     // Several leases go by while the first still runs.
     for _ in 0_i32..4_i32 {
-        tokio::time::sleep(lease).await;
+        tokio::time::sleep(LONG_LEASE).await;
         let waiting = send(&app, write("/long", "ana", Some("k"), "x")).await;
         assert_eq!(waiting.status(), StatusCode::CONFLICT);
     }
@@ -731,17 +721,18 @@ async fn a_slow_response_body_keeps_its_lease_until_settled() {
             }),
         )
     };
-    let lease = Duration::from_millis(300);
+    // Give a loaded CI database time to commit before the half-lease guard.
+    let lease = Duration::from_secs(1);
     let app = routes.layer(from_fn_with_state(
         keys(&pool).rerun_abandoned_after(lease).unwrap(),
         idempotent,
     ));
 
-    let first = tokio::spawn({
+    let mut first = tokio::spawn({
         let app = app.clone();
         async move { send(&app, write("/slow-body", "ana", Some("k"), "x")).await }
     });
-    started.notified().await;
+    wait_for_start(&started, &mut first).await;
     for _ in 0_i32..4_i32 {
         tokio::time::sleep(lease).await;
         let waiting = send(&app, write("/slow-body", "ana", Some("k"), "x")).await;
@@ -870,11 +861,11 @@ async fn a_run_that_lost_its_claim_cannot_overwrite_the_next_runs_answer() {
     // The default lease is the ttl, so only this test takes the first run's claim away.
     let app = routes.layer(from_fn_with_state(keys(&pool), idempotent));
 
-    let first = tokio::spawn({
+    let mut first = tokio::spawn({
         let app = app.clone();
         async move { send(&app, write("/slow", "ana", Some("k"), "x")).await }
     });
-    started.notified().await;
+    wait_for_start(&started, &mut first).await;
     sqlx::query("UPDATE axa_idempotency SET lease_until = now() - interval '1 second'")
         .execute(&pool)
         .await
@@ -1360,4 +1351,107 @@ async fn under_a_nested_router_the_whole_path_tells_two_requests_apart() {
     assert!(replay.headers().contains_key(REPLAYED));
     let other = send("/v2/things").await;
     assert_eq!(other.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+const LONG_LEASE: Duration = Duration::from_millis(300);
+
+async fn long_request() -> (PgPool, Router, Runs, Arc<Notify>, Arc<Notify>) {
+    let pool = pool().await;
+    let runs = Runs::default();
+    let (started, finish) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let routes = {
+        let (started, finish, runs) = (started.clone(), finish.clone(), runs.clone());
+        Router::new().route(
+            "/long",
+            post(move || async move {
+                // Only the first run waits, so that a take-over fails below and does not hang.
+                let run = runs.add();
+                if run == 1 {
+                    started.notify_one();
+                    finish.notified().await;
+                }
+                run.to_string()
+            }),
+        )
+    };
+    let app = routes.layer(from_fn_with_state(
+        keys(&pool).rerun_abandoned_after(LONG_LEASE).unwrap(),
+        idempotent,
+    ));
+
+    (pool, app, runs, started, finish)
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn waiting_for_a_release_does_not_use_up_the_new_lease() {
+    let (pool, app, runs, started, finish) = long_request().await;
+    running_claim(&pool, "k", "old", 1.0, 60.0).await;
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("DELETE FROM axa_idempotency WHERE key = 'k'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let mut first = tokio::spawn({
+        let app = app.clone();
+        async move { send(&app, write("/long", "ana", Some("k"), "x")).await }
+    });
+    // Only start the wait once the insert is blocked behind this transaction.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+        ).fetch_one(&mut *tx).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    tx.commit().await.unwrap();
+    wait_for_start(&started, &mut first).await;
+    let duplicate = send(&app, write("/long", "ana", Some("k"), "x")).await;
+    finish.notify_one();
+    assert_eq!(first.await.unwrap().status(), StatusCode::OK);
+    assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+    assert_eq!(runs.count(), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_slow_commit_does_not_start_the_handler() {
+    let pool = pool().await;
+    let runs = Runs::default();
+    let app = app(
+        keys(&pool)
+            .rerun_abandoned_after(Duration::from_millis(200))
+            .unwrap(),
+        &runs,
+    );
+    // A deferred trigger delays commit after START has dated the lease.
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION axa_test_slow_commit() RETURNS trigger
+        LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.15); RETURN NEW; END $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE CONSTRAINT TRIGGER axa_test_slow_commit AFTER INSERT
+        ON axa_idempotency DEFERRABLE INITIALLY DEFERRED
+        FOR EACH ROW EXECUTE FUNCTION axa_test_slow_commit()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let response = send(&app, write("/things", "ana", Some("slow"), "x")).await;
+    sqlx::query("DROP FUNCTION axa_test_slow_commit() CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_problem(
+        response,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "idempotency_unavailable",
+    )
+    .await;
+    assert_eq!(runs.count(), 0);
 }

@@ -440,6 +440,7 @@ const ENQUEUE_UNIQUE: &str = "INSERT INTO axa_queue
     ON CONFLICT (name, (COALESCE(tenant, '')), unique_key)
         WHERE unique_key IS NOT NULL AND status IN ('queued', 'running')
     DO UPDATE SET unique_key = EXCLUDED.unique_key
+    WHERE axa_queue.status IN ('queued', 'running')
     RETURNING id";
 const CLAIM: &str = "UPDATE axa_queue
     SET status = 'running', started_at = now(), updated_at = now(), attempts = attempts + 1
@@ -462,10 +463,11 @@ const RETRY: &str = "UPDATE axa_queue
         run_at = now() + make_interval(secs => $4)
     WHERE id = $1 AND attempts = $2 AND status = 'running'";
 /// A run claimed as its process was told to stop, and never started. It had no try, so
-/// it gets one more, and keeps its `attempts`, which tells this claim from a later one.
+/// refund one up to the largest attempt number. Keep `attempts` to fence a
+/// retry of this update after another worker has claimed the job.
 const RETURN: &str = "UPDATE axa_queue
     SET status = 'queued', started_at = NULL, updated_at = now(),
-        max_attempts = COALESCE(max_attempts, $3) + 1
+        max_attempts = $3
     WHERE id = $1 AND attempts = $2 AND status = 'running'";
 /// A job lost with its worker may have done part of its work, so it waits for a person,
 /// unless it was queued as safe to repeat.
@@ -561,9 +563,11 @@ const SCHEDULE_CREATE: &str = "INSERT INTO axa_schedule (name, due_at, interval_
                   THEN EXCLUDED.due_at ELSE axa_schedule.due_at END,
         ended_at = CASE WHEN EXCLUDED.cron IS DISTINCT FROM axa_schedule.cron
                          OR EXCLUDED.interval_ms IS DISTINCT FROM axa_schedule.interval_ms
-                    THEN EXCLUDED.ended_at ELSE axa_schedule.ended_at END";
+                    THEN EXCLUDED.ended_at ELSE axa_schedule.ended_at END
+    WHERE $6 OR (axa_schedule.interval_ms IS NOT DISTINCT FROM EXCLUDED.interval_ms
+             AND axa_schedule.cron IS NOT DISTINCT FROM EXCLUDED.cron)";
 const SCHEDULE_LOCK: &str =
-    "SELECT last_job, due_at <= now() AS due, now() AS now FROM axa_schedule
+    "SELECT last_job, interval_ms, cron, due_at <= now() AS due, now() AS now FROM axa_schedule
     WHERE name = $1 AND archived_at IS NULL AND ended_at IS NULL FOR UPDATE SKIP LOCKED";
 const SCHEDULE_EXISTS: &str = "SELECT EXISTS (SELECT 1 FROM axa_schedule WHERE name = $1)";
 /// Archive schedules no live process has in code. A row any process still ticks
@@ -637,21 +641,23 @@ const MAX_BACKOFF: Duration = Duration::from_hours(1);
 /// The longest error text kept on a row.
 const MAX_ERROR: usize = 1024;
 
-/// The most a backoff doubles: 16 doublings.
-const MAX_DOUBLING_FACTOR: u32 = 1 << 16;
-
 /// How long to wait before the attempt after `attempts`, doubling each time.
 #[must_use]
 pub fn backoff(base: Duration, attempts: i32) -> Option<Duration> {
-    // Fewer than one attempt is invalid, so it has no wait.
-    let doublings = u32::try_from(attempts.checked_sub(1)?).ok()?.min(16);
-    let factor = 1_u32.checked_shl(doublings).unwrap_or(MAX_DOUBLING_FACTOR);
-    // ARI-2: a wait that does not fit is the cap.
-    Some(
-        base.checked_mul(factor)
-            .unwrap_or(MAX_BACKOFF)
-            .min(MAX_BACKOFF),
-    )
+    let doublings = u32::try_from(attempts.checked_sub(1)?).ok()?;
+    if base.is_zero() {
+        return Some(Duration::ZERO);
+    }
+    // Even one nanosecond reaches an hour in 42 steps. Stop at the duration
+    // limit rather than an arbitrary number of doublings (ARI-2).
+    let mut wait = base.min(MAX_BACKOFF);
+    for _ in 0..doublings {
+        if wait == MAX_BACKOFF {
+            break;
+        }
+        wait = wait.checked_mul(2).unwrap_or(MAX_BACKOFF).min(MAX_BACKOFF);
+    }
+    Some(wait)
 }
 
 /// The shortest delay a job may choose with [`RetryAfter`].
@@ -957,6 +963,29 @@ pub fn is_tenant_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
+/// Postgres can infer another unique index on the same expressions even when
+/// the conflict target names the active rows. Check all such arbiters, in any
+/// key order. A broader one can make a finished job swallow its successor.
+async fn check_unique_index<'e, E: PgExecutor<'e>>(executor: E) -> Result<()> {
+    let valid: bool = sqlx::query_scalar(
+        "SELECT coalesce(bool_or(indexrelid = to_regclass('axa_queue_unique'))
+          AND bool_and(indisvalid AND indimmediate AND indpred IS NOT NULL
+            AND pg_get_expr(indpred, indrelid) =
+              $$((unique_key IS NOT NULL) AND (status = ANY (ARRAY['queued'::text, 'running'::text])))$$), false)
+         FROM pg_index
+         WHERE indrelid = 'axa_queue'::regclass AND indisunique AND indnkeyatts = 3
+           AND ARRAY[pg_get_indexdef(indexrelid, 1, true), pg_get_indexdef(indexrelid, 2, true),
+                     pg_get_indexdef(indexrelid, 3, true)]
+               @> ARRAY['name', $$COALESCE(tenant, ''::text)$$, 'unique_key']"
+    ).fetch_one(executor).await?;
+    if !valid {
+        return Err(Error::Database(sqlx::Error::Configuration(
+            "axa_queue_unique must cover only queued and running jobs. Check for conflicting unique indexes and run SETUP_STATEMENTS".into(),
+        )));
+    }
+    Ok(())
+}
+
 /// Add `job` on `executor`, usually the caller's transaction, and return its id.
 /// The job then commits or rolls back with the transaction. A job with a
 /// [`NewJob::unique`] key that is already queued or running adds nothing, and the id
@@ -991,7 +1020,16 @@ pub async fn enqueue_on<'e, E: PgExecutor<'e>>(executor: E, job: &NewJob) -> Res
     .bind(job.tenant.as_deref())
     .bind(job.safe_to_repeat);
     if let Some(key) = job.unique_key.as_deref() {
-        Ok(query.bind(key).fetch_one(executor).await?.try_get("id")?)
+        let row = query
+            .bind(key)
+            .fetch_optional(executor)
+            .await?
+            .ok_or_else(|| {
+                sqlx::Error::Configuration(
+                    "a unique index on axa_queue still holds a finished job's key".into(),
+                )
+            })?;
+        Ok(row.try_get("id")?)
     } else {
         query.execute(executor).await?;
         Ok(id)
@@ -1654,7 +1692,7 @@ pub struct Queue {
     handlers: HashMap<String, Handler>,
     limits: HashMap<String, Arc<Semaphore>>,
     schedules: Vec<Schedule>,
-    synced: std::sync::Mutex<HashMap<String, tokio::time::Instant>>,
+    synced: tokio::sync::Mutex<HashMap<String, tokio::time::Instant>>,
     options: QueueOptions,
 }
 
@@ -1731,7 +1769,7 @@ impl Queue {
             handlers: HashMap::new(),
             limits: HashMap::new(),
             schedules: Vec::new(),
-            synced: std::sync::Mutex::new(HashMap::new()),
+            synced: tokio::sync::Mutex::new(HashMap::new()),
             options,
         })
     }
@@ -1819,6 +1857,7 @@ impl Queue {
         )))
         .execute(&mut *setup)
         .await?;
+        check_unique_index(&mut *setup).await?;
         setup.commit().await?;
         Ok(())
     }
@@ -1846,17 +1885,11 @@ impl Queue {
         )
         .execute(&self.pool)
         .await?;
-        let mut missing: Vec<String> = sqlx::query_scalar(MISSING_TRIGGERS)
+        let missing: Vec<String> = sqlx::query_scalar(MISSING_TRIGGERS)
             .bind(ACTS_TRIGGERS.to_vec())
             .fetch_all(&self.pool)
             .await?;
-        let unique_index: bool =
-            sqlx::query_scalar("SELECT to_regclass('axa_queue_unique') IS NOT NULL")
-                .fetch_one(&self.pool)
-                .await?;
-        if !unique_index {
-            missing.push("axa_queue_unique".to_string());
-        }
+        check_unique_index(&self.pool).await?;
         if missing.is_empty() {
             Ok(())
         } else {
@@ -2160,26 +2193,20 @@ impl Queue {
         failed.map_or(Ok(queued), Err)
     }
 
-    fn needs_schedule_sync(&self, name: &str) -> bool {
-        let Some(half) = self.options.heartbeat_interval.checked_div(2) else {
-            return true;
-        };
-        let gap = half.min(Duration::from_secs(30));
-        self.synced
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(name)
-            .is_none_or(|last| last.elapsed() >= gap)
-    }
-
-    fn mark_schedule_synced(&self, name: &str) {
-        self.synced
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(name.to_string(), tokio::time::Instant::now());
-    }
-
-    async fn sync_schedule(&self, schedule: &Schedule) -> Result<()> {
+    /// The first successful sync may replace a definition. A running replica
+    /// only refreshes its own definition, even if another has since replaced it.
+    /// Serialize local syncs so two concurrent first ticks cannot both replace it.
+    async fn sync_schedule(&self, schedule: &Schedule, missing: bool) -> Result<bool> {
+        let mut synced = self.synced.lock().await;
+        let last = synced.get(&schedule.name);
+        if !missing
+            && let Some(last) = last
+            && let Some(half) = self.options.heartbeat_interval.checked_div(2)
+            && last.elapsed() < half.min(Duration::from_secs(30))
+        {
+            return Ok(false);
+        }
+        let replace = last.is_none();
         let (first, ended) = match &schedule.times {
             Times::Every(_) => (schedule.first, false),
             Times::Cron(cron, _) => {
@@ -2196,10 +2223,11 @@ impl Queue {
             .bind(schedule.times.interval().map(millis))
             .bind(schedule.times.pattern())
             .bind(ended)
+            .bind(replace)
             .execute(&self.pool)
             .await?;
-        self.mark_schedule_synced(&schedule.name);
-        Ok(())
+        synced.insert(schedule.name.clone(), tokio::time::Instant::now());
+        Ok(true)
     }
 
     /// One schedule's tick, returning whether it queued a job.
@@ -2207,11 +2235,7 @@ impl Queue {
         // Outside the transaction: an upsert locks the row it meets, and replicas
         // would then wait on each other instead of skipping. Sync only on the first
         // tick and periodically thereafter to avoid per-second upsert churn.
-        let mut synced = false;
-        if self.needs_schedule_sync(&schedule.name) {
-            self.sync_schedule(schedule).await?;
-            synced = true;
-        }
+        let synced = self.sync_schedule(schedule, false).await?;
         let mut transaction = self.pool.begin().await?;
         // Another process holding the row is queuing this time already.
         let row = match sqlx::query(SCHEDULE_LOCK)
@@ -2229,7 +2253,7 @@ impl Queue {
                 if exists {
                     return Ok(false);
                 }
-                self.sync_schedule(schedule).await?;
+                self.sync_schedule(schedule, true).await?;
                 transaction = self.pool.begin().await?;
                 let Some(row) = sqlx::query(SCHEDULE_LOCK)
                     .bind(&schedule.name)
@@ -2242,6 +2266,13 @@ impl Queue {
             }
             None => return Ok(false),
         };
+        // The definition can change between syncing and taking the row lock.
+        if row.try_get::<Option<i64>, _>("interval_ms")? != schedule.times.interval().map(millis)
+            || row.try_get::<Option<String>, _>("cron")?.as_deref() != schedule.times.pattern()
+        {
+            transaction.commit().await?;
+            return Ok(false);
+        }
         if !row.try_get::<bool, _>("due")? {
             transaction.commit().await?;
             return Ok(false);
@@ -2600,7 +2631,9 @@ impl Queue {
             Ending::Returned => sqlx::query(RETURN)
                 .bind(claim.id)
                 .bind(claim.attempts)
-                .bind(claim.limit),
+                // The next attempt must still fence this claim. The largest
+                // representable attempt is also the last possible refund (ARI-14).
+                .bind(claim.limit.checked_add(1).unwrap_or(i32::MAX)),
         };
         if query.execute(&self.pool).await?.rows_affected() == 1 {
             return Ok(true);
@@ -2968,6 +3001,10 @@ mod tests {
 
     #[test]
     fn each_retry_waits_twice_as_long_up_to_a_limit() {
+        let short = Duration::from_millis(1);
+        assert_eq!(backoff(short, 18), Some(Duration::from_millis(131_072)));
+        assert_eq!(backoff(short, 23), Some(MAX_BACKOFF));
+        assert_eq!(backoff(Duration::ZERO, i32::MAX), Some(Duration::ZERO));
         let base = Duration::from_secs(30);
         assert_eq!(backoff(base, 1), Some(base));
         assert_eq!(backoff(base, 2), Some(base * 2));

@@ -5,6 +5,16 @@ change carries the spec edit, the code edit, and the test. **Effort** is S, M, o
 dependency** names a crate to raise first (P-6). **Sources** are the studies in
 [`spec/compare/`](spec/compare/index.md) that point to it.
 
+## Audit of 25 December 2026
+
+| Id | Status | Priority | Effort | Work and acceptance criteria |
+|---|---|---|---|---|
+| T-167 | Done, 25 December 2026 (0.31.0) | High | M | **Claims, retries and migrations (A42 to A49).** The idempotency and outbox tests cover delayed claims and the relay keeps reporting in through settlement. The queue tests cover conflicting indexes, mixed schedule versions and shutdown at the attempt limit. All four retry policies reach their duration cap. Outbox setup upgrades the time guards and tenant ordering index. See [Upgrading to 0.31](help/upgrading-to-0.31/index.md). |
+
+T-159 remains open. The coverage tools now exclude Rust standard library sources.
+The 24 December report covers 39,902 of 40,913 repository lines (97.53%).
+Remeasure with the services running before changing the floors.
+
 ## Audit of 22 December 2026
 
 From `docs/audits/2026-12-22.md`, which read the whole workspace at `5d300bc`. Its 16 private
@@ -38,7 +48,7 @@ two-feature consumer compile test remain open waiting for a consumer under P-2).
 
 | Id | Status | Priority | Effort | Work and acceptance criteria |
 |---|---|---|---|---|
-| T-151 | Done, 18 December 2026 (unreleased) | High | S | **Refuse a MySQL unique index of the wrong shape.** `axa-mysql-job-queue` checked only the name `axa_queue_unique` and that it was unique, and setup goes by the name too. A unique index with the job's id added passed both, and one `NewJob::unique` key was then queued twice with no error. **Done:** `check`, `connect`, and `connect_existing` ask for the whole of `name` and `unique_slot`, in either order, and nothing else (MYQ-2). `a_unique_index_of_another_shape_is_refused_at_boot` first shows the duplicate, then the refusal, for four wrong shapes, and that both right ones hold a key to one job; it also passed live against local MySQL 8.4 on 20 December 2026. The index is not remade for the service, because jobs queued twice must be settled first: `Queue::check` says how. Postgres and SQLite name the key's columns in each insert, so a wrong index there should fail the insert; that is from reading the source, and is not tested. |
+| T-151 | Done, 18 December 2026 (unreleased) | High | S | **Refuse a MySQL unique index of the wrong shape.** `axa-mysql-job-queue` checked only the name `axa_queue_unique` and that it was unique, and setup goes by the name too. A unique index with the job's id added passed both, and one `NewJob::unique` key was then queued twice with no error. **Done:** `check`, `connect`, and `connect_existing` ask for the whole of `name` and `unique_slot`, in either order, and nothing else (MYQ-2). `a_unique_index_of_another_shape_is_refused_at_boot` first shows the duplicate, then the refusal, for four wrong shapes, and that both right ones hold a key to one job; it also passed live against local MySQL 8.4 on 20 December 2026. The index is not remade for the service, because jobs queued twice must be settled first: `Queue::check` says how. A43 later showed that a broader Postgres or SQLite index could still match the insert. T-167 covers both engines. |
 | T-152 | Open, needs a decision | Medium | S | **Let a write finish when its client hangs up.** A dropped handler can leave a write done in the database and not in a second system ([tuwunel](spec/compare/tuwunel/index.md#what-axa-could-add)). The outbox and the queue already answer this for work that can be recorded. Decide under P-2 whether to add a helper, or to say so in a guide. |
 | T-153 | Open, needs a decision | Medium | S | **Refuse work when full.** A bounded hand-off to background work, with a standard `503` ([Sentry Relay](spec/compare/sentry-relay/index.md#what-axa-could-add)). `MAX_CONNECTIONS` bounds connections, and nothing bounds the jobs waiting in a queue. Decide under P-2, with a consumer. |
 | T-154 | Done, 24 December 2026 (0.29.0) | Low | S | **Count the TLS group negotiated.** Rule 9 of [the post-quantum study](spec/post-quantum-cryptography/index.md#rules) asks for it as a metric, so that a lost hybrid is seen. **Done:** `axa::tls::install_counting_provider` and `key_exchanges` (SRV-25), for a service that asks for them. sqlx and `axa-postgres-diesel` name their own provider, so their connections are not counted. |

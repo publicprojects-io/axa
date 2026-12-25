@@ -29,6 +29,7 @@ Read these rather than guessing at an API:
 | Everything Axa provides, with examples | [README](https://github.com/publicprojects-io/axa/blob/main/README.md) |
 | Exact behaviour, and the test proving it | [Specification](https://github.com/publicprojects-io/axa/blob/main/spec/index.md) |
 | What changed between versions | [Changelog](https://github.com/publicprojects-io/axa/blob/main/CHANGELOG.md) |
+| Queue and outbox migration for 0.31 | [Upgrading to 0.31](../../help/upgrading-to-0.31/index.md) |
 | Upgrading to 0.30 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.30/index.md) |
 | Upgrading to 0.29 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.29/index.md) |
 | Upgrading from an older version | One guide per version, `help/upgrading-to-0.N/index.md`, in [help](https://github.com/publicprojects-io/axa/tree/main/help) |
@@ -41,7 +42,7 @@ Read these rather than guessing at an API:
 
 ```toml
 [dependencies]
-axa = { version = "0.30", features = ["postgres-sqlx", "queue"] }
+axa = { version = "0.31", features = ["postgres-sqlx", "queue"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
@@ -384,6 +385,9 @@ stops reading a response is dropped after `SEND_STALL_TIMEOUT_SECONDS`, 60 by de
 - Queue arguments are stored in plain text, so never put a secret in them.
 - `Queue::connect` runs DDL at boot. Where a service's role may not, run
   `queue::SETUP_STATEMENTS` in a migration and call `Queue::connect_existing`.
+- From 0.31, check migrated Postgres and SQLite queues for
+  extra unique indexes that retain completed keys. Only a queue's first sync
+  can replace a schedule definition. Stop old versions before changing it.
 - `QueueOptions::workers` is how many jobs a process runs at once. `queue.limit::<_, W>(n)`
   holds one job type below that, per process, not across replicas.
 - A job has **no time limit unless its worker sets `timeout`**. Delay with `perform_in`,
@@ -464,6 +468,8 @@ Get these right, because each fails quietly or later:
 - **A `4xx` or `5xx` frees the key**, and a retry runs again. Any other answer that
   cannot be kept (a stream, an answer over 1 MiB, one a handler compressed) gets the
   retry a `409`, because the write ran. Only a `2xx` or `3xx` is replayed.
+- A lock wait precedes the new lease. On `503 idempotency_unavailable`,
+  retry with the same key, including after a slow claim commit.
 - **A lost run holds its key for the whole `ttl`**, 24 hours by default. A crash, a
   hang-up, a panic, or a timeout may have done the work, so a retry gets a `409`
   `idempotency_in_progress` until then, and never runs the write twice. Its
@@ -515,6 +521,9 @@ every change.
   is being published: try again later. A relay loop of your own calls
   `Outbox::publishing` before each publish, and publishes only on `true`. Prefer an id
   to a snapshot, and never put a secret in a payload.
+- When upgrading from 0.30, rerun the outbox setup statements for the
+  lease and hold guards and the tenant index. The built-in relay reports
+  in throughout settlement. A custom relay must keep doing this itself.
 - `Outbox::connect` runs DDL at boot. Where a service's role may not, run
   `outbox::SETUP_STATEMENTS` in a migration and call `Outbox::connect_existing`, which
   refuses to start without the triggers. `axa_outbox_owed` is derived working state:

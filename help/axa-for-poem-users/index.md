@@ -108,7 +108,7 @@ async fn main() -> Result<(), std::io::Error> {
 }
 ```
 
-In Axa, with `axa = "0.30"`, `serde_json`, and `tokio` with `macros` and
+In Axa, with `axa = "0.31"`, `serde_json`, and `tokio` with `macros` and
 `rt-multi-thread`:
 
 ```rust

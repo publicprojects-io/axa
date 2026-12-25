@@ -5,11 +5,18 @@ This document outlines the planned development path for axa. See
 
 ---
 
-## Current Version: 0.30.0
+## Current Version: 0.31.0
 
 ---
 
 ## Recently Completed
+
+### Version 0.31.0
+- Idempotency leases start after lock waits. The outbox reports in through settlement
+  and uses an expression index to find earlier events for a tenant.
+- Queue workers check active-job indexes and changed schedules, bound shutdown refunds
+  and keep doubling short retry delays to the cap (T-167).
+- [Upgrading to Axa 0.31](help/upgrading-to-0.31/index.md) covers the outbox migration.
 
 ### Version 0.30.0
 - Requests sent at once with one session cookie no longer sign the user out, in

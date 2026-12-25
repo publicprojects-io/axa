@@ -2897,11 +2897,38 @@ async fn a_schedule_that_fails_holds_up_no_other() {
 #[tokio::test]
 #[ignore = "needs AXA_TEST_MYSQL_URL"]
 async fn a_job_claimed_as_the_process_stops_is_given_back() {
-    let first = fresh(quick()).await;
-    let id = first
-        .enqueue("Late", serde_json::Value::Null)
-        .await
-        .unwrap();
+    for limit in [None, Some(i32::MAX - 1_i32), Some(i32::MAX)] {
+        let mut first = fresh(quick()).await;
+        let job = NewJob::new("Late", serde_json::Value::Null).max_attempts(limit);
+        let id = first.enqueue_job(&job).await.unwrap();
+        let returned = give_back_at_shutdown(&first, id).await;
+        assert_eq!(
+            returned,
+            (
+                1_i32,
+                Some(if limit.is_none() {
+                    quick().max_attempts + 1_i32
+                } else {
+                    i32::MAX
+                })
+            )
+        );
+        if limit.is_some() {
+            assert_eq!(
+                give_back_at_shutdown(&first, id).await,
+                (2_i32, Some(i32::MAX))
+            );
+        }
+        first.handle("Late", |_| async { Ok::<(), String>(()) });
+        assert!(first.run_one().await.unwrap());
+        assert_eq!(
+            first.job(id).await.unwrap().unwrap().state,
+            JobState::Completed
+        );
+    }
+}
+
+async fn give_back_at_shutdown(first: &Queue, id: Uuid) -> (i32, Option<i32>) {
     let pool = sqlx::mysql::MySqlPoolOptions::new()
         .max_connections(4)
         .connect(&uri())
@@ -2930,13 +2957,14 @@ async fn a_job_claimed_as_the_process_stops_is_given_back() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     stop.send(true).unwrap();
     drop(held);
-    run.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap()
+        .unwrap();
     let job = first.job(id).await.unwrap().unwrap();
     assert_eq!(ran.load(Ordering::SeqCst), 0);
     assert_eq!(job.state, JobState::Queued);
-    // It was claimed, and keeps every try it had.
-    assert_eq!(job.attempts, 1_i32);
-    assert_eq!(job.max_attempts, Some(quick().max_attempts + 1_i32));
+    (job.attempts, job.max_attempts)
 }
 
 #[tokio::test]
@@ -3161,4 +3189,39 @@ async fn a_retry_that_loses_its_key_to_a_job_being_queued_leaves_the_transaction
         7,
         "the caller's own change was lost"
     );
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn an_old_ticker_cannot_advance_or_restore_a_replaced_schedule() {
+    let mut old = fresh(QueueOptions {
+        heartbeat_interval: Duration::from_millis(200),
+        ..quick()
+    })
+    .await;
+    every(&mut old, "change", Duration::from_secs(300));
+    old.tick_schedules().await.unwrap();
+    sqlx::query("UPDATE axa_queue SET status = 'completed'")
+        .execute(old.pool())
+        .await
+        .unwrap();
+    let mut new = replica(quick()).await;
+    every(&mut new, "change", Duration::from_hours(1));
+    new.tick_schedules().await.unwrap();
+    set_due(old.pool(), "change", 1).await;
+    assert_eq!(old.tick_schedules().await.unwrap(), 0);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(old.tick_schedules().await.unwrap(), 0);
+    assert_eq!(
+        new.schedules().await.unwrap()[0].interval,
+        Some(Duration::from_hours(1))
+    );
+    assert_eq!(new.tick_schedules().await.unwrap(), 1);
+    let mut changed = replica(quick()).await;
+    cron(&mut changed, "change", "0 2 * * *");
+    changed.tick_schedules().await.unwrap();
+    set_due(old.pool(), "change", 1).await;
+    let before = changed.schedules().await.unwrap()[0].due_at;
+    new.tick_schedules().await.unwrap();
+    assert_eq!(changed.schedules().await.unwrap()[0].due_at, before);
 }

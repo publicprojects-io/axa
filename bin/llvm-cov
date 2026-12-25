@@ -2,12 +2,12 @@
 # Test coverage with cargo-llvm-cov (`cargo install cargo-llvm-cov`): `make coverage`.
 #
 # Runs two sections and merges what they cover into one report across all 40 workspace
-# packages in docs/coverage (html/, llvm-cov.json, lcov.info), and prints the summary.
+# packages in docs/coverage (html/, llvm-cov.json, run.txt, lcov.info), and prints the summary.
 # Extra arguments (or arguments after `--`) go to the tests, so with AXA_TEST_DB_URL and
-# the others set, `bin/llvm-cov --ignored` adds the database tests, as CI runs them.
+# the others set, `bin/llvm-cov --include-ignored --test-threads=1` adds the database tests.
 # Options / environment variables:
 #   --summary-only / SUMMARY_ONLY=1              skip writing HTML/lcov/json files (CI)
-#   --json-only / JSON_ONLY=1                    write only docs/coverage/llvm-cov.json
+#   --json-only / JSON_ONLY=1                    write the compact JSON and run details
 #   --fail-under N / FAIL_UNDER=N                minimum line percentage for `-p axa`
 #   --workspace-fail-under N / WORKSPACE_FAIL_UNDER=N
 #                                                minimum line percentage across workspace
@@ -54,11 +54,7 @@ while [ "$#" -gt 0 ]; do
 done
 out="docs/coverage"
 # Test helpers and generated code, not the library under test.
-ignore='(\.cargo/registry/|/rustc/|crates/[^/]+/tests/|(^|/)tests/|(^|/)examples/|(^|/)templates/)'
-# The two shutdown tests start their own binary again as a server and wait for it to say
-# it is ready, which the instrumented binary does not in time. `cargo test` runs them.
-skip="lets_a_request_in_flight_finish_and_exits_cleanly"
-
+ignore='(\.cargo/registry/|/rustc/|/rustlib/src/rust/|crates/[^/]+/tests/|(^|/)tests/|(^|/)examples/|(^|/)templates/)'
 # Build the full list of workspace `-p <pkg>` flags because `cargo llvm-cov report`
 # defaults to `-p axa` alone when no package flags are passed.
 ws_pkgs="-p axa"
@@ -72,12 +68,23 @@ for manifest in crates/*/Cargo.toml; do
 done
 set -f
 
+# Capture the source state before writing any tracked reports. Record the
+# suites and service names only, since URLs can contain credentials.
+revision=$(git describe --always --dirty --abbrev=40 2>/dev/null || echo unknown)
+selection=regular
+for argument in "$@"; do
+  case "$argument" in
+    --include-ignored) selection="regular and ignored" ;;
+    --ignored) selection="ignored only" ;;
+  esac
+done
+
 cargo llvm-cov clean --workspace
 # 1. Every package and feature.
-cargo llvm-cov --no-report --workspace --all-features --no-fail-fast -- --skip "$skip" "$@"
+cargo llvm-cov --no-report --workspace --all-features --no-fail-fast -- "$@"
 # 2. `axa` with no database feature, for the tests that need `AppContext::db` to be `()`,
 # such as the health routes', which every all-features build leaves out.
-cargo llvm-cov --no-report -p axa --no-fail-fast -- --skip "$skip" "$@"
+cargo llvm-cov --no-report -p axa --no-fail-fast -- "$@"
 
 if [ "${SUMMARY_ONLY:-0}" != 1 ]; then
   if [ "${JSON_ONLY:-0}" = 1 ]; then
@@ -94,6 +101,15 @@ if [ "${SUMMARY_ONLY:-0}" != 1 ]; then
     # shellcheck disable=SC2086
     cargo llvm-cov report $ws_pkgs --ignore-filename-regex "$ignore" --lcov --output-path "$out/lcov.info"
   fi
+  {
+    printf 'Source %s\n' "$revision"
+    rustc --version
+    cargo llvm-cov --version
+    printf 'Suites: workspace with all features, then axa with defaults (%s)\n' "$selection"
+    printf 'Service URLs supplied:%s%s%s%s%s\n' "${AXA_TEST_DB_URL:+ postgres}" \
+      "${AXA_TEST_MYSQL_URL:+ mysql}" "${AXA_TEST_MSSQL_URL:+ sqlserver}" \
+      "${AXA_TEST_REDIS_URL:+ redis}" "${AXA_TEST_S3_URL:+ s3}"
+  } > "$out/run.txt"
 fi
 
 echo "=== axa crate coverage ==="

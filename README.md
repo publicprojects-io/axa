@@ -17,7 +17,7 @@ Add it from crates.io:
 
 ```toml
 [dependencies]
-axa = "0.30"
+axa = "0.31"
 ```
 
 ### Always included
@@ -874,7 +874,10 @@ how to move a service across.
 - [axa for Poem users](help/axa-for-poem-users/index.md)
 - [axa for Topcoat users](help/axa-for-topcoat-users/index.md)
 
-## Relationship to Loco
+## Upgrading Axa
+
+Before upgrading the queues and outbox from 0.30, read
+[Upgrading to Axa 0.31](help/upgrading-to-0.31/index.md).
 
 To upgrade from 0.29, read [Upgrading to Axa 0.30](help/upgrading-to-0.30/index.md),
 from 0.28, [Upgrading to Axa 0.29](help/upgrading-to-0.29/index.md),
@@ -895,6 +898,8 @@ from 0.16, [Upgrading to Axa 0.17](help/upgrading-to-0.17/index.md), from 0.15, 
 [Upgrading to Axa 0.12](help/upgrading-to-0.12/index.md), from 0.10,
 [Upgrading to Axa 0.11](help/upgrading-to-0.11/index.md), and
 from earlier versions, [Upgrading to Axa 0.3](help/upgrading-to-0.3/index.md).
+
+## Relationship to Loco
 
 To move a project across, follow
 [Converting a project from Loco to Axa](help/from-loco-into-axa/index.md), and

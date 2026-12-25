@@ -175,7 +175,9 @@ fn config() -> Server {
 
 /// Takes a while, and says when it has started.
 async fn slow() -> &'static str {
-    println!("{IN_HANDLER}");
+    // With one test thread libtest prints "test ... " without a newline.
+    // Keep the signal to the parent on a line of its own in either mode.
+    println!("\n{IN_HANDLER}");
     tokio::time::sleep(WORK).await;
     "finished"
 }

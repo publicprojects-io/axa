@@ -3,7 +3,6 @@
 use std::{
     fmt,
     future::Future,
-    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicI64, Ordering},
@@ -60,8 +59,10 @@ const PROBES: [&str; 5] = [
 const MISSING_TRIGGERS: &str = "SELECT want.name
     FROM unnest($1::text[], $2::text[], $3::bool[]) AS want(tbl, name, always)
     WHERE NOT EXISTS (
-        SELECT 1 FROM pg_trigger t
+        SELECT 1 FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid
         WHERE t.tgrelid = to_regclass(want.tbl) AND t.tgname = want.name
+          AND (want.name <> 'axa_outbox_leases_guard' OR p.prosrc LIKE '%clock_timestamp()%')
+          AND (want.name <> 'axa_outbox_owed_guard' OR p.prosrc LIKE '%24 hours%')
           AND (t.tgenabled::text = 'A' OR (NOT want.always AND t.tgenabled::text = 'O'))
     )";
 const MISSING_INDEXES: &str =
@@ -88,7 +89,7 @@ const CANDIDATES: &str = "SELECT o.event_id, o.id, o.charges, e.topic, e.kind, e
       AND (o.topic = ANY($2) OR NOT EXISTS (
           SELECT 1 FROM axa_outbox_owed earlier
           WHERE earlier.topic = o.topic AND earlier.key = o.key
-            AND earlier.tenant IS NOT DISTINCT FROM o.tenant
+            AND coalesce(earlier.tenant, '') = coalesce(o.tenant, '')
             AND earlier.id < o.id AND earlier.state <> 'failed'
       ))
     ORDER BY o.id
@@ -98,7 +99,8 @@ const CLAIMED: &str = "INSERT INTO axa_outbox_attempts (event_id, outcome, relay
     SELECT event_id, 'claimed', $2, $3
     FROM unnest($1::uuid[]) WITH ORDINALITY AS taken(event_id, place)
     ORDER BY place";
-const LEASE: &str = "INSERT INTO axa_outbox_leases (claim, relay) VALUES ($1, $2)";
+const LEASE: &str =
+    "INSERT INTO axa_outbox_leases (claim, relay, heard_at) VALUES ($1, $2, clock_timestamp())";
 /// An outcome reached in the claim itself, on a row the claim has locked.
 const DECIDED: &str = "INSERT INTO axa_outbox_attempts (event_id, outcome, relay, claim, reason)
     VALUES ($1, $2, $3, $4, $5)
@@ -163,7 +165,8 @@ const RETURNED: &str = "WITH given AS (
     INSERT INTO axa_outbox_attempts (event_id, outcome, relay, claim, reason, retry_at)
     SELECT event_id, 'returned', $3, claim, $4, now() + make_interval(secs => $5)
     FROM current";
-const HEARTBEAT: &str = "UPDATE axa_outbox_leases SET heard_at = now() WHERE claim = ANY($1)";
+const HEARTBEAT: &str =
+    "UPDATE axa_outbox_leases SET heard_at = clock_timestamp() WHERE claim = ANY($1)";
 const END_LEASE: &str = "DELETE FROM axa_outbox_leases WHERE claim = $1";
 /// Ends every claim not heard from: `lost` with attempts left, and `abandoned` without.
 const STALE: &str = "SELECT o.event_id, o.id FROM axa_outbox_owed o
@@ -207,16 +210,23 @@ const STATS: &str = "SELECT
          WHERE a.outcome = 'refused' AND a.at > now() - interval '1 hour') AS refused
     FROM axa_outbox_owed o JOIN axa_outbox_events e ON e.event_id = o.event_id";
 
-/// The most a backoff doubles: 16 doublings.
-const MAX_DOUBLING_FACTOR: u32 = 1 << 16;
-
 /// How long to wait before the try after `attempts`, doubling each time up to `limit`.
 /// `None` for fewer than one attempt, which is invalid.
 pub(crate) fn backoff(base: Duration, attempts: i32, limit: Duration) -> Option<Duration> {
-    let doublings = u32::try_from(attempts.checked_sub(1)?).ok()?.min(16);
-    let factor = 1_u32.checked_shl(doublings).unwrap_or(MAX_DOUBLING_FACTOR);
-    // ARI-2: a wait that does not fit is the cap.
-    Some(base.checked_mul(factor).unwrap_or(limit).min(limit))
+    let doublings = u32::try_from(attempts.checked_sub(1)?).ok()?;
+    if base.is_zero() {
+        return Some(Duration::ZERO);
+    }
+    // Even one nanosecond reaches an hour in 42 steps. Stop at the duration
+    // limit rather than an arbitrary number of doublings (ARI-2).
+    let mut wait = base.min(limit);
+    for _ in 0..doublings {
+        if wait == limit {
+            break;
+        }
+        wait = wait.checked_mul(2).unwrap_or(limit).min(limit);
+    }
+    Some(wait)
 }
 
 /// One more pause: the count goes up, and the wait is `base` doubled for it, up to
@@ -226,14 +236,14 @@ fn pause(base: Duration, pauses: &mut i32) -> Option<Duration> {
     backoff(base, *pauses, MAX_PAUSE)
 }
 
-/// The instant of a relay's first heartbeat, `every` from `now`. `None` when that does
-/// not fit an `Instant`, which cannot be waited for (ARI-6).
 /// Whether a relay should stop: it was told to, or no sender is left to tell it (OBX-17).
 /// With no sender, nothing could ever stop it, so it stops rather than relay on alone.
 fn stopping(shutdown: &watch::Receiver<bool>) -> bool {
     *shutdown.borrow() || shutdown.has_changed().is_err()
 }
 
+/// The instant of a relay's first heartbeat, `every` from `now`. `None` when that does
+/// not fit an `Instant`, which cannot be waited for (ARI-6).
 fn first_beat(now: Instant, every: Duration) -> Option<Instant> {
     now.checked_add(every)
 }
@@ -347,8 +357,8 @@ impl Outbox {
     /// # Errors
     ///
     /// Fails on options that cannot work, when the database cannot be reached, or when
-    /// a table, an index, or a trigger is missing or turned off, so a service finds
-    /// out at boot. There is no way to run without the triggers.
+    /// a table, index or trigger is missing, a trigger is disabled, or the time
+    /// guards need updating. Run [`SETUP_STATEMENTS`] before upgrading the relay.
     pub async fn connect_existing(uri: &str, options: OutboxOptions) -> Result<Self, sqlx::Error> {
         let outbox = Self::open(uri, options).await?;
         outbox.check_schema().await?;
@@ -409,7 +419,7 @@ impl Outbox {
         } else {
             Err(sqlx::Error::Configuration(
                 format!(
-                    "the outbox is missing, or has turned off, {}: run SETUP_STATEMENTS",
+                    "missing, disabled or outdated outbox objects {}: run SETUP_STATEMENTS",
                     missing.join(", ")
                 )
                 .into(),
@@ -475,7 +485,6 @@ impl Outbox {
         const MAX_UNOPENED_PAGES: usize = 8;
         self.recover_with(record).await?;
         let claim = Uuid::new_v4();
-        let started = tokio::time::Instant::now();
         let mut transaction = self.pool.begin().await?;
         let mut taken = Taken::default();
         let mut after_id = self.scan_from.load(Ordering::Relaxed);
@@ -522,29 +531,22 @@ impl Outbox {
         }
         if !taken.batch.is_empty() {
             let event_ids: Vec<Uuid> = taken.batch.iter().map(|event| event.event_id).collect();
-            sqlx::query(LEASE)
-                .bind(claim)
-                .bind(self.relay)
-                .execute(&mut *transaction)
-                .await?;
             sqlx::query(CLAIMED)
                 .bind(event_ids)
                 .bind(self.relay)
                 .bind(claim)
                 .execute(&mut *transaction)
                 .await?;
+            // Date the lease after decisions and attempts, while the batch is
+            // still invisible. A post-commit refresh races another relay.
+            sqlx::query(LEASE)
+                .bind(claim)
+                .bind(self.relay)
+                .execute(&mut *transaction)
+                .await?;
         }
         transaction.commit().await?;
         self.scan_from.store(resume, Ordering::Relaxed);
-        // The lease is dated from when the claim's transaction began, so after slow
-        // decisions it says so again, or the claim could be taken for a dead relay's. The
-        // claim is made by now, so a failure here must not lose the batch.
-        if !taken.batch.is_empty()
-            && started.elapsed() >= self.options.heartbeat_interval
-            && let Err(error) = self.heartbeat(&taken.batch).await
-        {
-            tracing::warn!(%error, "could not report in for a claim just made");
-        }
         Ok(taken)
     }
 
@@ -1204,6 +1206,36 @@ impl Outbox {
         };
         let mut beat = tokio::time::interval_at(first, every);
         beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let work = self.publish_batch(&batch, publish, record, shutdown);
+        let round = with_heartbeat(work, beat, || async {
+            if let Err(error) = sqlx::query(HEARTBEAT)
+                .bind(vec![claim])
+                .execute(&self.heartbeat_pool)
+                .await
+            {
+                tracing::warn!(%error, "outbox heartbeat failed");
+            }
+        })
+        .await?;
+        sqlx::query(END_LEASE)
+            .bind(claim)
+            .execute(&self.pool)
+            .await?;
+        Ok(round)
+    }
+
+    async fn publish_batch<P, F, R>(
+        &self,
+        batch: &[Claimed],
+        publish: &Arc<P>,
+        record: &R,
+        shutdown: &watch::Receiver<bool>,
+    ) -> Result<Round, sqlx::Error>
+    where
+        P: Fn(Claimed) -> F + Send + Sync + 'static,
+        F: Future<Output = Result<(), Failure>> + Send + 'static,
+        R: AsyncFn(&Attempt, &mut PgConnection) -> Result<(), sqlx::Error>,
+    {
         let mut round = Round::Worked;
         for (place, event) in batch.iter().enumerate() {
             let Some(held) = batch.get(place..) else {
@@ -1237,7 +1269,7 @@ impl Outbox {
             let publish = Arc::clone(publish);
             let event_for_work = event.clone();
             let work = async move { publish(event_for_work).await };
-            let outcome = match self.attend(work, claim, &mut beat).await {
+            let outcome = match attend(work, self.options.publish_timeout).await {
                 Published::Sent => self.settle(record, event, None).await,
                 Published::Failed(Failure::Rejected(reason)) => {
                     self.settle(record, event, Some(&reason)).await
@@ -1266,10 +1298,6 @@ impl Outbox {
                 break;
             }
         }
-        sqlx::query(END_LEASE)
-            .bind(claim)
-            .execute(&self.pool)
-            .await?;
         Ok(round)
     }
 
@@ -1345,33 +1373,9 @@ impl Outbox {
             .await?;
         transaction.commit().await
     }
-
-    /// Run one publish to its end in its own task, keeping the claim alive meanwhile,
-    /// so that a panic or a hang stops only the publish.
-    async fn attend<F>(&self, work: F, claim: Uuid, beat: &mut Interval) -> Published
-    where
-        F: Future<Output = Result<(), Failure>> + Send + 'static,
-    {
-        let heartbeat_pool = &self.heartbeat_pool;
-        attend_with(
-            work,
-            self.options.publish_timeout,
-            beat,
-            move || async move {
-                if let Err(error) = sqlx::query(HEARTBEAT)
-                    .bind(vec![claim])
-                    .execute(heartbeat_pool)
-                    .await
-                {
-                    tracing::warn!(%error, "outbox heartbeat failed");
-                }
-            },
-        )
-        .await
-    }
 }
 
-/// Aborts the spawned publisher task if [`attend_with`] returns early or is dropped.
+/// Aborts the spawned publisher task if [`attend`] returns early or is dropped.
 struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
 
 impl<T> Drop for AbortOnDrop<T> {
@@ -1380,50 +1384,41 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
-async fn poll_in_flight<F: Future<Output = ()>>(fut: &mut Option<Pin<Box<F>>>) {
-    match fut {
-        Some(in_flight) => in_flight.as_mut().await,
-        None => std::future::pending().await,
+/// A single heartbeat future lives across the whole batch, including the
+/// publishing mark, audit callback, settlement and any hand-back. Dropping
+/// the batch cancels it, and a stalled heartbeat never delays the work.
+async fn with_heartbeat<F, B, BeatFut>(work: F, mut beat: Interval, mut send: B) -> F::Output
+where
+    F: Future,
+    B: FnMut() -> BeatFut,
+    BeatFut: Future<Output = ()>,
+{
+    let report = async {
+        loop {
+            beat.tick().await;
+            send().await;
+        }
+    };
+    tokio::select! {
+        result = work => result,
+        never = report => never,
     }
 }
 
-/// Run `work` under `publish_timeout`, polling at most one `send_beat` future alongside
-/// the deadline and work so a stalled database heartbeat never blocks timeout or shutdown.
-async fn attend_with<F, B, BeatFut>(
-    work: F,
-    publish_timeout: Duration,
-    beat: &mut Interval,
-    mut send_beat: B,
-) -> Published
+/// Run the publisher in its own task to contain a panic or timeout.
+async fn attend<F>(work: F, publish_timeout: Duration) -> Published
 where
     F: Future<Output = Result<(), Failure>> + Send + 'static,
-    B: FnMut() -> BeatFut,
-    BeatFut: Future<Output = ()> + Send,
 {
     let mut job = AbortOnDrop(tokio::spawn(work));
-    let limit = tokio::time::sleep(publish_timeout);
-    tokio::pin!(limit);
-    let mut beating: Option<Pin<Box<BeatFut>>> = None;
-    loop {
-        tokio::select! {
-            biased;
-            () = &mut limit => {
-                return Published::TimedOut;
-            }
-            finished = &mut job.0 => {
-                return match finished {
-                    Ok(Ok(())) => Published::Sent,
-                    Ok(Err(failure)) => Published::Failed(failure),
-                    Err(_) => Published::Failed(Failure::rejected("publisher_panicked")),
-                };
-            }
-            () = poll_in_flight(&mut beating), if beating.is_some() => {
-                beating = None;
-            }
-            _ = beat.tick(), if beating.is_none() => {
-                beating = Some(Box::pin(send_beat()));
-            }
-        }
+    tokio::select! {
+        biased;
+        () = tokio::time::sleep(publish_timeout) => Published::TimedOut,
+        finished = &mut job.0 => match finished {
+            Ok(Ok(())) => Published::Sent,
+            Ok(Err(failure)) => Published::Failed(failure),
+            Err(_) => Published::Failed(Failure::rejected("publisher_panicked")),
+        },
     }
 }
 
@@ -1448,6 +1443,16 @@ mod tests {
 
     #[test]
     fn each_retry_waits_twice_as_long_up_to_a_limit() {
+        let short = Duration::from_millis(1);
+        assert_eq!(
+            backoff(short, 18, MAX_BACKOFF),
+            Some(Duration::from_millis(131_072))
+        );
+        assert_eq!(backoff(short, 23, MAX_BACKOFF), Some(MAX_BACKOFF));
+        assert_eq!(
+            backoff(Duration::ZERO, i32::MAX, MAX_BACKOFF),
+            Some(Duration::ZERO)
+        );
         let base = Duration::from_secs(5);
         assert_eq!(backoff(base, 1, MAX_BACKOFF), Some(base));
         assert_eq!(backoff(base, 2, MAX_BACKOFF), Some(base * 2));
@@ -1501,8 +1506,7 @@ mod tests {
 
     #[tokio::test]
     async fn sync_publisher_panic_inside_work_is_caught_by_attend() {
-        let mut beat = tokio::time::interval(Duration::from_secs(60));
-        let outcome = attend_with(
+        let outcome = attend(
             async {
                 fn panics() -> std::future::Ready<Result<(), Failure>> {
                     panic!("sync publisher panic")
@@ -1510,8 +1514,6 @@ mod tests {
                 panics().await
             },
             Duration::from_secs(5),
-            &mut beat,
-            || async {},
         )
         .await;
         assert!(matches!(
@@ -1528,17 +1530,19 @@ mod tests {
                 self.0.store(true, Ordering::SeqCst);
             }
         }
-        let mut beat = tokio::time::interval(Duration::from_millis(5));
+        let beat = tokio::time::interval(Duration::from_millis(5));
         let started = Instant::now();
         let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let aborted_guard = aborted.clone();
-        let outcome = attend_with(
-            async move {
-                let _guard = Guard(aborted_guard);
-                std::future::pending::<Result<(), Failure>>().await
-            },
-            Duration::from_millis(40),
-            &mut beat,
+        let outcome = with_heartbeat(
+            attend(
+                async move {
+                    let _guard = Guard(aborted_guard);
+                    std::future::pending::<Result<(), Failure>>().await
+                },
+                Duration::from_millis(40),
+            ),
+            beat,
             std::future::pending::<()>,
         )
         .await;

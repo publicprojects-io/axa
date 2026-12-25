@@ -153,8 +153,13 @@ reach a copy, so check both ways, including `axa-paseto-auth`, which shares its 
 
 ## Make targets, workspace and roadmap
 
+For a coverage run with all the test services available, use
+`bin/llvm-cov --json-only --include-ignored --test-threads=1`. The compact
+report includes `docs/coverage/run.txt` with the source revision, toolchain,
+test selection and configured services. Compare runs with the same suites.
+
 The repository is a Cargo workspace (`members = ["crates/*"]`, 39 `axa-*` crates plus the
-root `axa` crate; current version 0.30.0). `make check` runs fmt, lint, test and doc;
+root `axa` crate; current version 0.31.0). `make check` runs fmt, lint, test and doc;
 `make test-fast` uses nextest; `make test-ignored` (via [`bin/test-ignored`](../../bin/test-ignored),
 taking `SUITE=<name>`) and `make test-databases` run the `#[ignore]` suites against
 podman-composed services (`podman-compose.yml`, never Docker Desktop); `make semver` (via

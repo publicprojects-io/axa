@@ -2795,11 +2795,38 @@ async fn a_schedule_that_fails_holds_up_no_other() {
 
 #[tokio::test]
 async fn a_job_claimed_as_the_process_stops_is_given_back() {
-    let first = fresh(quick()).await;
-    let id = first
-        .enqueue("Late", serde_json::Value::Null)
-        .await
-        .unwrap();
+    for limit in [None, Some(i32::MAX - 1_i32), Some(i32::MAX)] {
+        let mut first = fresh(quick()).await;
+        let job = NewJob::new("Late", serde_json::Value::Null).max_attempts(limit);
+        let id = first.enqueue_job(&job).await.unwrap();
+        let returned = give_back_at_shutdown(&first, id).await;
+        assert_eq!(
+            returned,
+            (
+                1_i32,
+                Some(if limit.is_none() {
+                    quick().max_attempts + 1_i32
+                } else {
+                    i32::MAX
+                })
+            )
+        );
+        if limit.is_some() {
+            assert_eq!(
+                give_back_at_shutdown(&first, id).await,
+                (2_i32, Some(i32::MAX))
+            );
+        }
+        first.handle("Late", |_| async { Ok::<(), String>(()) });
+        assert!(first.run_one().await.unwrap());
+        assert_eq!(
+            first.job(id).await.unwrap().unwrap().state,
+            JobState::Completed
+        );
+    }
+}
+
+async fn give_back_at_shutdown(first: &Queue, id: Uuid) -> (i32, Option<i32>) {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(4)
         .connect(&uri())
@@ -2828,13 +2855,14 @@ async fn a_job_claimed_as_the_process_stops_is_given_back() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     stop.send(true).unwrap();
     drop(held);
-    run.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .unwrap()
+        .unwrap();
     let job = first.job(id).await.unwrap().unwrap();
     assert_eq!(ran.load(Ordering::SeqCst), 0);
     assert_eq!(job.state, JobState::Queued);
-    // It was claimed, and keeps every try it had.
-    assert_eq!(job.attempts, 1_i32);
-    assert_eq!(job.max_attempts, Some(quick().max_attempts + 1_i32));
+    (job.attempts, job.max_attempts)
 }
 
 /// Take one of the queue's tables away from under it, or put it back.
@@ -2917,4 +2945,94 @@ async fn a_run_whose_pool_is_closed_ends_with_the_error() {
     );
     let again = replica(quick()).await;
     assert_eq!(state(&again, id).await, JobState::Running);
+}
+
+#[tokio::test]
+async fn a_broader_index_cannot_hide_a_new_job() {
+    let queue = fresh(quick()).await;
+    // A different expression cannot satisfy the conflict target.
+    sqlx::query("CREATE UNIQUE INDEX by_job ON axa_queue (name, hex(id), unique_key)")
+        .execute(queue.pool())
+        .await
+        .unwrap();
+    queue.check().await.unwrap();
+    let job = NewJob::new("Sync", serde_json::Value::Null).unique("sync");
+    let scoped = NewJob::new("Sync", serde_json::Value::Null)
+        .unique("sync")
+        .tenant("north");
+    for job in [&job, &scoped] {
+        queue.enqueue_job(job).await.unwrap();
+    }
+    sqlx::query("UPDATE axa_queue SET status = 'completed'")
+        .execute(queue.pool())
+        .await
+        .unwrap();
+    for (create, drop_index) in [
+        (
+            "CREATE UNIQUE INDEX extra_unique ON axa_queue (name, coalesce(tenant, ''), unique_key)",
+            "DROP INDEX extra_unique",
+        ),
+        (
+            "CREATE UNIQUE INDEX axa_queue_unique ON axa_queue (name, coalesce(tenant, ''), unique_key)",
+            "DROP INDEX axa_queue_unique",
+        ),
+    ] {
+        let mut migration = queue.pool().begin().await.unwrap();
+        if drop_index == "DROP INDEX axa_queue_unique" {
+            sqlx::query(drop_index)
+                .execute(&mut *migration)
+                .await
+                .unwrap();
+        }
+        sqlx::query(create).execute(&mut *migration).await.unwrap();
+        migration.commit().await.unwrap();
+        let rejected = queue.check().await.is_err()
+            && Queue::connect_existing(&uri(), quick()).await.is_err()
+            && Queue::connect(&uri(), quick()).await.is_err();
+        let blocked =
+            queue.enqueue_job(&job).await.is_err() && queue.enqueue_job(&scoped).await.is_err();
+        sqlx::query(drop_index).execute(queue.pool()).await.unwrap();
+        Queue::connect(&uri(), quick()).await.unwrap();
+        assert!(
+            rejected && blocked,
+            "index {create} accepted at boot or enqueue"
+        );
+    }
+    queue.enqueue_job(&job).await.unwrap();
+    queue.enqueue_job(&scoped).await.unwrap();
+    assert_eq!(jobs_named(queue.pool(), "Sync").await, 4);
+}
+
+#[tokio::test]
+async fn an_old_ticker_cannot_advance_or_restore_a_replaced_schedule() {
+    let mut old = fresh(QueueOptions {
+        heartbeat_interval: Duration::from_millis(200),
+        ..quick()
+    })
+    .await;
+    every(&mut old, "change", Duration::from_secs(300));
+    old.tick_schedules().await.unwrap();
+    sqlx::query("UPDATE axa_queue SET status = 'completed'")
+        .execute(old.pool())
+        .await
+        .unwrap();
+    let mut new = replica(quick()).await;
+    every(&mut new, "change", Duration::from_hours(1));
+    new.tick_schedules().await.unwrap();
+    set_due(old.pool(), "change", 1).await;
+    assert_eq!(old.tick_schedules().await.unwrap(), 0);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(old.tick_schedules().await.unwrap(), 0);
+    assert_eq!(
+        new.schedules().await.unwrap()[0].interval,
+        Some(Duration::from_hours(1))
+    );
+    assert_eq!(new.tick_schedules().await.unwrap(), 1);
+    let mut changed = replica(quick()).await;
+    cron(&mut changed, "change", "0 2 * * *");
+    changed.tick_schedules().await.unwrap();
+    set_due(old.pool(), "change", 1).await;
+    let before = changed.schedules().await.unwrap()[0].due_at;
+    new.tick_schedules().await.unwrap();
+    assert_eq!(changed.schedules().await.unwrap()[0].due_at, before);
 }

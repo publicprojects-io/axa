@@ -1,6 +1,6 @@
 {
   "name": "axa",
-  "version": "0.30.0",
+  "version": "0.31.0",
   "description": "Accessories library for Axum websites, databases, microservices, and more.",
   "repository": "https://github.com/publicprojects-io/axa/",
   "license": "MIT OR Apache-2.0 OR BSD-3-Clause OR GPL-2.0-only OR GPL-3.0-only OR OGL-UK-3.0 OR CC-BY-SA-4.0",
@@ -70,6 +70,7 @@
       "help/upgrading-to-0.17/index.md",
       "help/upgrading-to-0.18/index.md",
       "help/upgrading-to-0.19/index.md",
+      "help/upgrading-to-0.31/index.md",
       "help/upgrading-to-0.30/index.md",
       "help/upgrading-to-0.29/index.md",
       "help/upgrading-to-0.28/index.md",
@@ -429,28 +430,28 @@
     },
     {
       "name": "axa-transactional-outbox",
-      "version": "0.5.5",
+      "version": "0.6.0",
       "description": "A transactional outbox and relay on Postgres for Axum services, that keeps a record of what it delivered and refused.",
       "feature": "outbox",
       "readme": "crates/axa-transactional-outbox/README.md"
     },
     {
       "name": "axa-postgres-job-queue",
-      "version": "0.8.0",
+      "version": "0.8.1",
       "description": "A Postgres job queue, worker pool, and recurring schedules for Axum services.",
       "feature": "queue",
       "readme": "crates/axa-postgres-job-queue/README.md"
     },
     {
       "name": "axa-mysql-job-queue",
-      "version": "0.6.3",
+      "version": "0.6.4",
       "description": "A MySQL job queue, worker pool, and recurring schedules for Axum services.",
       "feature": null,
       "readme": "crates/axa-mysql-job-queue/README.md"
     },
     {
       "name": "axa-sqlite-job-queue",
-      "version": "0.4.1",
+      "version": "0.4.2",
       "description": "A SQLite job queue, worker pool, and recurring schedules for Axum services.",
       "feature": null,
       "readme": "crates/axa-sqlite-job-queue/README.md"
@@ -548,7 +549,7 @@
     },
     {
       "name": "axa-test",
-      "version": "0.21.0",
+      "version": "0.22.0",
       "description": "Request-level test helpers for Axa services, built on axum-test, with boots from given settings, one test in a process of its own, captured logs, the memory mailer's outbox behind its `mail` feature, and a Postgres database per test behind its `postgres-sqlx` feature.",
       "feature": null,
       "readme": "crates/axa-test/README.md"
@@ -576,7 +577,7 @@
     },
     {
       "name": "axa-idempotency-key",
-      "version": "0.3.4",
+      "version": "0.3.5",
       "description": "Idempotency-Key handling over Postgres for Axum services.",
       "feature": "idempotency",
       "readme": "crates/axa-idempotency-key/README.md"

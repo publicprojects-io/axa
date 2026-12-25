@@ -3943,3 +3943,155 @@ async fn a_claim_after_slow_decisions_is_dated_from_when_it_was_made() {
     .unwrap();
     assert!(fresh, "the lease is as old as the claim's first statement");
 }
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn the_first_visible_lease_includes_time_spent_deciding() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    add(&pool, "slow").await;
+    // Observe the insert itself, before a post-commit heartbeat can hide a stale lease.
+    sqlx::query(
+        "ALTER TABLE axa_outbox_leases ADD CONSTRAINT fresh_lease
+                 CHECK (heard_at > transaction_timestamp() + interval '100 milliseconds')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let slow = async |_: &Claimed, connection: &mut PgConnection| {
+        sqlx::query("SELECT pg_sleep(0.2)")
+            .execute(connection)
+            .await?;
+        Ok(Decision::Deliver)
+    };
+    assert_eq!(outbox.claim(slow, record::nothing).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_batch_reports_in_while_recording_an_outcome() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(OutboxOptions {
+        heartbeat_interval: Duration::from_millis(30),
+        ..quick()
+    })
+    .await;
+    let first = add(&pool, "first").await;
+    let second = add(&pool, "second").await;
+    let gate = Arc::new(Notify::new());
+    let started = Arc::new(Notify::new());
+    let (held, entered) = (gate.clone(), started.clone());
+    let record = async move |attempt: &Attempt, _: &mut PgConnection| {
+        if attempt.event_id == first.event_id {
+            entered.notify_one();
+            held.notified().await;
+        }
+        Ok(())
+    };
+    let broker = Broker::default();
+    let publisher = taking(&broker);
+    let worker = outbox.clone();
+    let relay = Relay::spawn(move |stop| worker.run(decide::deliver_all, publisher, record, stop));
+    tokio::time::timeout(DEADLINE, started.notified())
+        .await
+        .unwrap();
+    go_quiet(&pool).await;
+    tokio::time::timeout(Duration::from_secs(3), until_reported_in(&pool))
+        .await
+        .unwrap();
+    assert_eq!(outbox.recover(record::nothing).await.unwrap(), 0);
+    gate.notify_one();
+    drained(&outbox).await;
+    relay.stop().await;
+    assert_eq!(broker.event_ids(), [first.event_id, second.event_id]);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_legacy_ordering_index_is_upgraded_once() {
+    let _table = TABLE.lock().await;
+    let (_, pool) = fresh(quick()).await;
+    for columns in ["topic, key, id", "topic, key, tenant, id"] {
+        sqlx::query("DROP INDEX axa_outbox_owed_line")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE INDEX axa_outbox_owed_line ON axa_outbox_owed ({columns}) WHERE state <> 'failed'"
+        ))).execute(&pool).await.unwrap();
+        Outbox::connect(&uri(), quick()).await.unwrap();
+        let lookup = "SELECT indexrelid::bigint FROM pg_index WHERE indexrelid = 'axa_outbox_owed_line'::regclass
+            AND indnkeyatts = 4 AND pg_get_indexdef(indexrelid, 3, true) = $$COALESCE(tenant, ''::text)$$";
+        let oid: i64 = sqlx::query_scalar(lookup).fetch_one(&pool).await.unwrap();
+        Outbox::connect(&uri(), quick()).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(lookup)
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            oid
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_hold_uses_elapsed_hours_across_a_clock_change() {
+    let _table = TABLE.lock().await;
+    let (_, pool) = fresh(quick()).await;
+    add(&pool, "hold").await;
+    // Put either clock change in the next 24 hours regardless of the test date.
+    // POSIX offsets count hours west of UTC.
+    for (zone, hours) in [("STD0DST", 23_i32), ("STD0DST1", 25_i32), ("UTC", 24_i32)] {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "SELECT set_config('TimeZone', CASE WHEN $1 = 'UTC' THEN 'UTC' ELSE
+             format('%s,%s/%s,%s/0', $1,
+                 extract(doy FROM now() AT TIME ZONE 'UTC')::int - 1,
+                 extract(hour FROM now() AT TIME ZONE 'UTC')::int + 2,
+                 (extract(doy FROM now() AT TIME ZONE 'UTC')::int + 180) % 365)
+             END, true)",
+        )
+        .bind(zone)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let actual: i32 = sqlx::query_scalar(
+            "SELECT (extract(epoch FROM (now() + interval '1 day' - now())) / 3600)::int",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(actual, hours, "{zone}");
+        sqlx::query("UPDATE axa_outbox_owed SET recheck_at = now() + make_interval(secs => 86400)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn the_old_time_guards_require_a_migration() {
+    let _table = TABLE.lock().await;
+    let (_, pool) = fresh(quick()).await;
+    for (name, current, old) in [
+        ("axa_outbox_leases_guard", "clock_timestamp()", "now()"),
+        ("axa_outbox_owed_guard", "24 hours", "1 day"),
+    ] {
+        let ddl: String = sqlx::query_scalar("SELECT pg_get_functiondef(to_regprocedure($1))")
+            .bind(format!("{name}()"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(ddl.replace(current, old)))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = Outbox::connect_existing(&uri(), quick()).await.unwrap_err();
+        assert!(error.to_string().contains(name), "{error}");
+        Outbox::connect(&uri(), quick()).await.unwrap();
+        Outbox::connect_existing(&uri(), quick()).await.unwrap();
+    }
+}

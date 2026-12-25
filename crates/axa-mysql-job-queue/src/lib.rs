@@ -556,10 +556,11 @@ const RETRY: &str = "UPDATE axa_queue
         run_at = UTC_TIMESTAMP(6) + INTERVAL ? MICROSECOND
     WHERE id = ? AND attempts = ? AND status = 'running'";
 /// A run claimed as its process was told to stop, and never started. It had no try, so
-/// it gets one more, and keeps its `attempts`, which tells this claim from a later one.
+/// refund one up to the largest attempt number. Keep `attempts` to fence a
+/// retry of this update after another worker has claimed the job.
 const RETURN: &str = "UPDATE axa_queue
     SET status = 'queued', started_at = NULL, updated_at = UTC_TIMESTAMP(6),
-        max_attempts = COALESCE(max_attempts, ?) + 1
+        max_attempts = ?
     WHERE id = ? AND attempts = ? AND status = 'running'";
 /// A job lost with its worker may have done part of its work, so it waits for a person,
 /// unless it was queued as safe to repeat.
@@ -656,10 +657,10 @@ const SCHEDULE_SEEN: &str = concat!(
         ended_at = IF(NOT (cron <=> ?) OR NOT (interval_ms <=> ?), IF(?, UTC_TIMESTAMP(6), NULL), ended_at),
         interval_ms = ?,
         cron = ?
-    WHERE name = ?"
+    WHERE name = ? AND (? OR (interval_ms <=> ? AND CAST(cron AS BINARY) <=> CAST(? AS BINARY)))"
 );
 const SCHEDULE_LOCK: &str = concat!(
-    "SELECT last_job, due_at <= UTC_TIMESTAMP(6) AS due, ",
+    "SELECT last_job, interval_ms, cron, due_at <= UTC_TIMESTAMP(6) AS due, ",
     epoch_micros!("UTC_TIMESTAMP(6)"),
     " AS now
     FROM axa_schedule
@@ -754,21 +755,23 @@ const MAX_BACKOFF: Duration = Duration::from_hours(1);
 /// The longest error text kept on a row.
 const MAX_ERROR: usize = 1024;
 
-/// The most a backoff doubles: 16 doublings.
-const MAX_DOUBLING_FACTOR: u32 = 1 << 16;
-
 /// How long to wait before the attempt after `attempts`, doubling each time.
 #[must_use]
 pub fn backoff(base: Duration, attempts: i32) -> Option<Duration> {
-    // Fewer than one attempt is invalid, so it has no wait.
-    let doublings = u32::try_from(attempts.checked_sub(1)?).ok()?.min(16);
-    let factor = 1_u32.checked_shl(doublings).unwrap_or(MAX_DOUBLING_FACTOR);
-    // ARI-2: a wait that does not fit is the cap.
-    Some(
-        base.checked_mul(factor)
-            .unwrap_or(MAX_BACKOFF)
-            .min(MAX_BACKOFF),
-    )
+    let doublings = u32::try_from(attempts.checked_sub(1)?).ok()?;
+    if base.is_zero() {
+        return Some(Duration::ZERO);
+    }
+    // Even one nanosecond reaches an hour in 42 steps. Stop at the duration
+    // limit rather than an arbitrary number of doublings (ARI-2).
+    let mut wait = base.min(MAX_BACKOFF);
+    for _ in 0..doublings {
+        if wait == MAX_BACKOFF {
+            break;
+        }
+        wait = wait.checked_mul(2).unwrap_or(MAX_BACKOFF).min(MAX_BACKOFF);
+    }
+    Some(wait)
 }
 
 /// The shortest delay a job may choose with [`RetryAfter`].
@@ -1838,7 +1841,7 @@ pub struct Queue {
     handlers: HashMap<String, Handler>,
     limits: HashMap<String, Arc<Semaphore>>,
     schedules: Vec<Schedule>,
-    synced: std::sync::Mutex<HashMap<String, tokio::time::Instant>>,
+    synced: tokio::sync::Mutex<HashMap<String, tokio::time::Instant>>,
     options: QueueOptions,
 }
 
@@ -1915,7 +1918,7 @@ impl Queue {
             handlers: HashMap::new(),
             limits: HashMap::new(),
             schedules: Vec::new(),
-            synced: std::sync::Mutex::new(HashMap::new()),
+            synced: tokio::sync::Mutex::new(HashMap::new()),
             options,
         })
     }
@@ -2344,26 +2347,20 @@ impl Queue {
         failed.map_or(Ok(queued), Err)
     }
 
-    fn needs_schedule_sync(&self, name: &str) -> bool {
-        let Some(half) = self.options.heartbeat_interval.checked_div(2) else {
-            return true;
-        };
-        let gap = half.min(Duration::from_secs(30));
-        self.synced
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(name)
-            .is_none_or(|last| last.elapsed() >= gap)
-    }
-
-    fn mark_schedule_synced(&self, name: &str) {
-        self.synced
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(name.to_string(), tokio::time::Instant::now());
-    }
-
-    async fn sync_schedule(&self, schedule: &Schedule) -> Result<()> {
+    /// The first successful sync may replace a definition. A running replica
+    /// only refreshes its own definition, even if another has since replaced it.
+    /// Serialize local syncs so two concurrent first ticks cannot both replace it.
+    async fn sync_schedule(&self, schedule: &Schedule, missing: bool) -> Result<bool> {
+        let mut synced = self.synced.lock().await;
+        let last = synced.get(&schedule.name);
+        if !missing
+            && let Some(last) = last
+            && let Some(half) = self.options.heartbeat_interval.checked_div(2)
+            && last.elapsed() < half.min(Duration::from_secs(30))
+        {
+            return Ok(false);
+        }
+        let replace = last.is_none();
         let interval = schedule.times.interval().map(millis);
         let pattern = schedule.times.pattern();
         let (first, ended) = match &schedule.times {
@@ -2397,10 +2394,13 @@ impl Queue {
             .bind(interval)
             .bind(pattern)
             .bind(&schedule.name)
+            .bind(replace)
+            .bind(interval)
+            .bind(pattern)
             .execute(&self.pool)
             .await?;
-        self.mark_schedule_synced(&schedule.name);
-        Ok(())
+        synced.insert(schedule.name.clone(), tokio::time::Instant::now());
+        Ok(true)
     }
 
     /// One schedule's tick, returning whether it queued a job.
@@ -2408,11 +2408,7 @@ impl Queue {
         // Outside the transaction: an upsert locks the row it meets, and replicas
         // would then wait on each other instead of skipping. Sync only on the first
         // tick and periodically thereafter to avoid per-second upsert churn.
-        let mut synced = false;
-        if self.needs_schedule_sync(&schedule.name) {
-            self.sync_schedule(schedule).await?;
-            synced = true;
-        }
+        let synced = self.sync_schedule(schedule, false).await?;
         let mut transaction = self.begin().await?;
         // Another process holding the row is queuing this time already.
         let row = match sqlx::query(SCHEDULE_LOCK)
@@ -2430,7 +2426,7 @@ impl Queue {
                 if exists != 0 {
                     return Ok(false);
                 }
-                self.sync_schedule(schedule).await?;
+                self.sync_schedule(schedule, true).await?;
                 transaction = self.begin().await?;
                 let Some(row) = sqlx::query(SCHEDULE_LOCK)
                     .bind(&schedule.name)
@@ -2443,6 +2439,13 @@ impl Queue {
             }
             None => return Ok(false),
         };
+        // The definition can change between syncing and taking the row lock.
+        if row.try_get::<Option<i64>, _>("interval_ms")? != schedule.times.interval().map(millis)
+            || row.try_get::<Option<String>, _>("cron")?.as_deref() != schedule.times.pattern()
+        {
+            transaction.commit().await?;
+            return Ok(false);
+        }
         if row.try_get::<i64, _>("due")? == 0 {
             transaction.commit().await?;
             return Ok(false);
@@ -2842,7 +2845,9 @@ impl Queue {
                 .bind(claim.id)
                 .bind(claim.attempts),
             Ending::Returned => sqlx::query(RETURN)
-                .bind(claim.limit)
+                // The next attempt must still fence this claim. The largest
+                // representable attempt is also the last possible refund (ARI-14).
+                .bind(claim.limit.checked_add(1).unwrap_or(i32::MAX))
                 .bind(claim.id)
                 .bind(claim.attempts),
         };
@@ -3179,6 +3184,10 @@ mod tests {
 
     #[test]
     fn each_retry_waits_twice_as_long_up_to_a_limit() {
+        let short = Duration::from_millis(1);
+        assert_eq!(backoff(short, 18), Some(Duration::from_millis(131_072)));
+        assert_eq!(backoff(short, 23), Some(MAX_BACKOFF));
+        assert_eq!(backoff(Duration::ZERO, i32::MAX), Some(Duration::ZERO));
         let base = Duration::from_secs(30);
         assert_eq!(backoff(base, 1), Some(base));
         assert_eq!(backoff(base, 2), Some(base * 2));
