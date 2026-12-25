@@ -27,7 +27,7 @@ Put this in `Cargo.toml`, under the `[package]` table that `cargo new` wrote:
 
 ```toml
 [dependencies]
-axa = "0.29.0"
+axa = "0.30.0"
 axum = "0.8"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -276,7 +276,7 @@ Turn on one database feature, name the database in `Defaults`, and pass the pool
 where `main` passes `()`:
 
 ```toml
-axa = { version = "0.29.0", features = ["postgres-sqlx"] }
+axa = { version = "0.30.0", features = ["postgres-sqlx"] }
 ```
 
 ```rust,ignore

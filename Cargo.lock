@@ -569,7 +569,7 @@ dependencies = [
 
 [[package]]
 name = "axa"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "async-trait",
  "axa-accepts-version-negotiation",
@@ -796,7 +796,7 @@ dependencies = [
 
 [[package]]
 name = "axa-mysql-seaorm"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "cruet",
  "heck 0.5.0",
@@ -896,7 +896,7 @@ dependencies = [
 
 [[package]]
 name = "axa-postgres-job-queue"
-version = "0.7.5"
+version = "0.8.0"
 dependencies = [
  "croner",
  "jiff 1.1.1",
@@ -910,7 +910,7 @@ dependencies = [
 
 [[package]]
 name = "axa-postgres-seaorm"
-version = "0.4.4"
+version = "0.5.0"
 dependencies = [
  "cruet",
  "heck 0.5.0",
@@ -1020,7 +1020,7 @@ dependencies = [
 
 [[package]]
 name = "axa-sqlite-seaorm"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "cruet",
  "heck 0.5.0",
@@ -1040,7 +1040,7 @@ dependencies = [
 
 [[package]]
 name = "axa-storage-with-apache-arrow-and-aws"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "bytes",
  "object_store",
@@ -1066,7 +1066,7 @@ dependencies = [
 
 [[package]]
 name = "axa-test"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "authentication-verifier",
  "axa",
@@ -1882,11 +1882,12 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "cruet"
-version = "1.0.0"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28049cb85be0d073a0e90983c15b50d730f59292985cd17bfab0ce090f158c31"
+checksum = "da117a85566225fb3e478bbdb6ca3d37b913809f7f8ca2f080da5bc4c62de47b"
 dependencies = [
  "regex",
+ "unicode-normalization",
 ]
 
 [[package]]

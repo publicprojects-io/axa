@@ -161,7 +161,7 @@ async fn main() -> Result<()> {
 
 ```toml
 [dependencies]
-axa = "0.29"
+axa = "0.30"
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
