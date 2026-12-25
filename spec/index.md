@@ -943,6 +943,7 @@ in section 4.18 except where a row below names its own.
 | SQJ-6 | Its README documents that `0.2.0`–`0.3.1` built `libsqlite3-sys` `0.37` (`RUSTSEC-2026-0459`) under `sqlx` `0.9.0`, whereas builds on `sqlx` `0.9.1+` resolve `libsqlite3-sys` `0.40` with the fix, and that the queue must open only database files the service creates and owns. | The release checklist |
 | SQJ-7 | Times are kept as microseconds since the Unix epoch, and cross to Rust as `jiff::Timestamp` with no `jiff-sqlx` and no `chrono`. | `a_delayed_job_is_not_claimed_before_its_time` |
 | SQJ-8 | The connections of an in-memory database are never closed for being idle or old, as the database goes with the last one. A file's are, as for any pool. | `an_in_memory_queue_keeps_its_connections_and_a_file_does_not` |
+| SQJ-9 | A tick skips the schedule refresh until half a heartbeat interval has elapsed, capped at 30 seconds. At the deadline it refreshes. A missing row is restored immediately. | `a_schedule_sync_waits_until_the_deadline_unless_the_row_is_missing`, `an_exhausted_cron_schedule_commits_its_final_job_ends_and_can_reactivate` |
 
 ### 4.21 MySQL and SQLite database crates
 

@@ -3383,6 +3383,40 @@ mod tests {
         assert!(matches!(&outcome, Outcome::Lost(why) if why == TIMING));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_schedule_sync_waits_until_the_deadline_unless_the_row_is_missing() {
+        // A closed pool makes a database write distinguishable from a skipped sync,
+        // without letting real SQLite I/O advance the paused clock.
+        let pool = SqlitePoolOptions::new()
+            .connect_lazy("sqlite::memory:")
+            .unwrap();
+        pool.close().await;
+        let options = QueueOptions {
+            heartbeat_interval: Duration::from_secs(10),
+            ..QueueOptions::default()
+        };
+        let queue = Queue::from_pool(pool, options).unwrap();
+        let job = NewJob::new("J", serde_json::Value::Null);
+        let schedule = Schedule::every("a", Duration::from_secs(60), job).unwrap();
+        queue
+            .synced
+            .lock()
+            .await
+            .insert(schedule.name.clone(), tokio::time::Instant::now());
+
+        tokio::time::advance(Duration::from_millis(4999)).await;
+        assert!(!queue.sync_schedule(&schedule, false).await.unwrap());
+        assert!(matches!(
+            queue.sync_schedule(&schedule, true).await,
+            Err(Error::Database(sqlx::Error::PoolClosed))
+        ));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(matches!(
+            queue.sync_schedule(&schedule, false).await,
+            Err(Error::Database(sqlx::Error::PoolClosed))
+        ));
+    }
+
     #[tokio::test]
     async fn a_schedule_added_twice_is_refused_at_boot() {
         let pool = SqlitePoolOptions::new()
