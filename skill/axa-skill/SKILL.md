@@ -29,8 +29,8 @@ Read these rather than guessing at an API:
 | Everything Axa provides, with examples | [README](https://github.com/publicprojects-io/axa/blob/main/README.md) |
 | Exact behaviour, and the test proving it | [Specification](https://github.com/publicprojects-io/axa/blob/main/spec/index.md) |
 | What changed between versions | [Changelog](https://github.com/publicprojects-io/axa/blob/main/CHANGELOG.md) |
+| Upgrading to 0.30 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.30/index.md) |
 | Upgrading to 0.29 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.29/index.md) |
-| Upgrading to 0.28 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.28/index.md) |
 | Upgrading from an older version | One guide per version, `help/upgrading-to-0.N/index.md`, in [help](https://github.com/publicprojects-io/axa/tree/main/help) |
 | A service with its own store, not one of Axa's databases | [Guide](https://github.com/publicprojects-io/axa/blob/main/help/a-service-with-its-own-store/index.md) |
 | Leaving Loco | [From Loco into Axa](https://github.com/publicprojects-io/axa/blob/main/help/from-loco-into-axa/index.md) |
@@ -41,7 +41,7 @@ Read these rather than guessing at an API:
 
 ```toml
 [dependencies]
-axa = { version = "0.29", features = ["postgres-sqlx", "queue"] }
+axa = { version = "0.30", features = ["postgres-sqlx", "queue"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
@@ -324,6 +324,9 @@ every environment.
 - From 0.4.1, `cli::parse` refuses them before the service runs
   anything, unless the process is in development or test and `AXA_DESTROY_DATA=true`
   is set. `--environment` cannot lift this. `Cli::parse` refuses them too.
+- From 0.30.0, `axa::schema` makes other table and reference names from some words, such as
+  `person_id` for a reference to `people`, where 0.29 made `people_id`. Compare schemas
+  before an upgrade, as the 0.30 guide says.
 - From 0.29.0, `dangerously_recreate` drops tables, views, and enum types in every crate,
   and `migrate` lets replicas booting together take turns in every one but SQLite's.
 - From 0.28.1, `--environment development` or `test` is refused where `APP_ENV` names a

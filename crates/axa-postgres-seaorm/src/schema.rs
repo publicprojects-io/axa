@@ -1,8 +1,11 @@
 //! Migration helpers over `sea-orm-migration`.
 //!
 //! [`create_table`] adds `created_at` and `updated_at` with a `now()`
-//! default, and table names are pluralised, so migrations written against
-//! these helpers produce the schema they always have.
+//! default, and table names are pluralised, by the
+//! English of `cruet` 2: `person` is `people`, and a reference to it `person_id`. Axa 0.29 and
+//! before made other names from some words, which
+//! [Upgrading to Axa 0.30](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.30/index.md#check-the-names-of-your-tables)
+//! lists.
 
 use heck::ToSnakeCase;
 use sea_orm::DbErr;
@@ -232,27 +235,31 @@ mod tests {
         assert_eq!(normalize_table("CarePathway"), "care_pathways");
     }
 
-    /// The names services have in their databases already, as Loco makes them too. Not all
-    /// are good English. A `cruet` that corrects one would give a new database other names
-    /// than a migration gave the old one, and a later migration would miss its table.
+    /// The names services have in their databases. `cruet` 2 changed some of them in 0.30, and
+    /// a new version that changes one is a breaking change: a new database would get other
+    /// names than a migration gave the old one, and a later migration would miss its table.
     #[test]
     fn the_names_a_migration_makes_do_not_change() {
         for (table, made) in [
             ("person", "people"),
             ("people", "people"),
+            ("Person", "people"),
             ("child", "children"),
-            ("men", "mens"),
+            ("men", "men"),
             ("status", "statuses"),
             ("address", "addresses"),
-            ("address2", "address2s"),
+            ("address2", "address2"),
             ("diagnosis", "diagnoses"),
+            ("Index", "indices"),
+            ("Equipment", "equipment"),
             ("series", "series"),
         ] {
             assert_eq!(normalize_table(table), made, "{table}");
         }
         for (table, column) in [
-            ("people", "people_id"),
-            ("children", "children_id"),
+            ("people", "person_id"),
+            ("children", "child_id"),
+            ("men", "man_id"),
             ("statuses", "status_id"),
             ("addresses", "address_id"),
             ("diagnoses", "diagnosis_id"),

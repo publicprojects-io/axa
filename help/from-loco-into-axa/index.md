@@ -556,7 +556,11 @@ an orchestrator polling faster than that sees the same answer.
 
 Files using `loco_rs::schema` need only the import changed. Axa's helpers cover
 the column types our services used, so you may see a missing `ColType` variant.
-They create `created_at` and `updated_at` and pluralise table names the same way.
+They create `created_at` and `updated_at` and pluralise table names, but by a newer
+`cruet` than Loco 1.4 has, so some names differ: a reference to `people` is `person_id`,
+and not `people_id`.
+[Compare the two schemas](../upgrading-to-0.30/index.md#check-the-names-of-your-tables),
+as a new database would not match the ones you have.
 
 Your `seaql_migrations` history is unaffected, because SeaORM still runs them.
 

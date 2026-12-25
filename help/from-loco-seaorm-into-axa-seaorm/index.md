@@ -23,14 +23,14 @@ For the rest of the move (routes, boot, configuration, tests), see
 
 ```toml
 [dependencies]
-axa = { version = "0.29", features = ["postgres-seaorm"] }
+axa = { version = "0.30", features = ["postgres-seaorm"] }
 ```
 
 In a separate migration crate:
 
 ```toml
 [dependencies]
-axa = { version = "0.29", features = ["postgres-seaorm"] }
+axa = { version = "0.30", features = ["postgres-seaorm"] }
 sea-orm-migration = { version = "2.0", features = ["runtime-tokio-rustls", "sqlx-postgres"] }
 ```
 
@@ -174,8 +174,15 @@ use axa::schema::{ColType, create_table, drop_table};
 ```
 
 `create_table` adds `created_at` and `updated_at`, pluralises the table name, and
-names foreign keys `fk-<table>-<column>-to-<parent>`, exactly as before. Your
-`seaql_migrations` history is unaffected, because SeaORM still runs them.
+names foreign keys `fk-<table>-<column>-to-<parent>`, as before. Your `seaql_migrations`
+history is unaffected, because SeaORM still runs them.
+
+**Some names differ from Loco's.** Axa makes them with `cruet` 2, and Loco 1.4 with `cruet`
+1. A reference to `people` is `person_id`, where Loco made `people_id`, and `Person` is the
+table `people`, where Loco made `persons`. Your databases keep the names they have, and a new
+one gets the others. Compare the two schemas before you move, and keep the old names, as
+[Check the names of your tables](../upgrading-to-0.30/index.md#check-the-names-of-your-tables)
+says.
 
 The helpers cover `create_table`, `drop_table`, `add_column`, and `remove_column`,
 with the common column types. A helper or `ColType` variant that is missing is

@@ -17,7 +17,7 @@ Add it from crates.io:
 
 ```toml
 [dependencies]
-axa = "0.29"
+axa = "0.30"
 ```
 
 ### Always included
@@ -876,7 +876,8 @@ how to move a service across.
 
 ## Relationship to Loco
 
-To upgrade from 0.28, read [Upgrading to Axa 0.29](help/upgrading-to-0.29/index.md),
+To upgrade from 0.29, read [Upgrading to Axa 0.30](help/upgrading-to-0.30/index.md),
+from 0.28, [Upgrading to Axa 0.29](help/upgrading-to-0.29/index.md),
 from 0.27, [Upgrading to Axa 0.28](help/upgrading-to-0.28/index.md),
 from 0.26, [Upgrading to Axa 0.27](help/upgrading-to-0.27/index.md),
 from 0.25, [Upgrading to Axa 0.26](help/upgrading-to-0.26/index.md),

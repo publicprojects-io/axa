@@ -509,6 +509,32 @@ mod postgres {
             .unwrap();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs AXA_TEST_DB_URL"]
+    async fn postgres_requests_at_once_share_a_session_and_do_not_end_it() {
+        let url = std::env::var("AXA_TEST_DB_URL").expect("AXA_TEST_DB_URL");
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let options = production().table_name("axa_test_at_once");
+        let app = pg_app(&pool, &options).await;
+        let mut browser = Browser::new();
+        browser.get(&app, "/put").await;
+        for round in 0_i32..20_i32 {
+            let sent: Vec<_> = (0_i32..8_i32)
+                .map(|_| {
+                    let (app, mut browser) = (app.clone(), browser.clone());
+                    tokio::spawn(async move { browser.get(&app, "/read").await })
+                })
+                .collect();
+            for request in sent {
+                assert_eq!(request.await.unwrap(), "plainly readable", "round {round}");
+            }
+        }
+        sqlx::query("DROP TABLE axa_test_at_once")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     #[ignore = "needs AXA_TEST_DB_URL"]
     async fn postgres_sessions_are_encrypted_and_survive_a_restart() {
@@ -737,7 +763,7 @@ mod replicas {
     };
 
     use axa_web_session::store;
-    use axum::http::StatusCode;
+    use axum::{extract::Path, http::StatusCode};
     use axum_session::{DatabaseError, DatabasePool};
     use tokio::sync::Notify;
 
@@ -748,7 +774,17 @@ mod replicas {
     struct Rows {
         held: Arc<Mutex<HashMap<String, String>>>,
         loads_to_fail: Arc<AtomicUsize>,
+        loads_to_hang: Arc<AtomicUsize>,
         deletes_to_fail: Arc<AtomicUsize>,
+    }
+
+    /// Let the other requests run, as waiting for a real database does, for longer some times
+    /// than others.
+    async fn answering() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        for _ in 0..CALLS.fetch_add(1, Ordering::SeqCst) % 7 {
+            tokio::task::yield_now().await;
+        }
     }
 
     /// Take one from `left`, if there is one.
@@ -785,6 +821,7 @@ mod replicas {
             _: i64,
             _: &str,
         ) -> Result<(), DatabaseError> {
+            answering().await;
             self.held
                 .lock()
                 .unwrap()
@@ -793,6 +830,10 @@ mod replicas {
         }
         async fn load(&self, id: &str, table: &str) -> Result<Option<String>, DatabaseError> {
             assert_eq!(table, "crm_sessions");
+            if take_one(&self.loads_to_hang) {
+                std::future::pending::<()>().await;
+            }
+            answering().await;
             if take_one(&self.loads_to_fail) {
                 return Err(down());
             }
@@ -800,6 +841,7 @@ mod replicas {
         }
         async fn delete_one_by_id(&self, id: &str, table: &str) -> Result<(), DatabaseError> {
             assert_eq!(table, "crm_sessions");
+            answering().await;
             if take_one(&self.deletes_to_fail) {
                 return Err(down());
             }
@@ -808,6 +850,7 @@ mod replicas {
         }
         async fn exists(&self, id: &str, table: &str) -> Result<bool, DatabaseError> {
             assert_eq!(table, "crm_sessions");
+            answering().await;
             Ok(self.all().contains_key(id))
         }
         async fn delete_by_expiry(&self, _: &str) -> Result<Vec<String>, DatabaseError> {
@@ -860,6 +903,18 @@ mod replicas {
                 get(|session: Session<T>| async move { sign_out(&session) }),
             )
             .route(
+                "/add/{key}",
+                get(|session: Session<T>, Path(key): Path<String>| async move {
+                    session.set(&key, true);
+                }),
+            )
+            .route(
+                "/has/{key}",
+                get(|session: Session<T>, Path(key): Path<String>| async move {
+                    session.get::<bool>(&key).unwrap_or(false).to_string()
+                }),
+            )
+            .route(
                 "/raw",
                 get(|session: Session<T>| async move {
                     session.set_store(true);
@@ -905,6 +960,123 @@ mod replicas {
         browser.get(&first, "/sign-out").await;
         assert_eq!(stolen.get(&second, "/read").await, "");
         assert_eq!(rows.all().len(), 0);
+    }
+
+    /// Send `rounds` lots of eight requests at once with one cookie, as a page does, each lot
+    /// while the one before may still be ending.
+    async fn requests_at_once(rounds: usize) {
+        let (rows, gate) = (Rows::default(), Gate::default());
+        let app = replica(Some(rows.clone()), &options(), &gate).await;
+        let mut browser = Browser::new();
+        browser.get(&app, "/put").await;
+        for round in 0..rounds {
+            let sent: Vec<_> = (0_i32..8_i32)
+                .map(|_| {
+                    let (app, mut browser) = (app.clone(), browser.clone());
+                    tokio::spawn(async move { browser.get(&app, "/read").await })
+                })
+                .collect();
+            for request in sent {
+                assert_eq!(request.await.unwrap(), "ada", "round {round}");
+            }
+            assert_eq!(rows.all().len(), 1, "round {round}");
+        }
+        assert_eq!(browser.get(&app, "/read").await, "ada");
+    }
+
+    #[tokio::test]
+    async fn requests_at_once_share_a_session_and_do_not_end_it() {
+        requests_at_once(5).await;
+    }
+
+    /// The same with sessions in memory alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn requests_at_once_do_not_end_a_session_in_memory() {
+        let app = replica(None::<SessionNullPool>, &options(), &Gate::default()).await;
+        let mut browser = Browser::new();
+        browser.get(&app, "/put").await;
+        for _ in 0_i32..50_i32 {
+            send_at_once(&app, &browser, vec!["/read".to_string(); 8]).await;
+            assert_eq!(browser.get(&app, "/read").await, "ada");
+        }
+    }
+
+    /// On several threads, where one request can come between any two steps of another.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn requests_at_once_on_several_threads_do_not_end_a_session() {
+        requests_at_once(200).await;
+    }
+
+    /// Send each of `paths` at once with the cookies of `browser`, and wait for them all.
+    async fn send_at_once(app: &Router, browser: &Browser, paths: Vec<String>) {
+        let sent: Vec<_> = paths
+            .into_iter()
+            .map(|path| {
+                let (app, browser) = (app.clone(), browser.clone());
+                tokio::spawn(async move { browser.send(&app, &path).await })
+            })
+            .collect();
+        for request in sent {
+            assert_eq!(request.await.unwrap().status(), StatusCode::OK);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn requests_at_once_that_change_a_session_keep_each_others_changes() {
+        let (rows, gate) = (Rows::default(), Gate::default());
+        let app = replica(Some(rows.clone()), &options(), &gate).await;
+        let mut browser = Browser::new();
+        browser.get(&app, "/put").await;
+        for round in 0_i32..50_i32 {
+            let keys: Vec<_> = (0_i32..8_i32).map(|key| format!("{round}-{key}")).collect();
+            let adds = keys.iter().map(|key| format!("/add/{key}")).collect();
+            send_at_once(&app, &browser, adds).await;
+            for key in keys {
+                let held = browser.get(&app, &format!("/has/{key}")).await;
+                assert_eq!(held, "true", "{key}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_sign_out_among_requests_at_once_ends_the_session() {
+        let (rows, gate) = (Rows::default(), Gate::default());
+        let app = replica(Some(rows.clone()), &options(), &gate).await;
+        for round in 0_i32..100_i32 {
+            let mut browser = Browser::new();
+            browser.get(&app, "/put").await;
+            let mut paths = vec!["/read".to_string(); 7];
+            paths.insert(3, "/sign-out".to_string());
+            send_at_once(&app, &browser, paths).await;
+            assert_eq!(rows.all().len(), 0, "round {round}");
+            assert_eq!(browser.get(&app, "/read").await, "");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_dropped_as_it_loads_does_not_hold_up_the_next() {
+        let (rows, gate) = (Rows::default(), Gate::default());
+        let app = replica(Some(rows.clone()), &options(), &gate).await;
+        let mut browser = Browser::new();
+        browser.get(&app, "/put").await;
+        rows.loads_to_hang.store(1, Ordering::SeqCst);
+        let hung = {
+            let (app, browser) = (app.clone(), browser.clone());
+            tokio::spawn(async move { browser.send(&app, "/read").await })
+        };
+        while rows.loads_to_hang.load(Ordering::SeqCst) > 0 {
+            tokio::task::yield_now().await;
+        }
+        let next = {
+            let (app, mut browser) = (app.clone(), browser.clone());
+            tokio::spawn(async move { browser.get(&app, "/read").await })
+        };
+        answering().await;
+        hung.abort();
+        assert!(hung.await.unwrap_err().is_cancelled());
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), next).await;
+        assert_eq!(read.expect("held up").unwrap(), "ada");
+        assert_eq!(rows.all().len(), 1);
     }
 
     #[tokio::test]
@@ -1012,6 +1184,41 @@ mod replicas {
         gate.go.notify_one();
         let response = slow.await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(rows.all().len(), 0);
+        assert_eq!(stolen.get(&second, "/read").await, "");
+    }
+
+    #[tokio::test]
+    async fn a_request_that_joins_a_running_one_leaves_it_its_session() {
+        let (rows, gate) = (Rows::default(), Gate::default());
+        let app = replica(Some(rows.clone()), &options(), &gate).await;
+        let mut browser = Browser::new();
+        browser.get(&app, "/put").await;
+        let slow = start_slow(&app, &browser, &gate).await;
+        assert_eq!(browser.get(&app, "/read").await, "ada");
+        browser.get(&app, "/rename").await;
+        gate.go.notify_one();
+        let body = to_bytes(slow.await.unwrap().into_body(), 4096).await;
+        assert_eq!(body.unwrap(), "grace");
+        assert_eq!(browser.get(&app, "/read").await, "grace");
+    }
+
+    /// A long request keeps its session in memory, and one that joins it must not be
+    /// answered from there once the session has ended elsewhere.
+    #[tokio::test]
+    async fn a_request_beside_a_running_one_sees_a_sign_out_on_another_replica() {
+        let (rows, gate) = (Rows::default(), Gate::default());
+        let first = replica(Some(rows.clone()), &options(), &gate).await;
+        let second = replica(Some(rows.clone()), &options(), &gate).await;
+        let mut browser = Browser::new();
+        browser.get(&first, "/put").await;
+        let mut stolen = browser.clone();
+        let slow = start_slow(&second, &browser, &gate).await;
+        assert_eq!(stolen.get(&second, "/read").await, "ada");
+        browser.get(&first, "/sign-out").await;
+        assert_eq!(stolen.clone().get(&second, "/read").await, "");
+        gate.go.notify_one();
+        assert_eq!(slow.await.unwrap().status(), StatusCode::OK);
         assert_eq!(rows.all().len(), 0);
         assert_eq!(stolen.get(&second, "/read").await, "");
     }

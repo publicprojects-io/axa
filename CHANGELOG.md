@@ -5,13 +5,30 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-25
+
+A fix for signed-in users being signed out, a faster Postgres job queue, `maud` 0.28, and
+`cruet` 2. **A service whose migrations call
+`axa::schema` must check its table names before it upgrades**, as some change.
+[Upgrading to Axa 0.30](help/upgrading-to-0.30/index.md) says how, and what else to do.
+
+This covers `axa` 0.30.0, `axa-test` 0.21.0, `axa-maud-templates` 0.2.0,
+`axa-mysql-seaorm` 0.3.0, `axa-postgres-job-queue` 0.8.0, `axa-postgres-seaorm` 0.5.0,
+`axa-sqlite-seaorm` 0.2.0, `axa-storage-with-apache-arrow-and-aws` 0.1.6, and
+`axa-web-session` 0.4.1. Every other crate keeps its published version.
+
 ### Changed
 
+- **The SeaORM schema helpers make other names from some words** (T-162, SEA-1, MYO-11,
+  SLO-10), as they are on `cruet` 2. A reference to `people` makes `person_id`, where it made
+  `people_id`; the table for `men` is `men`, not `mens`; and `Person` makes `people`, not
+  `persons`. A database already migrated keeps its names, and a new one gets the others, so
+  [compare the two schemas](help/upgrading-to-0.30/index.md#check-the-names-of-your-tables).
 - **The Postgres job queue finds abandoned jobs through an index** (T-160, WRK-51).
   Recovery read the whole table three times every `maintenance_interval`, with every
   finished job kept for `retention_days`. `axa_queue_running` holds the running jobs alone,
   and takes each read from about 180 ms to under 1 ms on a million rows. Heartbeats stay as
-  cheap as they were. `SETUP_STATEMENTS` is `[&str; 22]`, so this waits for a minor version.
+  cheap as they were. `SETUP_STATEMENTS` is `[&str; 22]`, where it was `[&str; 21]`.
   `Queue::connect` makes the index. A service on `Queue::connect_existing` works without
   it, and gains it by [running the statements again](help/background-jobs/index.md#upgrading).
 - **`axa-maud-templates` 0.2.0 is on `maud` 0.28** (T-162), which renames what this crate
@@ -32,7 +49,15 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- The service template, nine guides, and two crates' READMEs ask for `axa` 0.29. They still
+- **Requests sent at once with one session cookie no longer sign the user out** (SES-16).
+  In `axa-web-session` 0.4.0, with sessions in a database, a page that sent several requests
+  together could find its session gone, and its row deleted. `axum_session` counted requests
+  that read the session at the same time as one, so the first to end took it from the others,
+  and it emptied a session in use when another request joined. Requests with one cookie now
+  take turns at reading and at writing the session, while their handlers run together, and
+  keep each other's changes. **A service on 0.29 gets this by `cargo update`.** Sessions held
+  in memory alone were not affected.
+- The service template, nine guides, and two crates' READMEs ask for this version. They still
   named 0.28 or 0.27, so a new service began on an old version, and CI built the template
   against the published `axa` and not this repository's. A test now holds every
   requirement shown to this version. The guide from Loco names `validator` 0.21, which
@@ -43,9 +68,9 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Tests
 
-- The table and column names that the SeaORM schema helpers make are held as they are
-  (SEA-1, MYO-11, SLO-10). `cruet` 2 would change some, such as `people_id` to `person_id`,
-  so the crates stay on `cruet` 1, as Loco does (T-162).
+- The table and column names that the SeaORM schema helpers make are held by a test in each
+  crate (SEA-1, MYO-11, SLO-10), so that no later `cruet` changes one unseen. None failed
+  when `cruet` 2 was tried (T-162).
 - The MySQL and SQLite queues have the two heartbeat tests that only the Postgres one had
   (T-161): a run whose heartbeats hang, or all fail, stops two heartbeats before another
   worker may take its job. Both queues already did.

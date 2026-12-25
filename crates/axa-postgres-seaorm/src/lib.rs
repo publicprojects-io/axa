@@ -458,8 +458,8 @@ pub async fn pending<M: MigratorTrait>(pool: &Pool) -> Result<Vec<String>, DbErr
 /// development and test, and only when confirmed.
 ///
 /// What goes is `Migrator::fresh`'s choice: tables, the views on them, and enum types. A
-/// view on no table stays, so a migration that makes one should use
-/// `CREATE OR REPLACE VIEW`.
+/// view on no table makes it fail, as SeaORM tries to drop the view's type and not the
+/// view: drop such a view first.
 ///
 /// # Errors
 ///
