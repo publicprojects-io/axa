@@ -10,7 +10,7 @@ the visitor.
 
 ```toml
 [dependencies]
-axa = { version = "0.30", features = ["minijinja"] }
+axa = { version = "0.31", features = ["minijinja"] }
 ```
 
 ```rust

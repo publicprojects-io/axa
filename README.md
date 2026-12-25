@@ -17,7 +17,7 @@ Add it from crates.io:
 
 ```toml
 [dependencies]
-axa = "0.30"
+axa = "0.31"
 ```
 
 ### Always included
@@ -876,8 +876,8 @@ how to move a service across.
 
 ## Upgrading Axa
 
-For the unreleased queue and outbox changes, read
-[Upgrading from Axa 0.30](help/upgrading-from-0.30/index.md) before deploying workers.
+Before upgrading the queues and outbox from 0.30, read
+[Upgrading to Axa 0.31](help/upgrading-to-0.31/index.md).
 
 To upgrade from 0.29, read [Upgrading to Axa 0.30](help/upgrading-to-0.30/index.md),
 from 0.28, [Upgrading to Axa 0.29](help/upgrading-to-0.29/index.md),

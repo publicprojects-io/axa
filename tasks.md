@@ -9,7 +9,7 @@ dependency** names a crate to raise first (P-6). **Sources** are the studies in
 
 | Id | Status | Priority | Effort | Work and acceptance criteria |
 |---|---|---|---|---|
-| T-167 | Fixed, unreleased | High | M | **Claims, retries and migrations (A42 to A49).** The idempotency and outbox tests cover delayed claims and the relay keeps reporting in through settlement. The queue tests cover conflicting indexes, mixed schedule versions and shutdown at the attempt limit. All four retry policies reach their duration cap. Outbox setup upgrades the time guards and tenant ordering index. See [Upgrading from 0.30](help/upgrading-from-0.30/index.md). |
+| T-167 | Done, 25 December 2026 (0.31.0) | High | M | **Claims, retries and migrations (A42 to A49).** The idempotency and outbox tests cover delayed claims and the relay keeps reporting in through settlement. The queue tests cover conflicting indexes, mixed schedule versions and shutdown at the attempt limit. All four retry policies reach their duration cap. Outbox setup upgrades the time guards and tenant ordering index. See [Upgrading to 0.31](help/upgrading-to-0.31/index.md). |
 
 T-159 remains open. The coverage tools now exclude Rust standard library sources.
 The 24 December report covers 39,902 of 40,913 repository lines (97.53%).

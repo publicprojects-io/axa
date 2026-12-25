@@ -7,9 +7,9 @@ The crate documentation has the rules, and section 4.17 of the
 [spec](../../spec/index.md#417-outbox) has what is proved.
 
 ```toml
-axa = { version = "0.30", features = ["outbox"] }
+axa = { version = "0.31", features = ["outbox"] }
 # Or, to seal payloads at rest:
-axa = { version = "0.30", features = ["outbox-encryption"] }
+axa = { version = "0.31", features = ["outbox-encryption"] }
 ```
 
 `axa-transactional-outbox` 0.2 keeps a **record**. What a service delivered, what it refused, and what
@@ -23,7 +23,7 @@ schema, run `axa::outbox::SETUP_STATEMENTS` in a migration, in order, and call
 `Outbox::connect_existing`, which refuses to start if a table, an index, or a trigger is
 missing or turned off. They need Postgres 14 or later.
 
-When [upgrading from 0.30](../upgrading-from-0.30/index.md), rerun setup
+When [upgrading from 0.30](../upgrading-to-0.31/index.md), rerun setup
 for the time guards and the ordering index. The first lease is dated after
 the batch's decisions, and `run` reports in throughout settlement.
 

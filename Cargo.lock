@@ -569,7 +569,7 @@ dependencies = [
 
 [[package]]
 name = "axa"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "async-trait",
  "axa-accepts-version-negotiation",
@@ -687,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "axa-idempotency-key"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "axa-problem",
  "axum",
@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "axa-mysql-job-queue"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "croner",
  "jiff 1.1.1",
@@ -896,7 +896,7 @@ dependencies = [
 
 [[package]]
 name = "axa-postgres-job-queue"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "croner",
  "jiff 1.1.1",
@@ -1007,7 +1007,7 @@ dependencies = [
 
 [[package]]
 name = "axa-sqlite-job-queue"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "croner",
  "jiff 1.1.1",
@@ -1066,7 +1066,7 @@ dependencies = [
 
 [[package]]
 name = "axa-test"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "authentication-verifier",
  "axa",
@@ -1099,7 +1099,7 @@ dependencies = [
 
 [[package]]
 name = "axa-transactional-outbox"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "chacha20poly1305",
  "sea-orm",

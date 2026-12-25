@@ -29,7 +29,7 @@ Read these rather than guessing at an API:
 | Everything Axa provides, with examples | [README](https://github.com/publicprojects-io/axa/blob/main/README.md) |
 | Exact behaviour, and the test proving it | [Specification](https://github.com/publicprojects-io/axa/blob/main/spec/index.md) |
 | What changed between versions | [Changelog](https://github.com/publicprojects-io/axa/blob/main/CHANGELOG.md) |
-| Unreleased queue and outbox migration | [Upgrading from 0.30](../../help/upgrading-from-0.30/index.md) |
+| Queue and outbox migration for 0.31 | [Upgrading to 0.31](../../help/upgrading-to-0.31/index.md) |
 | Upgrading to 0.30 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.30/index.md) |
 | Upgrading to 0.29 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.29/index.md) |
 | Upgrading from an older version | One guide per version, `help/upgrading-to-0.N/index.md`, in [help](https://github.com/publicprojects-io/axa/tree/main/help) |
@@ -42,7 +42,7 @@ Read these rather than guessing at an API:
 
 ```toml
 [dependencies]
-axa = { version = "0.30", features = ["postgres-sqlx", "queue"] }
+axa = { version = "0.31", features = ["postgres-sqlx", "queue"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
@@ -385,7 +385,7 @@ stops reading a response is dropped after `SEND_STALL_TIMEOUT_SECONDS`, 60 by de
 - Queue arguments are stored in plain text, so never put a secret in them.
 - `Queue::connect` runs DDL at boot. Where a service's role may not, run
   `queue::SETUP_STATEMENTS` in a migration and call `Queue::connect_existing`.
-- On the unreleased version, check migrated Postgres and SQLite queues for
+- From 0.31, check migrated Postgres and SQLite queues for
   extra unique indexes that retain completed keys. Only a queue's first sync
   can replace a schedule definition. Stop old versions before changing it.
 - `QueueOptions::workers` is how many jobs a process runs at once. `queue.limit::<_, W>(n)`

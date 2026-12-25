@@ -7,7 +7,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! axa = { version = "0.30", features = ["maud"] }
+//! axa = { version = "0.31", features = ["maud"] }
 //! maud = "0.28"
 //! ```
 //!

@@ -1,7 +1,8 @@
-# Upgrading from Axa 0.30
+# Upgrading to Axa 0.31
 
-These changes are unreleased. Services using the outbox or job queues should
-check their migrations before deploying new workers.
+For a service on 0.30, set `axa = "0.31"` and, if used, `axa-test = "0.22"`.
+Services using the outbox or job queues should check their migrations before
+deploying new workers. The minimum Rust version remains 1.99.
 
 ## Postgres outbox
 
