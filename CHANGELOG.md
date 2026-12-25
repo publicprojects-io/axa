@@ -7,14 +7,15 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.30.0] - 2026-12-25
 
-A faster Postgres job queue, `maud` 0.28, and `cruet` 2. **A service whose migrations call
+A fix for signed-in users being signed out, a faster Postgres job queue, `maud` 0.28, and
+`cruet` 2. **A service whose migrations call
 `axa::schema` must check its table names before it upgrades**, as some change.
 [Upgrading to Axa 0.30](help/upgrading-to-0.30/index.md) says how, and what else to do.
 
 This covers `axa` 0.30.0, `axa-test` 0.21.0, `axa-maud-templates` 0.2.0,
 `axa-mysql-seaorm` 0.3.0, `axa-postgres-job-queue` 0.8.0, `axa-postgres-seaorm` 0.5.0,
-`axa-sqlite-seaorm` 0.2.0, and `axa-storage-with-apache-arrow-and-aws` 0.1.6. Every other
-crate keeps its published version.
+`axa-sqlite-seaorm` 0.2.0, `axa-storage-with-apache-arrow-and-aws` 0.1.6, and
+`axa-web-session` 0.4.1. Every other crate keeps its published version.
 
 ### Changed
 
@@ -48,6 +49,14 @@ crate keeps its published version.
 
 ### Fixed
 
+- **Requests sent at once with one session cookie no longer sign the user out** (SES-16).
+  In `axa-web-session` 0.4.0, with sessions in a database, a page that sent several requests
+  together could find its session gone, and its row deleted. `axum_session` counted requests
+  that read the session at the same time as one, so the first to end took it from the others,
+  and it emptied a session in use when another request joined. Requests with one cookie now
+  take turns at reading and at writing the session, while their handlers run together, and
+  keep each other's changes. **A service on 0.29 gets this by `cargo update`.** Sessions held
+  in memory alone were not affected.
 - The service template, nine guides, and two crates' READMEs ask for this version. They still
   named 0.28 or 0.27, so a new service began on an old version, and CI built the template
   against the published `axa` and not this repository's. A test now holds every

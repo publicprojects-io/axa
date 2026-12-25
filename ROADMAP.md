@@ -12,6 +12,8 @@ This document outlines the planned development path for axa. See
 ## Recently Completed
 
 ### Version 0.30.0
+- Requests sent at once with one session cookie no longer sign the user out, in
+  `axa-web-session` 0.4.1 (`SES-16`)
 - The Postgres job queue finds abandoned jobs through an index (`WRK-51`, `T-160`)
 - `maud` 0.28, `cruet` 2, and `jsonschema` 0.67 (`T-162`). `cruet` 2 changes the names that
   the SeaORM schema helpers make from some words, which the upgrading guide covers

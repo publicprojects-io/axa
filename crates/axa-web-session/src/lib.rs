@@ -70,6 +70,9 @@
 //!
 //! - A request dropped part way, as when a client goes away or a timeout ends it, does
 //!   not stop a later [`sign_out`] from deleting the session.
+//! - Requests sent at once with one cookie, as a page sends them, share the session, and
+//!   none ends it for the others. They take turns at reading it and at writing it, and
+//!   their handlers run together.
 //! - A request still running when its session is signed out elsewhere does not write
 //!   the session back.
 //! - A session whose row cannot be read is not replaced with an empty one. The row is
@@ -92,7 +95,10 @@ use std::{
     future::poll_fn,
     marker::PhantomData,
     pin::{Pin, pin},
-    sync::{Arc, Mutex, PoisonError, Weak},
+    sync::{
+        Arc, Mutex, PoisonError, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -104,6 +110,7 @@ pub use axum_session::{
 };
 #[cfg(feature = "postgres")]
 pub use axum_session_sqlx::{SessionPgPool, SessionPgSession, SessionPgSessionStore};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tower_layer::{Layer, Stack};
 use tower_service::Service;
 use uuid::Uuid;
@@ -561,8 +568,52 @@ where
 
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
-/// The stores of the requests now running, each by the session cookie they sent.
-type Live<T> = Arc<Mutex<HashMap<String, Weak<SessionStore<T>>>>>;
+/// What requests that sent the same session cookie share while any of them runs.
+struct Shared<T>
+where
+    T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
+{
+    store: SessionStore<T>,
+    turns: Arc<AsyncMutex<()>>,
+    /// Whether a request has read the session into `store`, so the next may not.
+    read: AtomicBool,
+}
+
+/// What the requests now running share, by the session cookie they sent.
+type Live<T> = Arc<Mutex<HashMap<String, Weak<Shared<T>>>>>;
+
+/// A request's turn at what it shares, taken while `axum_session` reads the session into the
+/// store, and again while it writes it back, but not while the handler runs.
+///
+/// `axum_session` puts a session it has read in the store with a count of one, whatever was
+/// there. Two requests that read at once would then count as one, and the first to end would
+/// take the session from the other, which ends by deleting its row. The end is the same: a
+/// request that comes between the count reaching zero and the session's removal loses it.
+#[derive(Clone)]
+struct Turn {
+    turns: Arc<AsyncMutex<()>>,
+    taken: Arc<Mutex<Option<OwnedMutexGuard<()>>>>,
+}
+
+impl Turn {
+    fn new(turns: &Arc<AsyncMutex<()>>) -> Self {
+        Self {
+            turns: Arc::clone(turns),
+            taken: Arc::default(),
+        }
+    }
+
+    /// Wait for a turn, and hold it until [`Turn::end`], or until the request is over and has
+    /// dropped this, however it ends.
+    async fn take(&self) {
+        let turn = Arc::clone(&self.turns).lock_owned().await;
+        *self.taken.lock().unwrap_or_else(PoisonError::into_inner) = Some(turn);
+    }
+
+    fn end(&self) {
+        *self.taken.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
 
 /// The part of [`layer`] that runs `axum_session`, and decides how long what it holds in
 /// memory lasts.
@@ -570,7 +621,7 @@ type Live<T> = Arc<Mutex<HashMap<String, Weak<SessionStore<T>>>>>;
 /// `axum_session` counts the requests using each session, and deletes one only when the
 /// count is zero. A request dropped part way is never taken off the count. So with a
 /// database, requests share a store only while they run, and only with those that sent
-/// the same cookie, and the count goes with it.
+/// the same cookie, and the count goes with it. They take turns at reading it and writing it.
 pub struct SessionScope<T>
 where
     T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
@@ -608,8 +659,8 @@ struct Hold<T>
 where
     T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
 {
-    store: Arc<SessionStore<T>>,
-    shared: Option<(String, Live<T>)>,
+    shared: Arc<Shared<T>>,
+    listed: Option<(String, Live<T>)>,
 }
 
 impl<T> Drop for Hold<T>
@@ -617,10 +668,10 @@ where
     T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
 {
     fn drop(&mut self) {
-        if let Some((cookie, live)) = &self.shared {
+        if let Some((cookie, live)) = &self.listed {
             let mut live = live.lock().unwrap_or_else(PoisonError::into_inner);
             // A store is only ever taken up under this lock, so one hold is this one.
-            if Arc::strong_count(&self.store) == 1 {
+            if Arc::strong_count(&self.shared) == 1 {
                 live.remove(cookie);
             }
         }
@@ -636,8 +687,12 @@ where
     async fn hold(&self, cookie: Option<String>) -> Result<Hold<T>, SessionError> {
         if !self.store.is_persistent() {
             return Ok(Hold {
-                store: Arc::new(self.store.clone()),
-                shared: None,
+                shared: Arc::new(Shared {
+                    store: self.store.clone(),
+                    turns: Arc::default(),
+                    read: AtomicBool::new(false),
+                }),
+                listed: None,
             });
         }
         let config = self
@@ -645,16 +700,24 @@ where
             .config
             .clone()
             .with_database_initiation(false)
-            .with_memory_lifetime(time::Duration::ZERO);
-        let own = Arc::new(SessionStore::new(self.store.client.clone(), config).await?);
+            .with_memory_lifetime(time::Duration::ZERO)
+            // A session just read has no expiry of its own yet, so this check would empty
+            // it, for every request using it, when another request joins them. The database
+            // answers no expired row, and this store does not outlive its requests.
+            .with_clear_check_on_load(false);
+        let own = Arc::new(Shared {
+            store: SessionStore::new(self.store.client.clone(), config).await?,
+            turns: Arc::default(),
+            read: AtomicBool::new(false),
+        });
         let Some(cookie) = cookie else {
             return Ok(Hold {
-                store: own,
-                shared: None,
+                shared: own,
+                listed: None,
             });
         };
         let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
-        let store = if let Some(held) = live.get(&cookie).and_then(Weak::upgrade) {
+        let shared = if let Some(held) = live.get(&cookie).and_then(Weak::upgrade) {
             held
         } else {
             live.insert(cookie.clone(), Arc::downgrade(&own));
@@ -662,8 +725,8 @@ where
         };
         drop(live);
         Ok(Hold {
-            store,
-            shared: Some((cookie, Arc::clone(&self.live))),
+            shared,
+            listed: Some((cookie, Arc::clone(&self.live))),
         })
     }
 }
@@ -718,7 +781,8 @@ where
 
 /// Why a request was stopped before `axum_session` could write its session.
 enum Stopped<B> {
-    /// Its session's row is there and was not read. Run it again.
+    /// Its session is not as its row is: the row is there and was not read, or is gone and
+    /// the session was in memory. Run it again.
     Again(http::Request<B>),
     /// The database failed.
     Unavailable,
@@ -730,6 +794,9 @@ enum Stopped<B> {
 struct Stop<B> {
     /// Whether the request may still be run again.
     may_repeat: bool,
+    /// Whether the session may have been in memory already, for a request still running.
+    joined: bool,
+    turn: Turn,
     slot: Arc<Mutex<Option<Stopped<B>>>>,
 }
 
@@ -737,6 +804,8 @@ impl<B> Clone for Stop<B> {
     fn clone(&self) -> Self {
         Self {
             may_repeat: self.may_repeat,
+            joined: self.joined,
+            turn: self.turn.clone(),
             slot: Arc::clone(&self.slot),
         }
     }
@@ -808,13 +877,18 @@ where
                         return Ok(unavailable());
                     }
                 };
+                // Taken for the reading. [`SignInDeadlineService`] ends it before the handler
+                // runs, and takes another for the writing, which ends here.
+                let turn = Turn::new(&hold.shared.turns);
+                turn.take().await;
                 let stop = Stop {
                     may_repeat,
+                    joined: hold.shared.read.swap(true, Ordering::SeqCst),
+                    turn,
                     slot: Arc::default(),
                 };
                 request.extensions_mut().insert(stop.clone());
-                let mut service =
-                    SessionLayer::new(SessionStore::clone(&hold.store)).layer(inner.clone());
+                let mut service = SessionLayer::new(hold.shared.store.clone()).layer(inner.clone());
                 poll_fn(|cx| service.poll_ready(cx)).await?;
                 let mut answer = pin!(service.call(request));
                 let ended = poll_fn(|cx| {
@@ -1044,8 +1118,14 @@ where
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
         Box::pin(async move {
-            let (Some(session), Some(stop)) = (session, stop) else {
-                return inner.call(request).await;
+            let (session, stop) = match (session, stop) {
+                (Some(session), Some(stop)) => (session, stop),
+                (_, stop) => {
+                    if let Some(stop) = stop {
+                        stop.turn.end();
+                    }
+                    return inner.call(request).await;
+                }
             };
             let client = session.get_store().client.clone();
             if let Some(client) = &client
@@ -1067,10 +1147,26 @@ where
                     Err(error) => return stop.unavailable(&error).await,
                 }
             }
+            if let Some(client) = &client
+                && stop.joined
+                && stop.may_repeat
+                && is_marked(&session)
+            {
+                // Not read for this request, so it may have ended on another replica since.
+                let id = session.get_session_id();
+                match client.exists(&id, &deadline.table_name).await {
+                    Ok(true) => {}
+                    Ok(false) => return stop.stop(Stopped::Again(request)).await,
+                    Err(error) => return stop.unavailable(&error).await,
+                }
+            }
             deadline.apply(&session, sent_cookie);
             let kept = is_marked(&session);
             let signed_in = session.get::<u64>(SIGNED_IN_KEY);
-            let response = inner.call(request).await?;
+            stop.turn.end();
+            let response = inner.call(request).await;
+            stop.turn.take().await;
+            let response = response?;
             if let Some(client) = &client
                 && let Err(error) = deadline.settle(client, &session, kept, signed_in).await
             {
@@ -1171,9 +1267,9 @@ mod tests {
         let second = hold(Some("one".to_string())).await;
         let other = hold(Some("two".to_string())).await;
         let none = hold(None).await;
-        assert!(Arc::ptr_eq(&first.store, &second.store));
-        assert!(!Arc::ptr_eq(&first.store, &other.store));
-        assert!(!Arc::ptr_eq(&first.store, &none.store));
+        assert!(Arc::ptr_eq(&first.shared, &second.shared));
+        assert!(!Arc::ptr_eq(&first.shared, &other.shared));
+        assert!(!Arc::ptr_eq(&first.shared, &none.shared));
         assert_eq!(kept(), 2);
         drop(first);
         assert_eq!(kept(), 2, "a request that sent it is still running");

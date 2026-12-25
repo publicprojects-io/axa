@@ -5,8 +5,10 @@ This covers a service on 0.29. A service that uses neither SeaORM's schema helpe
 `axa::schema` in its migrations must [check its table names first](#check-the-names-of-your-tables).
 The [changelog](../../CHANGELOG.md) says what each change is for.
 
-A service on 0.29 that runs `cargo update` gets none of this, as each crate that changed what
-it does moved by a minor version.
+A service on 0.29 that runs `cargo update` gets none of this but one fix, as each crate that
+changed what it does moved by a minor version. The fix is `axa-web-session` 0.4.1. **With
+sessions in a database, 0.4.0 could sign a user out when their browser sent several requests at
+once** (SES-16), so run `cargo update -p axa-web-session` now if you cannot upgrade yet.
 
 ## Check the names of your tables
 

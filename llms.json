@@ -534,7 +534,7 @@
     },
     {
       "name": "axa-web-session",
-      "version": "0.4.0",
+      "version": "0.4.1",
       "description": "Web sessions for Axum services over axum_session, with safe defaults.",
       "feature": "session",
       "readme": "crates/axa-web-session/README.md"
