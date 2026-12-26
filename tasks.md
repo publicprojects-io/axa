@@ -5,6 +5,15 @@ change carries the spec edit, the code edit, and the test. **Effort** is S, M, o
 dependency** names a crate to raise first (P-6). **Sources** are the studies in
 [`spec/compare/`](spec/compare/index.md) that point to it.
 
+## Containerization with Podman, 26 December 2026
+
+| Id | Status | Priority | Effort | Work and acceptance criteria |
+|---|---|---|---|---|
+| T-168 | Done, 26 December 2026 (0.31.1) | High | M | **Rootless Podman `FROM scratch` containerization.** Added [`spec/containerization-with-podman`](spec/containerization-with-podman/index.md), [`help/containerization-with-podman`](help/containerization-with-podman/index.md), `bin/check-containers` (P1–P10 + `--selftest`), `templates/service-template/Containerfile` (static MUSL + `cargo-auditable` `.dep-v0` -> `FROM scratch` as `65532:65532`), `bin/container-*` lifecycle scripts, `deploy/base`, `deploy/zot`, digest-pinned loopback-only `podman-compose.yml` / `.devcontainer/`, and MSSQL `axa_test` auto-creation in tests. Verified 4-step independence test on `linux/arm64`. |
+| T-169 | Open | Low | S | **Native `linux/amd64` container verification.** Run `templates/service-template/bin/container-test-independence` natively on `linux/amd64` and exercise `templates/service-template/deploy/base/build-debian-base.sh` (`mmdebstrap` + `buildah`) on a Debian x86-64 host when a service needs a non-`scratch` base. |
+| T-170 | Open | Low | S | **Cooldown-held and upstream-bound dependency updates.** Take updates that were inside the publish-age / Dependabot cooldown on 26 December 2026 once aged (`arrow` 60.3, `axum_session` 0.23.3, `mssql` 4.3.1, `curve25519-dalek` 5.1.1, `taiki-e/install-action` 2.91.10), and lift the three upstream-bound holds (`jsonwebtoken` 9 / `reqwest` 0.12 when `axum-keycloak-auth` moves; `libsqlite3-sys` 0.41 when `sqlx` moves). |
+| T-171 | Open | Low | S | **Fast offline failure in `examples/multi-tenant`.** Bound `acquire_timeout` in `examples/multi-tenant`'s `unused_pool()` so `one_tenant_using_up_its_limit_leaves_the_others_theirs` fails fast when no Postgres server is listening on `localhost:5432` instead of retrying `ECONNREFUSED` for 30s per request across the 1-minute rate-limit window. |
+
 ## Audit of 25 December 2026
 
 | Id | Status | Priority | Effort | Work and acceptance criteria |
