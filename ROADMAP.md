@@ -5,11 +5,17 @@ This document outlines the planned development path for axa. See
 
 ---
 
-## Current Version: 0.31.0
+## Current Version: 0.31.1
 
 ---
 
 ## Recently Completed
+
+### Version 0.31.1
+- Rootless Podman `FROM scratch` containerization, `bin/check-containers` policy checks
+  (P1–P10), and hardened digest-pinned loopback-only `podman-compose.yml` /
+  `.devcontainer/`
+- Dependency updates within the two-day publish age and `taiki-e/install-action` 2.91.5
 
 ### Version 0.31.0
 - Idempotency leases start after lock waits. The outbox reports in through settlement

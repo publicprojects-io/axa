@@ -569,7 +569,7 @@ dependencies = [
 
 [[package]]
 name = "axa"
-version = "0.31.0"
+version = "0.31.1"
 dependencies = [
  "async-trait",
  "axa-accepts-version-negotiation",
@@ -1066,7 +1066,7 @@ dependencies = [
 
 [[package]]
 name = "axa-test"
-version = "0.22.0"
+version = "0.22.1"
 dependencies = [
  "authentication-verifier",
  "axa",

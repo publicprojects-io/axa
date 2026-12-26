@@ -159,7 +159,7 @@ report includes `docs/coverage/run.txt` with the source revision, toolchain,
 test selection and configured services. Compare runs with the same suites.
 
 The repository is a Cargo workspace (`members = ["crates/*"]`, 39 `axa-*` crates plus the
-root `axa` crate; current version 0.31.0). `make check` runs fmt, lint, test and doc;
+root `axa` crate; current version 0.31.1). `make check` runs fmt, lint, test and doc;
 `make test-fast` uses nextest; `make test-ignored` (via [`bin/test-ignored`](../../bin/test-ignored),
 taking `SUITE=<name>`) and `make test-databases` run the `#[ignore]` suites against
 podman-composed services (`podman-compose.yml`, never Docker Desktop); `make semver` (via

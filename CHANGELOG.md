@@ -5,6 +5,11 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.31.1] - 2026-12-26
+
+This release covers `axa` 0.31.1 and `axa-test` 0.22.1. Every other crate keeps its
+published version.
+
 ### Added
 
 - **Rootless Podman `FROM scratch` containerization and policy enforcement**
@@ -32,6 +37,9 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `axa_test` via `master` in `crates/axa-mssql/tests/mssql.rs` and
   `tests/other_databases.rs`, and added `docker`/`docker-compose` entries to
   `.github/dependabot.yml`.
+- Dependencies and CI: updated `Cargo.lock` within the two-day publish age (`croner`
+  5.1.2, `mssql` 4.2.0, `thiserror` 2.0.24, `uuid` 1.30.0, `zstd` 0.14.6) and bumped
+  `taiki-e/install-action` to 2.91.5.
 
 ## [0.31.0] - 2026-12-25
 

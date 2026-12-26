@@ -55,7 +55,7 @@ A validated system changes only on purpose. Pin Axa exactly, commit the lockfile
 treat an upgrade as a change under your own change control:
 
 ```toml
-axa = { version = "=0.31.0", features = ["postgres-sqlx", "queue"] }
+axa = { version = "=0.31.1", features = ["postgres-sqlx", "queue"] }
 ```
 
 Before an upgrade, read the changelog entry and the upgrading guide, whose first

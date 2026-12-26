@@ -1,6 +1,6 @@
 # Axa documentation
 
-Where to find things, in the order most people need them. This matches Axa 0.31.0.
+Where to find things, in the order most people need them. This matches Axa 0.31.1.
 
 ## Try it
 
