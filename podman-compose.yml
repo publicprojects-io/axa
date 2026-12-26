@@ -107,7 +107,7 @@ services:
   s3:
     # Human-readable version: RustFS 1.0.6 (S3-compatible endpoint)
     # Upstream image manages data directory initialization inside /data.
-    image: docker.io/rustfs/rustfs:1.0.6@sha256:ee717072290bec9b11abfc0365f8310b00df1cd9b3639943edae47bdef05044a
+    image: docker.io/rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
     container_name: axa-s3
     environment:
       RUSTFS_ACCESS_KEY: axatest
