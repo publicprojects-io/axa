@@ -52,7 +52,7 @@ services:
   mysql:
     # Human-readable version: MySQL 8.4 LTS (8.4)
     # Upstream entrypoint creates runtime directories and initializes volume ownership.
-    image: docker.io/library/mysql:8.4@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
+    image: docker.io/library/mysql:26.7@sha256:625f74ddf93652d9d0f8d4ea7d741b9189554a5e96d27bb770abd0902d89c6e3
     container_name: axa-mysql
     environment:
       MYSQL_ROOT_PASSWORD: axa
