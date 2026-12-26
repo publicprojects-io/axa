@@ -127,7 +127,7 @@ services:
     # Human-readable version: Microsoft SQL Server 2022 (2022-latest, linux/amd64)
     # The same image as CI's SQL Server job. It is built for x86-64 only, so on Apple
     # silicon it runs under emulation. Upstream image writes state under /var/opt/mssql.
-    image: mcr.microsoft.com/mssql/server:2022-latest@sha256:aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff
+    image: mcr.microsoft.com/mssql/server:2025-latest@sha256:8b39805405ae65bd6342cc9e848ee8fe33f7af819b85899654610c368ebfb901
     platform: linux/amd64
     container_name: axa-mssql
     environment:
