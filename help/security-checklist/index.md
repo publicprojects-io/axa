@@ -231,6 +231,14 @@ The listing is [a tested file](../../tests/response_policy/service.rs), and
       [`axa-http-client`](../../crates/axa-http-client), which refuses private and
       internal addresses.
 
+## Containers
+
+- [ ] Build and run with rootless Podman, a `Containerfile`, and an explicit non-root
+      numeric `USER`, read-only root filesystem, `--cap-drop=ALL`, and
+      `no-new-privileges` (see [Containerization with Podman](../containerization-with-podman/index.md)).
+- [ ] Pin external images by SHA-256 digest and keep secrets in mounted `*_FILE` paths,
+      never in build arguments or image layers.
+
 ## Left to the service
 
 Input validation beyond types and limits, authorization of each record, output

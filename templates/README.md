@@ -22,7 +22,8 @@ The **service-template** provides a complete foundation for building production-
 - CI pipeline (GitHub Actions)
 - Pre-commit hooks
 - Dev container for VS Code
-- Podman Compose for local development
+- Podman Compose for local development (hardened, loopback-only)
+- Multi-stage `FROM scratch` static MUSL OCI `Containerfile`, lifecycle scripts (`bin/container-*`), shared Debian `mmdebstrap` base recipe (`deploy/base/`), and self-hosted `zot` registry config (`deploy/zot/`)
 - Documentation structure (architecture, API)
 
 ### Quick Start
@@ -33,7 +34,7 @@ Copy the directory out of the axa repository, rename it, and run it:
 cp -R templates/service-template ../your-service
 cd ../your-service
 git init
-cargo run
+cargo run -- start
 ```
 
 Then replace `service-template` and `service_template` with your service's name, as

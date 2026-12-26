@@ -1,49 +1,77 @@
 version: '3.8'
 
-# Development database services for service-template
+# Hardened Podman Compose stack for service-template (loopback-only ports).
 # Use: podman-compose -f podman-compose.yml up -d
+#
+# Supply-chain note: postgres and redis upstream official images live on docker.io;
+# they are pinned by SHA-256 digest and flagged with independent signed-package
+# alternatives in deploy/base/README.md and Axa's help/containerization-with-podman/index.md.
 
 services:
   postgres:
-    image: postgres:19-alpine
+    # Human-readable version: PostgreSQL 19 (19-alpine)
+    # Upstream image initializes volume ownership on first boot, so rootfs stays writable.
+    image: docker.io/library/postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
     container_name: service-template-postgres
     environment:
       POSTGRES_USER: service
       POSTGRES_PASSWORD: service
       POSTGRES_DB: service_dev
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       # Postgres 18 and later keep their data in a versioned directory under this one.
       # The image refuses to start on another major version's data, so each major
       # version has its own volume: the Postgres 18 volume, `postgres_data`, is left as
       # it was, to move with `pg_upgrade` or delete with `podman volume rm`.
       - postgres_19_data:/var/lib/postgresql
+    networks:
+      - backend
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U service -d service_dev"]
       interval: 5s
       timeout: 5s
       retries: 5
+    security_opt:
+      - no-new-privileges:true
+    cpus: 1.0
+    mem_limit: 512m
+    pids_limit: 256
     restart: unless-stopped
 
   redis:
-    image: redis:8-alpine
+    # Human-readable version: Redis 8 (8-alpine)
+    image: docker.io/library/redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
     container_name: service-template-redis
+    user: "999:999"
+    read_only: true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
+    networks:
+      - backend
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 5s
       retries: 5
+    security_opt:
+      - no-new-privileges:true
+    cpus: 0.5
+    mem_limit: 256m
+    pids_limit: 128
     restart: unless-stopped
 
   # Optional: MySQL
   # Uncomment if you need MySQL
   # mysql:
-  #   image: mysql:8.4
+  #   # Human-readable version: MySQL 8.4 LTS (8.4)
+  #   image: docker.io/library/mysql:8.4@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
   #   container_name: service-template-mysql
   #   environment:
   #     MYSQL_ROOT_PASSWORD: root
@@ -51,15 +79,26 @@ services:
   #     MYSQL_PASSWORD: service
   #     MYSQL_DATABASE: service_dev
   #   ports:
-  #     - "3306:3306"
+  #     - "127.0.0.1:3306:3306"
   #   volumes:
   #     - mysql_data:/var/lib/mysql
+  #   networks:
+  #     - backend
   #   healthcheck:
   #     test: ["CMD", "mysqladmin", "ping", "-U", "service", "-pservice"]
   #     interval: 5s
   #     timeout: 5s
   #     retries: 5
+  #   security_opt:
+  #     - no-new-privileges:true
+  #   cpus: 1.0
+  #   mem_limit: 1024m
+  #   pids_limit: 512
   #   restart: unless-stopped
+
+networks:
+  backend:
+    internal: true
 
 volumes:
   postgres_19_data:

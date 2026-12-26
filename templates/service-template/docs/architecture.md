@@ -24,15 +24,20 @@ code is its routes:
 ```text
 service-template/
 ├── Cargo.toml
+├── Containerfile        # Multi-stage Fedora 43 -> static MUSL FROM scratch image
+├── bin/                 # Podman build, test, scan, sign, verify, publish, cache, digests
+├── deploy/
+│   ├── base/            # Minimal Debian base recipe (mmdebstrap + buildah)
+│   └── zot/             # Self-hosted replaceable OCI registry (Project Zot)
 ├── src/
-│   ├── main.rs          # Settings, logger, and server
+│   ├── main.rs          # CLI, settings, *_FILE secrets, logger, and server
 │   └── routes.rs        # The service's routes
 ├── docs/
 │   ├── api.md           # What the service answers
 │   └── architecture.md  # This page
-├── .github/workflows/   # CI
+├── .github/workflows/   # CI and weekly container rescan
 ├── .devcontainer/       # Dev container
-└── podman-compose.yml   # Local Postgres and Redis
+└── podman-compose.yml   # Local Postgres and Redis (loopback-only, hardened)
 ```
 
 ## Settings

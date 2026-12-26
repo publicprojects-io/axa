@@ -24,8 +24,40 @@ fn uri() -> String {
     std::env::var("AXA_TEST_MSSQL_URL").expect("AXA_TEST_MSSQL_URL")
 }
 
+async fn ensure_test_database(uri: &str) {
+    let mut is_axa_test = false;
+    let master_uri = uri
+        .split(';')
+        .map(|part| {
+            if let Some((key, val)) = part.split_once('=')
+                && key.trim().eq_ignore_ascii_case("database")
+                && val.trim().eq_ignore_ascii_case("axa_test")
+            {
+                is_axa_test = true;
+                format!("{key}=master")
+            } else {
+                part.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    if is_axa_test {
+        let master = connect(&PoolConfig::new(master_uri))
+            .await
+            .expect("connect to master");
+        exec(
+            &master,
+            "IF DB_ID(N'axa_test') IS NULL CREATE DATABASE axa_test",
+        )
+        .await
+        .expect("create axa_test");
+    }
+}
+
 async fn database() -> Pool {
-    connect(&PoolConfig::new(uri())).await.expect("connect")
+    let uri = uri();
+    ensure_test_database(&uri).await;
+    connect(&PoolConfig::new(uri)).await.expect("connect")
 }
 
 const ITEMS: Migration = Migration::new(

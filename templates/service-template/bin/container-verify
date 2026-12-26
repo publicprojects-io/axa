@@ -1,0 +1,100 @@
+#!/bin/sh
+# Offline verification of a container release bundle against a separately trusted
+# OpenSSH allowed_signers file: checks the signature, every OCI archive SHA-256
+# and inner blob digest, OCI manifest digest, SBOM SHA-256, and SLSA v1.0
+# provenance subject digest.
+#
+# Usage:
+#   bin/container-verify --allowed-signers FILE --signer IDENTITY [DIR]
+set -eu
+
+allowed_signers=""
+signer=""
+dir=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --allowed-signers) allowed_signers=$2; shift 2 ;;
+    --signer) signer=$2; shift 2 ;;
+    -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
+    *) dir=$1; shift ;;
+  esac
+done
+
+dir=${dir:-target/containers}
+[ -n "$allowed_signers" ] || { echo "--allowed-signers is required" >&2; exit 2; }
+[ -n "$signer" ] || { echo "--signer is required" >&2; exit 2; }
+[ -f "$allowed_signers" ] || { echo "allowed_signers file not found: $allowed_signers" >&2; exit 1; }
+
+manifest="$dir/RELEASE-MANIFEST.json"
+sig="${manifest}.sig"
+[ -f "$manifest" ] || { echo "missing $manifest" >&2; exit 1; }
+[ -f "$sig" ] || { echo "missing $sig" >&2; exit 1; }
+
+echo "==> verifying OpenSSH signature (namespace axa-container)"
+ssh-keygen -Y verify \
+  -f "$allowed_signers" \
+  -I "$signer" \
+  -n axa-container \
+  -s "$sig" < "$manifest"
+
+echo "==> verifying archive, inner OCI blobs, SBOM, and provenance digests"
+python3 - "$dir" <<'PY'
+import hashlib, json, os, sys, tarfile
+
+bundle = sys.argv[1]
+with open(os.path.join(bundle, "RELEASE-MANIFEST.json"), encoding="utf-8") as fh:
+    manifest = json.load(fh)
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+images = manifest.get("images") or []
+if not images:
+    sys.exit("RELEASE-MANIFEST.json lists no images")
+
+for img in images:
+    archive_path = os.path.join(bundle, img["archive"])
+    if sha256_file(archive_path) != img["archiveSha256"]:
+        sys.exit(f"archive digest mismatch for {img['archive']}")
+
+    with tarfile.open(archive_path, "r") as tf:
+        index = json.load(tf.extractfile("index.json"))
+        manifest_digest = index["manifests"][0]["digest"]
+        if manifest_digest != img["manifestDigest"]:
+            sys.exit(f"manifest digest mismatch: {manifest_digest} != {img['manifestDigest']}")
+        for member in tf.getmembers():
+            if member.isfile() and member.name.startswith("blobs/sha256/"):
+                expected = member.name.split("/")[-1]
+                h = hashlib.sha256()
+                extracted = tf.extractfile(member)
+                assert extracted is not None
+                for chunk in iter(lambda: extracted.read(1 << 20), b""):
+                    h.update(chunk)
+                if h.hexdigest() != expected:
+                    sys.exit(f"inner OCI blob digest mismatch: {member.name}")
+
+    sbom_path = os.path.join(bundle, img["sbom"])
+    if sha256_file(sbom_path) != img["sbomSha256"]:
+        sys.exit(f"SBOM digest mismatch for {img['sbom']}")
+    with open(sbom_path, encoding="utf-8") as fh:
+        sbom = json.load(fh)
+    if sbom.get("bomFormat") != "CycloneDX" or not sbom.get("components"):
+        sys.exit(f"invalid CycloneDX SBOM: {img['sbom']}")
+
+    prov_path = os.path.join(bundle, img["provenance"])
+    if sha256_file(prov_path) != img["provenanceSha256"]:
+        sys.exit(f"provenance digest mismatch for {img['provenance']}")
+    with open(prov_path, encoding="utf-8") as fh:
+        prov = json.load(fh)
+    expected_hex = img["manifestDigest"].removeprefix("sha256:")
+    subj_hex = prov["subject"][0]["digest"]["sha256"]
+    if subj_hex != expected_hex:
+        sys.exit(f"provenance subject mismatch: {subj_hex} != {expected_hex}")
+
+print(f"container-verify passed: {len(images)} image(s) verified offline")
+PY

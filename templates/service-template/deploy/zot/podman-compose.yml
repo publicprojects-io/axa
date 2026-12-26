@@ -1,0 +1,30 @@
+version: '3.8'
+
+# Self-hosted replaceable OCI registry (Project Zot), bound to loopback by default.
+# Start: podman-compose -f deploy/zot/podman-compose.yml up -d
+# Publish: bin/container-publish --registry 127.0.0.1:5000/services --allowed-signers allowed_signers --signer <id> target/containers
+
+services:
+  zot:
+    # Human-readable version: Project Zot v2.1.24 (OCI Distribution Spec registry)
+    image: ghcr.io/project-zot/zot:v2.1.24@sha256:d8e106547699efc16c0267d7ff29efd7b17d93ecfc8c3b4d76437c2a690d9030
+    container_name: axa-zot-registry
+    read_only: true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+    ports:
+      - "127.0.0.1:5000:5000"
+    volumes:
+      - ./config.json:/etc/zot/config.json:ro
+      - zot_data:/var/lib/registry
+    security_opt:
+      - no-new-privileges:true
+    cpus: 1.0
+    mem_limit: 512m
+    pids_limit: 128
+    restart: unless-stopped
+
+volumes:
+  zot_data:

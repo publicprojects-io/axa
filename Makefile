@@ -1,7 +1,7 @@
 # Makefile for axa development
 # Provides common commands for building, testing, and development
 
-.PHONY: test-ignored test-databases test-coverage test-benchmarks semver sbom docs-listings test-fast all build test lint doc clean fmt check ci-minimum-supported-rust-version fuzz bench coverage mutants mutants-diff
+.PHONY: test-ignored test-databases test-coverage test-benchmarks semver sbom docs-listings check-containers test-fast all build test lint doc clean fmt check ci-minimum-supported-rust-version fuzz bench coverage mutants mutants-diff
 
 # Default target
 all: check
@@ -66,6 +66,11 @@ sbom:
 # Compiles every Rust listing in the pages under docs/ and help/, as CI does.
 docs-listings:
 	bin/docs-listings
+
+# Static policy check for Podman containerization rules P1-P10, including self-tests.
+check-containers:
+	python3 bin/check-containers --selftest
+	python3 bin/check-containers
 
 # Lint and format
 lint:

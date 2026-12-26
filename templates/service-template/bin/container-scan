@@ -1,0 +1,150 @@
+#!/bin/sh
+# Scan an OCI archive with Trivy using an explicit non-Google DB repository,
+# verify non-zero Rust package coverage (via .dep-v0 cargo-auditable metadata),
+# and block fixable HIGH/CRITICAL findings or known exploited vulnerabilities.
+#
+# Usage: bin/container-scan [--offline] <archive.oci.tar> [more.oci.tar ...]
+set -eu
+
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+ROOT_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd -P)
+EXC_FILE="$ROOT_DIR/container-vuln-exceptions.json"
+# Human-readable version: Aqua Trivy 0.77.0 (fallback when local trivy binary is absent)
+TRIVY_IMAGE="ghcr.io/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36"
+TRIVY_DB_REPO="ghcr.io/aquasecurity/trivy-db:2"
+
+offline=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --offline) offline=1; shift ;;
+    -h|--help) sed -n '2,6p' "$0"; exit 0 ;;
+    *) break ;;
+  esac
+done
+
+[ $# -gt 0 ] || { echo "usage: bin/container-scan [--offline] <archive.oci.tar> ..." >&2; exit 2; }
+
+tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/axa-trivy.XXXXXX")
+cleanup() { rm -rf "$tmp_dir"; }
+trap cleanup EXIT INT TERM
+
+for archive in "$@"; do
+  [ -f "$archive" ] || { echo "archive not found: $archive" >&2; exit 1; }
+  abs_archive=$(CDPATH='' cd -- "$(dirname -- "$archive")" && pwd -P)/$(basename -- "$archive")
+  report="$tmp_dir/report.json"
+
+  oci_dir="$tmp_dir/oci"
+  rm -rf "$oci_dir"
+  mkdir -p "$oci_dir"
+  # Trivy expects an extracted OCI Image Layout directory (index.json, oci-layout, blobs/).
+  tar -xf "$abs_archive" -C "$oci_dir"
+
+  echo "==> scanning $abs_archive (offline=$offline, db=$TRIVY_DB_REPO)"
+  if command -v trivy >/dev/null 2>&1; then
+    extra=""
+    if [ "$offline" -eq 1 ]; then
+      extra="--offline-scan --skip-db-update"
+    fi
+    # shellcheck disable=SC2086
+    trivy image \
+      --input "$oci_dir" \
+      --db-repository "$TRIVY_DB_REPO" \
+      --scanners vuln,secret,misconfig \
+      --pkg-types os,library \
+      --list-all-pkgs \
+      --format json \
+      --output "$report" \
+      $extra
+  else
+    extra=""
+    net_flag=""
+    if [ "$offline" -eq 1 ]; then
+      extra="--offline-scan --skip-db-update"
+      net_flag="--network=none"
+    fi
+    # shellcheck disable=SC2086
+    podman run --rm $net_flag \
+      -v "$oci_dir:/scan/oci:ro" \
+      -v "$tmp_dir:/out:rw" \
+      "$TRIVY_IMAGE" \
+      image \
+      --input /scan/oci \
+      --db-repository "$TRIVY_DB_REPO" \
+      --scanners vuln,secret,misconfig \
+      --pkg-types os,library \
+      --list-all-pkgs \
+      --format json \
+      --output /out/report.json \
+      $extra
+  fi
+  rm -rf "$oci_dir"
+
+  python3 - "$report" "$EXC_FILE" "$abs_archive" "${SCAN_KEV_FILE:-}" <<'PY'
+import datetime, json, os, sys
+
+report_path, exc_path, archive_name, kev_path = sys.argv[1:5]
+with open(report_path, encoding="utf-8") as fh:
+    report = json.load(fh)
+
+today = datetime.date.today()
+exceptions = {}
+if os.path.isfile(exc_path):
+    with open(exc_path, encoding="utf-8") as fh:
+        for item in json.load(fh).get("exceptions", []):
+            exp = datetime.date.fromisoformat(item["expiry"])
+            if exp >= today:
+                exceptions[item["id"]] = item
+
+kev_ids = set()
+if kev_path and os.path.isfile(kev_path):
+    with open(kev_path, encoding="utf-8") as fh:
+        for entry in json.load(fh).get("vulnerabilities", []):
+            cve = entry.get("cveID")
+            if cve:
+                kev_ids.add(cve)
+
+rust_pkgs = 0
+blocking = []
+review = []
+for result in report.get("Results", []) or []:
+    rtype = (result.get("Type") or "").lower()
+    pkgs = result.get("Packages") or []
+    if rtype in ("rustbinary", "rust-binary", "cargo"):
+        rust_pkgs += len(pkgs)
+    for vuln in result.get("Vulnerabilities") or []:
+        vid = vuln.get("VulnerabilityID", "")
+        sev = (vuln.get("Severity") or "").upper()
+        fixed = vuln.get("FixedVersion") or ""
+        if vid in exceptions:
+            continue
+        if vid in kev_ids:
+            blocking.append(f"KEV {vid} ({sev}) in {vuln.get('PkgName')}")
+        elif sev in ("HIGH", "CRITICAL") and fixed:
+            blocking.append(f"{vid} ({sev}, fixed in {fixed}) in {vuln.get('PkgName')}")
+        elif sev in ("HIGH", "CRITICAL"):
+            review.append(f"{vid} ({sev}, unfixed) in {vuln.get('PkgName')}")
+    for sec in result.get("Secrets") or []:
+        blocking.append(f"SECRET {sec.get('RuleID')} in {result.get('Target')}")
+    for misc in result.get("Misconfigurations") or []:
+        if (misc.get("Severity") or "").upper() in ("HIGH", "CRITICAL"):
+            blocking.append(f"MISCONFIG {misc.get('ID')} ({misc.get('Severity')})")
+
+print(f"coverage: {rust_pkgs} rustbinary package(s) scanned in {os.path.basename(archive_name)}")
+if rust_pkgs == 0:
+    print("ERROR: scanner reported 0 rustbinary packages; check cargo-auditable .dep-v0 metadata", file=sys.stderr)
+    sys.exit(1)
+
+if review:
+    print(f"unfixed HIGH/CRITICAL findings for review ({len(review)}):", file=sys.stderr)
+    for item in review:
+        print(f"  {item}", file=sys.stderr)
+
+if blocking:
+    print(f"BLOCKED by {len(blocking)} finding(s):", file=sys.stderr)
+    for item in blocking:
+        print(f"  {item}", file=sys.stderr)
+    sys.exit(1)
+
+print(f"scan passed: {os.path.basename(archive_name)} ({rust_pkgs} rustbinary packages, 0 blocking findings)")
+PY
+done

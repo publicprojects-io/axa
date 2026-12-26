@@ -1,8 +1,9 @@
 # Dev container for Axa development: Rust, Git, and a `vscode` user, from the Dev
 # Containers project. rustup installs the toolchain rust-toolchain.toml names on first use.
+# Human-readable version: Dev Containers Rust 2-1-trixie (Debian 13 Trixie)
 FROM mcr.microsoft.com/devcontainers/rust:2-1-trixie@sha256:b7d424781c0e8b5b2897f0c57cb69a15675cc2bbd260be24dce6e0672914830e
 
-# cmake builds AWS-LC, for TLS.
+# cmake builds AWS-LC, for TLS; gh replaces the unpinned devcontainer feature.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends cmake pkg-config pre-commit ripgrep \
+    && apt-get install -y --no-install-recommends cmake gh pkg-config pre-commit ripgrep \
     && rm -rf /var/lib/apt/lists/*

@@ -164,7 +164,7 @@ root `axa` crate; current version 0.31.0). `make check` runs fmt, lint, test and
 taking `SUITE=<name>`) and `make test-databases` run the `#[ignore]` suites against
 podman-composed services (`podman-compose.yml`, never Docker Desktop); `make semver` (via
 [`bin/semver`](../../bin/semver), supporting `--shard K/N`), `make audit`,
-`make supply-chain`, `make mutants`, `make coverage` (cargo-llvm-cov, via
+`make supply-chain`, `make check-containers`, `make mutants`, `make coverage` (cargo-llvm-cov, via
 [`bin/llvm-cov`](../../bin/llvm-cov), supporting `--summary-only`, `--json-only`, and
 `--workspace-fail-under`), and `make ci-minimum-supported-rust-version` cover the rest, and
 `just` has equivalent recipes. Open work is in `plan.md`, `tasks.md`

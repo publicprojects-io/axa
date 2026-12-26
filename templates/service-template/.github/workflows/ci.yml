@@ -47,6 +47,8 @@ jobs:
         run: cargo test --locked --all-targets
       - name: Documentation
         run: cargo doc --locked --no-deps --all-features
+      - name: Container script syntax
+        run: sh -n bin/container-build bin/container-test bin/container-scan bin/container-sign bin/container-verify bin/container-publish bin/container-cache bin/container-test-independence deploy/base/*.sh
 
   # Database tests, for a service with a database feature on. Uncomment to use.
   # db-test:
@@ -55,7 +57,8 @@ jobs:
   #   timeout-minutes: 30
   #   services:
   #     postgres:
-  #       image: postgres:19-alpine
+  #       # Human-readable version: PostgreSQL 19 (19-alpine)
+  #       image: docker.io/library/postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
   #       env:
   #         POSTGRES_USER: service
   #         POSTGRES_PASSWORD: service
@@ -105,10 +108,31 @@ jobs:
           path: sbom.json
           if-no-files-found: error
 
+  container:
+    name: Container (Podman FROM scratch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Trivy 0.77.0
+        run: |
+          curl -fsSL -o trivy.tgz https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
+          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  trivy.tgz" | sha256sum -c -
+          tar -xzf trivy.tgz trivy
+          sudo install -m 0755 trivy /usr/local/bin/trivy
+          rm -f trivy.tgz trivy
+      - name: Build, test, and scan OCI image with Podman
+        run: |
+          bin/container-build
+          bin/container-test
+          bin/container-scan target/containers/*.oci.tar
+
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, supply-chain]
+    needs: [test, supply-chain, container]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:

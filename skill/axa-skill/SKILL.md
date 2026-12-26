@@ -200,7 +200,9 @@ Answer `check` and `health` with `axa::cli::answer(&cli, &environment, &defaults
 connecting to anything; it gives `None` for the other commands. Read the configuration
 with `cli.config(&environment, &defaults)`, which uses `Config::for_task` for a task, and
 answer `Command::Task` with `tasks.run_or_list(name.as_deref(), &ctx, &params)`. `service health` is the container's
-health check in an image with no `curl`.
+health check in an image with no `curl`, including the rootless Podman `FROM scratch`
+recipe in `templates/service-template/Containerfile` (see
+`help/containerization-with-podman/index.md`).
 
 ## Writing handlers
 

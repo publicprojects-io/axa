@@ -5,6 +5,34 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Rootless Podman `FROM scratch` containerization and policy enforcement**
+  ([`spec/containerization-with-podman`](spec/containerization-with-podman/index.md),
+  [`help/containerization-with-podman`](help/containerization-with-podman/index.md)):
+  - Added multi-stage `templates/service-template/Containerfile` (digest-pinned Fedora 43
+    builder -> static MUSL binary with `cargo-auditable` `.dep-v0` metadata -> `FROM scratch`
+    runtime as `USER 65532:65532` with CA certificates, zoneinfo, executable-form
+    `ENTRYPOINT` and `HEALTHCHECK`), `.containerignore`, `container-vuln-exceptions.json`,
+    shared minimal Debian `mmdebstrap` + `buildah` recipe (`deploy/base/`), self-hosted
+    replaceable `zot` OCI registry (`deploy/zot/`), lifecycle scripts
+    (`bin/container-{build,test,scan,sign,verify,publish,cache,update-digests,test-independence}`),
+    and weekly `container-rescan.yml` workflows.
+  - Updated `templates/service-template/src/main.rs` to use `axa::cli::parse`,
+    `axa::cli::answer`, `Command`, and `Settings::secret("SERVICE_API_KEY")` (`*_FILE`).
+  - Added `bin/check-containers` (with `--selftest`), wired into `Makefile`, `justfile`,
+    `.github/workflows/ci.yml`, and `tests/metadata_sync.rs`.
+
+### Changed
+
+- Hardened `podman-compose.yml` and `.devcontainer/` with fully qualified `@sha256:`-pinned
+  images, human-readable version comments, loopback-only `127.0.0.1` port bindings,
+  `no-new-privileges`, resource/PID limits, and removed unpinned devcontainer features.
+- Eliminated `docker exec` from `.github/workflows/ci.yml`'s `sqlserver` job by auto-creating
+  `axa_test` via `master` in `crates/axa-mssql/tests/mssql.rs` and
+  `tests/other_databases.rs`, and added `docker`/`docker-compose` entries to
+  `.github/dependabot.yml`.
+
 ## [0.31.0] - 2026-12-25
 
 **Run outbox setup before starting the new relay.** Services that manage

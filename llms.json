@@ -61,6 +61,7 @@
       "help/regulated-services/index.md",
       "help/post-quantum-cryptography/index.md",
       "help/fips-140/index.md",
+      "help/containerization-with-podman/index.md",
       "help/upgrading-to-0.3/index.md",
       "help/upgrading-to-0.11/index.md",
       "help/upgrading-to-0.13/index.md",
@@ -86,6 +87,7 @@
     ],
     "comparisons": [
       "spec/tenancy/index.md",
+      "spec/containerization-with-podman/index.md",
       "spec/post-quantum-cryptography/index.md",
       "spec/regulated-services/index.md",
       "spec/rust-checked-arithmetic/index.md",

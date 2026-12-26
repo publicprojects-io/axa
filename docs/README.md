@@ -43,6 +43,7 @@ Where to find things, in the order most people need them. This matches Axa 0.31.
 | [Rotating keys and credentials](../help/key-rotation/index.md) | How to change each secret, and what stops working when you do |
 | [Post-quantum cryptography](../help/post-quantum-cryptography/index.md) | What the opt-in hybrid key exchange reaches |
 | [A FIPS 140 build](../help/fips-140/index.md) | What a validated module would cover in a service on Axa, what it would not, and what the build takes. Built once by hand; not in CI |
+| [Containerization with Podman](../help/containerization-with-podman/index.md) | Rootless Podman `FROM scratch` OCI images, supply-chain inventory, scanning, signing, self-hosted `zot` registry, and independence tests |
 | [Benchmarks](benchmarks/index.md) | Middleware timings, with the machine and build that made them |
 | [Security policy](../SECURITY.md) | Reporting a vulnerability |
 

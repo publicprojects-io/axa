@@ -1,11 +1,10 @@
-# The service's own container, beside Postgres and Redis from ../podman-compose.yml.
+# The service's own dev container, beside Postgres and Redis from ../podman-compose.yml.
 # Paths here are relative to that first file's directory, the project's root.
 
 services:
   app:
-    # Rust, Git, and a `vscode` user. The `2-1` tag is version 2 of the image with the
-    # latest Rust 1: there is no tag for each Rust version.
-    image: mcr.microsoft.com/devcontainers/rust:2-1-trixie
+    # Human-readable version: Dev Containers Rust 2-1-trixie (Debian 13 Trixie)
+    image: mcr.microsoft.com/devcontainers/rust:2-1-trixie@sha256:b7d424781c0e8b5b2897f0c57cb69a15675cc2bbd260be24dce6e0672914830e
     volumes:
       - .:/workspace:cached
     working_dir: /workspace
@@ -15,6 +14,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    networks:
+      - backend
     environment:
       # Reachable from the forwarded port, and not only from inside the container.
       BINDING: 0.0.0.0
@@ -22,3 +23,5 @@ services:
       CARGO_TARGET_DIR: /home/vscode/target
       DB_URL: postgres://service:service@postgres:5432/service_dev
       REDIS_URL: redis://redis:6379
+    security_opt:
+      - no-new-privileges:true

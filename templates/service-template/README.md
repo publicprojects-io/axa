@@ -1,7 +1,8 @@
 # Service template
 
 A starting point for a new service on [Axa](https://github.com/publicprojects-io/axa): an
-ordinary Axum `main.rs`, one route, Axa's health probes and middleware, and CI.
+ordinary Axum `main.rs`, one route, Axa's health probes and middleware, rootless Podman
+`FROM scratch` OCI containerization, and CI.
 
 ## Start a service from it
 
@@ -14,12 +15,12 @@ git init
 ```
 
 Replace `service-template` and `service_template` with your service's name, in
-`Cargo.toml`, `src/main.rs` (`SERVICE_NAME`), and the docs. Then delete the
-`[workspace]` table at the end of `Cargo.toml` if your service joins a workspace of its
-own.
+`Cargo.toml`, `src/main.rs` (`SERVICE_NAME`), `Containerfile`, and the docs. Then delete
+the `[workspace]` table at the end of `Cargo.toml` if your service joins a workspace of
+its own.
 
 ```sh
-cargo run
+cargo run -- start
 curl localhost:1241/api/v1/status
 curl localhost:1241/_health/ready
 ```
@@ -28,29 +29,53 @@ curl localhost:1241/_health/ready
 
 ```text
 service-template/
-├── Cargo.toml              # axa, axum, serde, and tokio; strict lints
-├── deny.toml               # cargo-deny policy for advisories, licenses, bans, sources
+├── Cargo.toml                     # axa, axum, serde, and tokio; strict lints
+├── Containerfile                  # Multi-stage Fedora 43 -> static MUSL FROM scratch OCI image
+├── .containerignore               # Keeps .git, target, .env, keys, and secrets out of context
+├── container-vuln-exceptions.json # Time-bounded, owned vulnerability exceptions
+├── deny.toml                      # cargo-deny policy for advisories, licenses, bans, sources
+├── bin/                           # Podman build, test, scan, sign, verify, publish, cache, digests
+├── deploy/
+│   ├── base/                      # Minimal Debian base recipe (mmdebstrap + buildah)
+│   └── zot/                       # Self-hosted replaceable OCI registry (Project Zot)
 ├── src/
-│   ├── main.rs             # Settings, logger, and server
-│   └── routes.rs           # The service's routes
+│   ├── main.rs                    # CLI, settings, *_FILE secrets, logger, and server
+│   └── routes.rs                  # The service's routes
 ├── docs/
-│   ├── api.md              # What the service answers
-│   └── architecture.md     # How it is built, and a decision log
-├── .github/workflows/ci.yml
+│   ├── api.md                     # What the service answers
+│   └── architecture.md            # How it is built, and a decision log
+├── .github/workflows/             # CI and weekly container rescan
 ├── .pre-commit-config.yaml
-├── .devcontainer/          # VS Code dev container
-└── podman-compose.yml      # Local Postgres and Redis
+├── .devcontainer/                 # VS Code dev container
+└── podman-compose.yml             # Local Postgres and Redis (loopback-only, hardened)
 ```
 
 From Axa, with no code of its own:
 
+- **Shared CLI** (`start`, `db`, `task`, `check`, `health --ready`).
 - **Health probes** at `/_health/live`, `/_health/ready`, and `/_health/startup`.
   Readiness fails as soon as shutdown begins.
 - **The standard middleware**: request ids, security headers, CORS, a cross-site write
   guard, body limits, timeouts, and compression in production.
 - **Errors** as RFC 9457 problems that quote nothing the caller sent.
-- **Settings** from the environment, with production refusing unsafe ones at boot.
+- **Settings** from the environment, with `*_FILE` secret mounts (`DB_URL_FILE`,
+  `SERVICE_API_KEY_FILE`) and production refusing unsafe ones at boot.
 - **Graceful shutdown** on `SIGTERM` or Ctrl-C.
+
+## Containerize with rootless Podman
+
+No Docker or Google accounts, software, or registries are needed:
+
+```sh
+bin/container-build              # Fedora 43 -> static MUSL FROM scratch (.oci.tar + SBOM + SLSA)
+bin/container-test               # read-only, 65532:65532, cap-drop ALL, secrets, SIGTERM exit 0
+bin/container-scan target/containers/*.oci.tar
+bin/container-test-independence  # runs all 4 independence checks including offline rebuild
+```
+
+To publish to a replaceable OCI registry such as self-hosted [zot](deploy/zot/README.md),
+sign `RELEASE-MANIFEST.json` with `CONTAINER_SIGNING_KEY=... bin/container-sign`, verify
+offline with `bin/container-verify`, and push with `bin/container-publish`.
 
 ## Add a route
 

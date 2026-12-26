@@ -78,6 +78,10 @@ sbom:
 docs-listings:
     make docs-listings
 
+# Static policy check for Podman containerization rules P1-P10
+check-containers:
+    make check-containers
+
 # Fuzz each target
 fuzz:
     make fuzz

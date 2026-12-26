@@ -1,0 +1,112 @@
+#!/bin/sh
+# Populate .container-cache/ with pinned inputs for fully offline rebuilds:
+#   - pinned Fedora 43 builder base image (pulled into local Podman storage)
+#   - GPG-verified Fedora 43 RPMs for the target architecture
+#   - SHA-256-verified Rust 1.101.0, musl std, and cargo-auditable v0.7.8 archives
+#   - vendored Rust crates from Cargo.lock
+#
+# Usage: bin/container-cache [--platform linux/arm64|linux/amd64] [--local-axa]
+set -eu
+
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+ROOT_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd -P)
+CACHE_DIR="$ROOT_DIR/.container-cache"
+
+# Human-readable version: Fedora 43 (multi-arch: linux/amd64, linux/arm64)
+BUILDER_IMAGE="registry.fedoraproject.org/fedora:43@sha256:540a478fc25d266a6c63f13050b6dfd6232e9937c8af9025e7eb3c4e6e7d8a51"
+RUST_VERSION="1.101.0"
+RUST_SHA256_X86_64="1ca5a637c974ee38f38baf6d2bc697d87dc9c221579982d00b44a179f67a8858"
+RUST_SHA256_AARCH64="e220bb96590b2916669dc431dda267366907fdedfc5a9e6877cf47cb70e93d17"
+RUST_STD_MUSL_SHA256_X86_64="51845309afbdfe1f5b4139f82c9843ad848ad3f909a54feb7ed5f5d28f60d368"
+RUST_STD_MUSL_SHA256_AARCH64="3202ef1435128e17bfea24abbd542467c1028b9769682b9868f0142b37c85b74"
+CARGO_AUDITABLE_VERSION="v0.7.8"
+CARGO_AUDITABLE_SHA256_X86_64="6de0005fc0d414551da45d679bca258565d521ff8ee51c9da10ceed6b957a033"
+CARGO_AUDITABLE_SHA256_AARCH64="3a84e9242f1309e519e7eeb941e08c7857ca62ce663913c222a73481120461a5"
+
+platform=""
+local_axa=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --platform) platform=$2; shift 2 ;;
+    --local-axa) local_axa=1; shift ;;
+    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+if [ -z "$platform" ]; then
+  case "$(uname -m)" in
+    x86_64|amd64) platform="linux/amd64" ;;
+    arm64|aarch64) platform="linux/arm64" ;;
+    *) echo "unsupported host architecture: $(uname -m)" >&2; exit 1 ;;
+  esac
+fi
+
+case "$platform" in
+  linux/amd64)
+    oci_arch=amd64; rust_arch=x86_64
+    rust_sha=$RUST_SHA256_X86_64; std_sha=$RUST_STD_MUSL_SHA256_X86_64; aud_sha=$CARGO_AUDITABLE_SHA256_X86_64 ;;
+  linux/arm64)
+    oci_arch=arm64; rust_arch=aarch64
+    rust_sha=$RUST_SHA256_AARCH64; std_sha=$RUST_STD_MUSL_SHA256_AARCH64; aud_sha=$CARGO_AUDITABLE_SHA256_AARCH64 ;;
+  *) echo "unsupported platform: $platform" >&2; exit 1 ;;
+esac
+
+mkdir -p "$CACHE_DIR/rpms/$oci_arch" "$CACHE_DIR/tools" "$CACHE_DIR/vendor"
+
+echo "==> pulling pinned builder image ($platform)"
+podman pull --platform "$platform" "$BUILDER_IMAGE"
+
+echo "==> downloading signed Fedora 43 RPMs into .container-cache/rpms/$oci_arch"
+podman run --rm --platform "$platform" \
+  -v "$CACHE_DIR/rpms/$oci_arch:/rpms:rw" \
+  "$BUILDER_IMAGE" sh -eu -c '
+    if ! ls /rpms/*.rpm >/dev/null 2>&1; then
+      dnf5 download --destdir=/rpms --resolve \
+        gcc gcc-c++ cmake make musl-gcc musl-libc-static musl-devel \
+        kernel-headers binutils ca-certificates tzdata tar xz gzip findutils
+    fi
+    rpm --import /etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-43-primary
+    rpm --checksig /rpms/*.rpm
+  '
+
+fetch_and_verify() {
+  fname=$1
+  url=$2
+  expected=$3
+  dest="$CACHE_DIR/tools/$fname"
+  if [ ! -f "$dest" ]; then
+    curl -fsSL --proto '=https' -o "$dest" "$url"
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    echo "${expected}  ${dest}" | sha256sum -c -
+  else
+    echo "${expected}  ${dest}" | shasum -a 256 -c -
+  fi
+}
+
+echo "==> caching SHA-256-verified Rust $RUST_VERSION and cargo-auditable $CARGO_AUDITABLE_VERSION"
+rust_pkg="rust-${RUST_VERSION}-${rust_arch}-unknown-linux-gnu.tar.xz"
+std_pkg="rust-std-${RUST_VERSION}-${rust_arch}-unknown-linux-musl.tar.xz"
+aud_pkg="cargo-auditable-${rust_arch}-unknown-linux-musl.tar.xz"
+fetch_and_verify "$rust_pkg" "https://static.rust-lang.org/dist/${rust_pkg}" "$rust_sha"
+fetch_and_verify "$std_pkg" "https://static.rust-lang.org/dist/${std_pkg}" "$std_sha"
+fetch_and_verify "$aud_pkg" "https://github.com/rust-secure-code/cargo-auditable/releases/download/${CARGO_AUDITABLE_VERSION}/${aud_pkg}" "$aud_sha"
+
+echo "==> vendoring Rust crates into .container-cache/vendor"
+cargo_home=$(mktemp -d "${TMPDIR:-/tmp}/axa-cache-cargo.XXXXXX")
+cleanup() { rm -rf "$cargo_home"; }
+trap cleanup EXIT INT TERM
+if [ "$local_axa" -eq 1 ]; then
+  work_manifest_dir=$(mktemp -d "${TMPDIR:-/tmp}/axa-cache-manifest.XXXXXX")
+  cp "$ROOT_DIR/Cargo.toml" "$work_manifest_dir/Cargo.toml"
+  cp -R "$ROOT_DIR/src" "$work_manifest_dir/src"
+  CARGO_HOME="$cargo_home" cargo generate-lockfile --manifest-path "$work_manifest_dir/Cargo.toml"
+  cp "$work_manifest_dir/Cargo.lock" "$CACHE_DIR/Cargo.lock"
+  CARGO_HOME="$cargo_home" cargo vendor --locked --manifest-path "$work_manifest_dir/Cargo.toml" "$CACHE_DIR/vendor" >/dev/null
+  rm -rf "$work_manifest_dir"
+else
+  CARGO_HOME="$cargo_home" cargo vendor --locked --manifest-path "$ROOT_DIR/Cargo.toml" "$CACHE_DIR/vendor" >/dev/null
+fi
+
+echo "container-cache populated in $CACHE_DIR ($platform)"

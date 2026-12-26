@@ -10,6 +10,9 @@ requirement with no test is marked **unverified**, and that is a gap to close.
 The licence options and the SPDX expression are in [Licenses](licenses/index.md).
 What a service in a hospital, a clinic, or a public body needs from Axa, and what is
 still open, is in [Regulated services](regulated-services/index.md).
+Rootless Podman and OCI containerization rules are in
+[Containerization with Podman](containerization-with-podman/index.md) and applied in
+[the containerization guide](../help/containerization-with-podman/index.md).
 
 ## 1. Purpose
 

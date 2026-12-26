@@ -35,6 +35,8 @@ build/
 
 # Docker / Podman
 .docker/
+.container-cache/*
+!.container-cache/.gitkeep
 
 # Rust
 rust-toolchain

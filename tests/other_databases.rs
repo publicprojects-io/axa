@@ -335,6 +335,35 @@ async fn a_violated_constraint_through_mysql_toasty_is_the_callers_mistake() {
 #[ignore = "needs AXA_TEST_MSSQL_URL"]
 async fn a_broken_sql_server_constraint_answers_as_on_other_databases() {
     let uri = std::env::var("AXA_TEST_MSSQL_URL").expect("AXA_TEST_MSSQL_URL");
+    let mut is_axa_test = false;
+    let master_uri = uri
+        .split(';')
+        .map(|part| {
+            if let Some((key, val)) = part.split_once('=')
+                && key.trim().eq_ignore_ascii_case("database")
+                && val.trim().eq_ignore_ascii_case("axa_test")
+            {
+                is_axa_test = true;
+                format!("{key}=master")
+            } else {
+                part.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    if is_axa_test {
+        let master = axa::mssql::connect(&axa::mssql::PoolConfig::new(master_uri))
+            .await
+            .unwrap();
+        let mut master_conn = master.get().await.unwrap();
+        master_conn
+            .simple_query("IF DB_ID(N'axa_test') IS NULL CREATE DATABASE axa_test")
+            .await
+            .unwrap()
+            .into_results()
+            .await
+            .unwrap();
+    }
     let pool = axa::mssql::connect(&axa::mssql::PoolConfig::new(uri))
         .await
         .unwrap();

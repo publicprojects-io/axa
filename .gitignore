@@ -10,5 +10,7 @@ target/
 /fuzz/artifacts
 /examples/*/target
 /templates/*/target
+/templates/*/.container-cache/*
+!/templates/*/.container-cache/.gitkeep
 /docs/coverage/html
 /docs/coverage/lcov.info

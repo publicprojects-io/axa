@@ -1,0 +1,43 @@
+name: Container rescan
+
+# Weekly rescan and base-image digest check for the service template's Podman OCI image,
+# even when application code has not changed. All logic lives in repository scripts so
+# any CI provider can run the same commands.
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rescan:
+    name: rebuild, test, scan, and check image digests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Container policy
+        run: python3 bin/check-containers --selftest && python3 bin/check-containers
+
+      - name: Install Trivy 0.77.0
+        run: |
+          curl -fsSL -o trivy.tgz https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz
+          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  trivy.tgz" | sha256sum -c -
+          tar -xzf trivy.tgz trivy
+          sudo install -m 0755 trivy /usr/local/bin/trivy
+          rm -f trivy.tgz trivy
+
+      - name: Build, test, and scan service-template OCI image
+        working-directory: templates/service-template
+        run: |
+          bin/container-build --local-axa
+          bin/container-test
+          bin/container-scan target/containers/*.oci.tar
+
+      - name: Check external image digests
+        run: python3 templates/service-template/bin/container-update-digests --check

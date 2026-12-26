@@ -1,0 +1,17 @@
+#!/bin/sh
+# Sign RELEASE-MANIFEST.json with an independently controlled OpenSSH key.
+#
+# Usage:
+#   CONTAINER_SIGNING_KEY=/path/to/ed25519_key \
+#   CONTAINER_SIGNER_IDENTITY=you@example.org \
+#     bin/container-sign [DIR]
+set -eu
+
+dir=${1:-target/containers}
+manifest="$dir/RELEASE-MANIFEST.json"
+[ -f "$manifest" ] || { echo "missing $manifest" >&2; exit 1; }
+: "${CONTAINER_SIGNING_KEY:?set CONTAINER_SIGNING_KEY to an independently controlled OpenSSH private key}"
+[ -f "$CONTAINER_SIGNING_KEY" ] || { echo "signing key not found: $CONTAINER_SIGNING_KEY" >&2; exit 1; }
+
+ssh-keygen -Y sign -f "$CONTAINER_SIGNING_KEY" -n axa-container "$manifest"
+echo "signed $manifest -> ${manifest}.sig"

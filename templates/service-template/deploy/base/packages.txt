@@ -1,0 +1,6 @@
+# Explicit package list for the shared minimal Debian base (mmdebstrap).
+# Kept under version control; security updates are owned by the service maintainer.
+base-files
+ca-certificates
+dpkg
+tzdata

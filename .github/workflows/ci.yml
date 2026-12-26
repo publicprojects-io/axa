@@ -66,6 +66,9 @@ jobs:
         with:
           tool: ripgrep
 
+      - name: Container policy
+        run: python3 bin/check-containers --selftest && python3 bin/check-containers
+
       # RCA-ENF-5. Production code only: tests and examples
       # may use plain operators (RCA-SCOPE-4). The path is given, as `rg` reads stdin without one. The
       # second pattern is the spec's, tightened so that it cannot span statements.
@@ -333,7 +336,8 @@ jobs:
       RUSTUP_TOOLCHAIN: "1.99"
     services:
       postgres:
-        image: postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
+        # Human-readable version: PostgreSQL 19 (19-alpine)
+        image: docker.io/library/postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
         env:
           POSTGRES_USER: axa
           POSTGRES_PASSWORD: axa
@@ -371,7 +375,8 @@ jobs:
       RUSTUP_TOOLCHAIN: "1.99"
     services:
       postgres:
-        image: postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
+        # Human-readable version: PostgreSQL 19 (19-alpine)
+        image: docker.io/library/postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
         env:
           POSTGRES_USER: axa
           POSTGRES_PASSWORD: axa
@@ -409,7 +414,8 @@ jobs:
       RUSTUP_TOOLCHAIN: "1.99"
     services:
       postgres:
-        image: postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
+        # Human-readable version: PostgreSQL 19 (19-alpine)
+        image: docker.io/library/postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
         env:
           POSTGRES_USER: axa
           POSTGRES_PASSWORD: axa
@@ -422,7 +428,8 @@ jobs:
           --health-timeout 5s
           --health-retries 10
       redis:
-        image: redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+        # Human-readable version: Redis 8 (8-alpine)
+        image: docker.io/library/redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
         ports:
           - 6379:6379
         options: >-
@@ -462,7 +469,8 @@ jobs:
       RUSTUP_TOOLCHAIN: "1.99"
     services:
       mysql:
-        image: mysql:8.4@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
+        # Human-readable version: MySQL 8.4 LTS (8.4)
+        image: docker.io/library/mysql:8.4@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
         env:
           MYSQL_ROOT_PASSWORD: axa
           MYSQL_USER: axa
@@ -506,6 +514,7 @@ jobs:
       RUSTUP_TOOLCHAIN: "1.99"
     services:
       mssql:
+        # Human-readable version: Microsoft SQL Server 2022 (2022-latest, linux/amd64)
         image: mcr.microsoft.com/mssql/server:2022-latest@sha256:aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff
         env:
           ACCEPT_EULA: "Y"
@@ -528,13 +537,10 @@ jobs:
 
       - name: SQL Server tests
         env:
-          MSSQL_CONTAINER: ${{ job.services.mssql.id }}
           AXA_TEST_MSSQL_URL: "server=tcp:127.0.0.1,1433;user=sa;password=Axa_test_2026x;database=axa_test;TrustServerCertificate=true"
-        # The tests drop every table in the database they are given, so they get one of
-        # their own rather than `master`.
-        run: |
-          docker exec "$MSSQL_CONTAINER" /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Axa_test_2026x -b -Q "CREATE DATABASE axa_test"
-          bin/test-ignored sqlserver
+        # The tests create `axa_test` via `master` before dropping tables inside it, so
+        # no container exec wrapper is needed.
+        run: bin/test-ignored sqlserver
 
   redis-s3:
     name: Redis and S3 tests
@@ -548,7 +554,8 @@ jobs:
       RUSTUP_TOOLCHAIN: "1.99"
     services:
       redis:
-        image: redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+        # Human-readable version: Redis 8 (8-alpine)
+        image: docker.io/library/redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
         ports:
           - 6379:6379
         options: >-
@@ -558,7 +565,8 @@ jobs:
           --health-retries 10
       # An S3-compatible endpoint, RustFS 1.0.6, with test credentials and nothing else.
       s3:
-        image: rustfs/rustfs@sha256:ee717072290bec9b11abfc0365f8310b00df1cd9b3639943edae47bdef05044a
+        # Human-readable version: RustFS 1.0.6 (S3-compatible endpoint)
+        image: docker.io/rustfs/rustfs:1.0.6@sha256:ee717072290bec9b11abfc0365f8310b00df1cd9b3639943edae47bdef05044a
         env:
           RUSTFS_ACCESS_KEY: axatest
           RUSTFS_SECRET_KEY: axatestsecret
@@ -680,7 +688,8 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target-examples
     services:
       postgres:
-        image: postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
+        # Human-readable version: PostgreSQL 19 (19-alpine)
+        image: docker.io/library/postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
         env:
           POSTGRES_USER: axa
           POSTGRES_PASSWORD: axa
@@ -742,6 +751,7 @@ jobs:
         run: |
           cargo clippy --all-targets --config 'patch.crates-io.axa.path="../.."' -- -D warnings
           cargo test --config 'patch.crates-io.axa.path="../.."'
+          sh -n bin/container-build bin/container-test bin/container-scan bin/container-sign bin/container-verify bin/container-publish bin/container-cache bin/container-test-independence deploy/base/*.sh
 
   coverage:
     name: coverage floor (cargo-llvm-cov, no database servers)

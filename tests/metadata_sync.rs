@@ -884,3 +884,23 @@ fn bin_semver_shards_partition_every_selection_without_overlap_or_loss() {
         assert_semver_shards_cover_unsharded(root, Some("HEAD~1"), false);
     }
 }
+
+#[test]
+fn container_policy_holds_and_catches_planted_faults() {
+    let root = repo_root();
+    let script = root.join("bin/check-containers");
+    for args in [&["--selftest"][..], &[][..]] {
+        let out = std::process::Command::new("python3")
+            .arg(&script)
+            .args(args)
+            .current_dir(root)
+            .output()
+            .expect("python3 bin/check-containers");
+        assert!(
+            out.status.success(),
+            "bin/check-containers {args:?} failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

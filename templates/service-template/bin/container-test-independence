@@ -1,0 +1,159 @@
+#!/bin/sh
+# Execute all four independence tests from spec/containerization-with-podman/index.md:
+#   1. Clean build, runtime test, and scan with Docker CLI and Docker/Google registries blocked.
+#   2. Cache pinned inputs and rebuild offline (--no-cache --pull=never --network=none), then scan offline.
+#   3. Sign with an independent Ed25519 key, transfer bundle to an isolated directory,
+#      delete local tags, verify offline with all registries blocked (and confirm tamper
+#      rejection), load via podman load, and re-run bin/container-test.
+#   4. Print a structured report of passed, skipped, and remaining dependencies.
+#
+# Usage: bin/container-test-independence [--platform linux/arm64|linux/amd64] [--local-axa]
+set -eu
+
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+ROOT_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd -P)
+AXA_ROOT=$(CDPATH='' cd -- "$ROOT_DIR/../.." && pwd -P)
+
+platform=""
+local_flag=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --platform) platform=$2; shift 2 ;;
+    --local-axa) local_flag="--local-axa"; shift ;;
+    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+if [ -z "$platform" ]; then
+  case "$(uname -m)" in
+    x86_64|amd64) platform="linux/amd64" ;;
+    arm64|aarch64) platform="linux/arm64" ;;
+    *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+  esac
+fi
+
+version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n 1)
+arch_slug=$(printf '%s' "$platform" | tr '/' '-')
+image="localhost/service-template:${version}-${arch_slug}"
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/axa-indep.XXXXXX")
+cleanup() {
+  rm -rf "$work"
+}
+trap cleanup EXIT INT TERM
+
+# Mask docker CLI so no step can accidentally invoke it.
+mkdir -p "$work/bin"
+cat >"$work/bin/docker" <<'EOF'
+#!/bin/sh
+echo "ERROR: docker CLI is blocked during Podman independence testing" >&2
+exit 99
+EOF
+chmod +x "$work/bin/docker"
+
+# Block Docker and Google registries for step 1.
+cat >"$work/registries-step1.conf" <<'EOF'
+unqualified-search-registries = []
+
+[[registry]]
+location = "docker.io"
+blocked = true
+
+[[registry]]
+location = "gcr.io"
+blocked = true
+
+[[registry]]
+location = "pkg.dev"
+blocked = true
+EOF
+
+# Block every registry for steps 2 and 3.
+cat >"$work/registries-none.conf" <<'EOF'
+unqualified-search-registries = []
+
+[[registry]]
+location = "*"
+blocked = true
+EOF
+
+bundle="$work/bundle"
+stage="$work/transfer"
+mkdir -p "$bundle" "$stage"
+
+echo "=== STEP 1: Clean build, runtime test, and scan (Docker & Google blocked) ==="
+if [ -f "$AXA_ROOT/bin/check-containers" ]; then
+  python3 "$AXA_ROOT/bin/check-containers" --selftest
+  python3 "$AXA_ROOT/bin/check-containers"
+fi
+# shellcheck disable=SC2086
+PATH="$work/bin:$PATH" CONTAINERS_REGISTRIES_CONF="$work/registries-step1.conf" \
+  "$SCRIPT_DIR/container-build" --platform "$platform" $local_flag --output "$bundle"
+PATH="$work/bin:$PATH" CONTAINERS_REGISTRIES_CONF="$work/registries-step1.conf" \
+  "$SCRIPT_DIR/container-test" "$image"
+PATH="$work/bin:$PATH" CONTAINERS_REGISTRIES_CONF="$work/registries-step1.conf" \
+  "$SCRIPT_DIR/container-scan" "$bundle"/service-template-"${version}"-"${arch_slug}".oci.tar
+
+echo "=== STEP 2: Cache pinned inputs and rebuild offline (--network=none) ==="
+# shellcheck disable=SC2086
+"$SCRIPT_DIR/container-cache" --platform "$platform" $local_flag
+# shellcheck disable=SC2086
+PATH="$work/bin:$PATH" CONTAINERS_REGISTRIES_CONF="$work/registries-none.conf" \
+  "$SCRIPT_DIR/container-build" --platform "$platform" --offline $local_flag --output "$bundle"
+PATH="$work/bin:$PATH" CONTAINERS_REGISTRIES_CONF="$work/registries-none.conf" \
+  "$SCRIPT_DIR/container-scan" --offline "$bundle"/service-template-"${version}"-"${arch_slug}".oci.tar
+
+echo "=== STEP 3: Sign, transfer, delete local tags, verify offline, load, and smoke test ==="
+ssh-keygen -q -t ed25519 -N '' -C "indep-test@example.org" -f "$work/release_key"
+printf 'indep-test@example.org %s\n' "$(cat "$work/release_key.pub")" > "$work/allowed_signers"
+CONTAINER_SIGNING_KEY="$work/release_key" \
+  "$SCRIPT_DIR/container-sign" "$bundle"
+
+cp "$bundle"/service-template-"${version}"-"${arch_slug}".oci.tar \
+   "$bundle"/service-template-"${version}"-"${arch_slug}".cdx.json \
+   "$bundle"/service-template-"${version}"-"${arch_slug}".provenance.intoto.json \
+   "$bundle"/RELEASE-MANIFEST.json \
+   "$bundle"/RELEASE-MANIFEST.json.sig \
+   "$stage/"
+
+# Confirm tampering is rejected.
+cp -R "$stage" "$work/tampered"
+printf ' ' >> "$work/tampered/RELEASE-MANIFEST.json"
+if "$SCRIPT_DIR/container-verify" --allowed-signers "$work/allowed_signers" --signer indep-test@example.org "$work/tampered" >/dev/null 2>&1; then
+  echo "ERROR: tampered manifest passed offline verification" >&2
+  exit 1
+fi
+
+podman rmi -f "$image" "localhost/service-template:${version}" >/dev/null 2>&1 || true
+
+PATH="$work/bin:$PATH" CONTAINERS_REGISTRIES_CONF="$work/registries-none.conf" \
+  "$SCRIPT_DIR/container-verify" --allowed-signers "$work/allowed_signers" --signer indep-test@example.org "$stage"
+PATH="$work/bin:$PATH" CONTAINERS_REGISTRIES_CONF="$work/registries-none.conf" \
+  podman load -i "$stage"/service-template-"${version}"-"${arch_slug}".oci.tar
+PATH="$work/bin:$PATH" CONTAINERS_REGISTRIES_CONF="$work/registries-none.conf" \
+  "$SCRIPT_DIR/container-test" "$image"
+
+echo "=== STEP 4: Independence test summary ==="
+python3 - "$bundle/RELEASE-MANIFEST.json" "$bundle/service-template-${version}-${arch_slug}.cdx.json" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    m = json.load(fh)
+with open(sys.argv[2], encoding="utf-8") as fh:
+    bom = json.load(fh)
+img = m["images"][0]
+print(f"PASS step 1: clean build, runtime test, and scan (Docker/Google blocked)")
+print(f"PASS step 2: offline rebuild (--no-cache --pull=never --network=none) and offline scan")
+print(f"PASS step 3: Ed25519 sign, tamper rejection, transfer, offline verify, podman load, smoke test")
+print(f"platform:   {img['platform']}")
+print(f"reference:  {img['reference']}")
+print(f"manifest:   {img['manifestDigest']}")
+print(f"archive:    {img['archive']} ({img['archiveBytes']} bytes)")
+print(f"sbom:       {len(bom['components'])} CycloneDX components")
+print("remaining external dependencies (build-time only, zero Docker/Google):")
+print("  - registry.fedoraproject.org (Fedora 43 builder; alternative: deploy/base/ mmdebstrap)")
+print("  - static.rust-lang.org (Rust 1.101.0 tarballs, SHA-256 pinned)")
+print("  - github.com/rust-secure-code/cargo-auditable (v0.7.8, SHA-256 pinned)")
+print("  - crates.io (Cargo.lock checksums, vendored offline)")
+print("  - ghcr.io/aquasecurity/trivy-db:2 (vulnerability feed, overrides mirror.gcr.io default)")
+PY

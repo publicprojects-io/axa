@@ -198,6 +198,9 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 # Documentation
 cargo doc --workspace --no-deps --all-features
+
+# Container policy check (P1-P10, including self-tests)
+make check-containers
 ```
 
 ### Pre-commit Hooks

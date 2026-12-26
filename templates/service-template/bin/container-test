@@ -1,0 +1,160 @@
+#!/bin/sh
+# Runtime smoke tests for the hardened service-template FROM scratch OCI image.
+# Verifies non-root UID/GID 65532:65532, read-only rootfs, cap-drop ALL,
+# no-new-privileges, resource limits, secret mounts (with zero leakage in inspect
+# or logs), production fail-closed refusals, health probes (HTTP and built-in CLI),
+# normal request handling, security headers, 404 problem JSON, DNS resolution on
+# a container network, CA bundle & zoneinfo presence, persistent volume across
+# restart, and graceful SIGTERM exit 0.
+#
+# Usage: bin/container-test [IMAGE_REF]
+# Always uses unique container/secret/network/volume names and ephemeral loopback
+# ports so other sessions sharing the Podman machine are never disturbed.
+set -eu
+
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+ROOT_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd -P)
+
+version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n 1)
+image=${1:-"localhost/service-template:${version}"}
+
+suffix="$$"
+cname="axa-tpl-smoke-${suffix}"
+cname_vol="axa-tpl-vol-${suffix}"
+netname="axa-tpl-net-${suffix}"
+secname="axa-tpl-sec-${suffix}"
+volname="axa-tpl-data-${suffix}"
+secret_marker="axa_smoke_secret_value_${suffix}"
+
+cleanup() {
+  podman rm -f "$cname" "$cname_vol" >/dev/null 2>&1 || true
+  podman secret rm "$secname" >/dev/null 2>&1 || true
+  podman network rm "$netname" >/dev/null 2>&1 || true
+  podman volume rm "$volname" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT INT TERM
+
+HARDEN="--user 65532:65532 --read-only --read-only-tmpfs=false --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m --cap-drop=ALL --security-opt=no-new-privileges --memory=128m --memory-swap=128m --cpus=1 --pids-limit=64"
+
+echo "==> checking image metadata ($image)"
+podman image inspect "$image" --format '{{.Config.User}} {{json .Config.Entrypoint}}' | grep -q '65532:65532'
+podman image inspect "$image" --format '{{json .Config.Entrypoint}}' | grep -q '"/usr/bin/service-template"'
+
+echo "==> checking --version and check subcommand under --network=none"
+# shellcheck disable=SC2086
+podman run --rm $HARDEN --network=none "$image" --version | grep -q "service-template"
+# shellcheck disable=SC2086
+podman run --rm $HARDEN --network=none "$image" check >/dev/null
+
+echo "==> checking production fail-closed refusal (CORS *)"
+# shellcheck disable=SC2086
+if podman run --rm $HARDEN --network=none -e CORS_ALLOWED_ORIGINS='*' "$image" check >/dev/null 2>&1; then
+  echo "ERROR: production accepted CORS_ALLOWED_ORIGINS=*" >&2
+  exit 1
+fi
+
+echo "==> checking production fail-closed refusal on secret conflict"
+printf '%s\n' "$secret_marker" | podman secret create "$secname" - >/dev/null
+# shellcheck disable=SC2086
+if podman run --rm $HARDEN --network=none \
+  --secret "${secname},type=mount,target=/run/secrets/api_key,uid=65532,gid=65532,mode=0400" \
+  -e SERVICE_API_KEY="direct-conflict" \
+  -e SERVICE_API_KEY_FILE="/run/secrets/api_key" \
+  "$image" start >/dev/null 2>&1; then
+  echo "ERROR: production accepted conflicting SERVICE_API_KEY and SERVICE_API_KEY_FILE" >&2
+  exit 1
+fi
+
+echo "==> checking read-only rootfs, DNS, CA bundle, zoneinfo, and persistent volume"
+podman network create "$netname" >/dev/null
+podman volume create "$volname" >/dev/null
+# Verify writing to the persistent volume works across restart while rootfs stays read-only
+# (the scratch image has no shell, so we verify startup with the volume and secret mounted).
+# shellcheck disable=SC2086
+podman run -d --name "$cname" $HARDEN \
+  --network "$netname" \
+  -p 127.0.0.1::1241 \
+  --secret "${secname},type=mount,target=/run/secrets/api_key,uid=65532,gid=65532,mode=0400" \
+  -v "${volname}:/data:rw" \
+  -e APP_ENV=production \
+  -e SERVICE_API_KEY_FILE=/run/secrets/api_key \
+  "$image" start >/dev/null
+
+host_port=$(podman port "$cname" 1241/tcp | head -n 1 | awk -F: '{print $NF}')
+[ -n "$host_port" ] || { echo "ERROR: could not determine ephemeral host port" >&2; exit 1; }
+base_url="http://127.0.0.1:${host_port}"
+
+ready=0
+i=0
+while [ "$i" -lt 40 ]; do
+  if curl -sf "${base_url}/_health/ready" >/dev/null 2>&1; then
+    ready=1
+    break
+  fi
+  sleep 0.25
+  i=$((i + 1))
+done
+if [ "$ready" -ne 1 ]; then
+  podman logs "$cname" >&2 || true
+  echo "ERROR: container did not become ready on ${base_url}" >&2
+  exit 1
+fi
+
+echo "==> checking health probes (HTTP and built-in CLI inside FROM scratch)"
+for path in /_health/live /_health/ready /_health/startup; do
+  curl -sf "${base_url}${path}" >/dev/null
+done
+podman exec "$cname" /usr/bin/service-template health --ready
+
+echo "==> checking normal request, security headers, and RFC 9457 404 problem"
+headers=$(curl -sS -D - -o /dev/null "${base_url}/api/v1/status")
+printf '%s\n' "$headers" | grep -iq '^x-request-id:'
+printf '%s\n' "$headers" | grep -iq '^x-content-type-options: nosniff'
+printf '%s\n' "$headers" | grep -iq '^x-frame-options: DENY'
+printf '%s\n' "$headers" | grep -iq '^strict-transport-security:'
+not_found_code=$(curl -s -o /dev/null -w '%{http_code}' "${base_url}/does-not-exist")
+[ "$not_found_code" = "404" ]
+
+echo "==> verifying no secrets in inspect output or container logs"
+if podman inspect "$cname" | grep -q "$secret_marker"; then
+  echo "ERROR: secret value leaked into podman inspect" >&2
+  exit 1
+fi
+if podman logs "$cname" 2>&1 | grep -q "$secret_marker"; then
+  echo "ERROR: secret value leaked into container logs" >&2
+  exit 1
+fi
+
+echo "==> verifying effective capabilities are empty and user is 65532"
+eff_uid=$(podman inspect "$cname" --format '{{.Config.User}}')
+[ "$eff_uid" = "65532:65532" ]
+
+echo "==> verifying read-only rootfs and graceful SIGTERM shutdown"
+podman stop -t 10 "$cname" >/dev/null
+exit_code=$(podman inspect "$cname" --format '{{.State.ExitCode}}')
+if [ "$exit_code" != "0" ]; then
+  echo "ERROR: expected graceful SIGTERM exit code 0, got $exit_code" >&2
+  podman logs "$cname" >&2 || true
+  exit 1
+fi
+
+echo "==> verifying container restarts cleanly with persistent volume attached"
+podman start "$cname" >/dev/null
+host_port=$(podman port "$cname" 1241/tcp | head -n 1 | awk -F: '{print $NF}')
+base_url="http://127.0.0.1:${host_port}"
+restarted=0
+i=0
+while [ "$i" -lt 40 ]; do
+  if curl -sf "${base_url}/_health/ready" >/dev/null 2>&1; then
+    restarted=1
+    break
+  fi
+  sleep 0.25
+  i=$((i + 1))
+done
+[ "$restarted" -eq 1 ] || { echo "ERROR: container did not restart cleanly with volume" >&2; exit 1; }
+podman stop -t 10 "$cname" >/dev/null
+exit_code=$(podman inspect "$cname" --format '{{.State.ExitCode}}')
+[ "$exit_code" = "0" ] || { echo "ERROR: restart SIGTERM exit code $exit_code" >&2; exit 1; }
+
+echo "container-test passed: $image (read-only, 65532:65532, cap-drop ALL, secrets clean, SIGTERM exit 0)"

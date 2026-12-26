@@ -4,27 +4,33 @@ version: '3.8'
 # Run with: podman-compose up -d
 # Stop with: podman-compose down
 #
-# Services:
-# - PostgreSQL: localhost:5432, user=axa, password=axa, database=axa_development
-# - MySQL: localhost:3307, user=axa, password=axa, database=axa_development
-# - Redis: localhost:6379
-# - S3 (RustFS): localhost:9000, access key=axatest, secret key=axatestsecret
-# - SQL Server: localhost:1434, user=sa, password=Axa_test_2026x (1434, not 1433, so it
+# Services (bound to loopback 127.0.0.1 only):
+# - PostgreSQL: 127.0.0.1:5432, user=axa, password=axa, database=axa_development
+# - MySQL: 127.0.0.1:3307, user=axa, password=axa, database=axa_development
+# - Redis: 127.0.0.1:6379
+# - S3 (RustFS): 127.0.0.1:9000, access key=axatest, secret key=axatestsecret
+# - SQL Server: 127.0.0.1:1434, user=sa, password=Axa_test_2026x (1434, not 1433, so it
 #   runs beside another project's SQL Server)
 #
 # `make test-databases` then makes the `axa_test` database the tests use in each.
 # - SQLite: files created locally in ./data.sqlite
+#
+# Supply-chain note: postgres, mysql, redis, and rustfs upstream official images live on
+# docker.io; they are pinned here by SHA-256 digest and flagged with independent
+# signed-package / source-build replacements in help/containerization-with-podman/index.md.
 
 services:
   postgres:
-    image: postgres:19-alpine
+    # Human-readable version: PostgreSQL 19 (19-alpine)
+    # Upstream image initializes volume ownership on first boot, so rootfs stays writable.
+    image: docker.io/library/postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
     container_name: axa-postgres
     environment:
       POSTGRES_USER: axa
       POSTGRES_PASSWORD: axa
       POSTGRES_DB: axa_development
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       # Postgres 18 and later keep their data in a versioned directory under this one.
       # The image refuses to start on another major version's data, so each major
@@ -36,10 +42,17 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+    security_opt:
+      - no-new-privileges:true
+    cpus: 1.0
+    mem_limit: 512m
+    pids_limit: 256
     restart: unless-stopped
 
   mysql:
-    image: mysql:8.4
+    # Human-readable version: MySQL 8.4 LTS (8.4)
+    # Upstream entrypoint creates runtime directories and initializes volume ownership.
+    image: docker.io/library/mysql:8.4@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
     container_name: axa-mysql
     environment:
       MYSQL_ROOT_PASSWORD: axa
@@ -50,7 +63,7 @@ services:
     # only create, with binary logging on, when this is set.
     command: ["--log-bin-trust-function-creators=1"]
     ports:
-      - "3307:3306"
+      - "127.0.0.1:3307:3306"
     volumes:
       - mysql_data:/var/lib/mysql
     healthcheck:
@@ -58,13 +71,25 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+    security_opt:
+      - no-new-privileges:true
+    cpus: 1.0
+    mem_limit: 1024m
+    pids_limit: 512
     restart: unless-stopped
 
   redis:
-    image: redis:8-alpine
+    # Human-readable version: Redis 8 (8-alpine)
+    image: docker.io/library/redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
     container_name: axa-redis
+    user: "999:999"
+    read_only: true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
@@ -72,23 +97,36 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+    security_opt:
+      - no-new-privileges:true
+    cpus: 0.5
+    mem_limit: 256m
+    pids_limit: 128
     restart: unless-stopped
 
   s3:
-    image: rustfs/rustfs:1.0.6
+    # Human-readable version: RustFS 1.0.6 (S3-compatible endpoint)
+    # Upstream image manages data directory initialization inside /data.
+    image: docker.io/rustfs/rustfs:1.0.6@sha256:ee717072290bec9b11abfc0365f8310b00df1cd9b3639943edae47bdef05044a
     container_name: axa-s3
     environment:
       RUSTFS_ACCESS_KEY: axatest
       RUSTFS_SECRET_KEY: axatestsecret
     ports:
-      - "9000:9000"
+      - "127.0.0.1:9000:9000"
     volumes:
       - s3_data:/data
+    security_opt:
+      - no-new-privileges:true
+    cpus: 1.0
+    mem_limit: 512m
+    pids_limit: 256
     restart: unless-stopped
 
   mssql:
+    # Human-readable version: Microsoft SQL Server 2022 (2022-latest, linux/amd64)
     # The same image as CI's SQL Server job. It is built for x86-64 only, so on Apple
-    # silicon it runs under emulation.
+    # silicon it runs under emulation. Upstream image writes state under /var/opt/mssql.
     image: mcr.microsoft.com/mssql/server:2022-latest@sha256:aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff
     platform: linux/amd64
     container_name: axa-mssql
@@ -96,7 +134,7 @@ services:
       ACCEPT_EULA: "Y"
       MSSQL_SA_PASSWORD: Axa_test_2026x
     ports:
-      - "1434:1433"
+      - "127.0.0.1:1434:1433"
     volumes:
       - mssql_data:/var/opt/mssql
     healthcheck:
@@ -104,6 +142,11 @@ services:
       interval: 5s
       timeout: 5s
       retries: 30
+    security_opt:
+      - no-new-privileges:true
+    cpus: 2.0
+    mem_limit: 2048m
+    pids_limit: 512
     restart: unless-stopped
 
 volumes:

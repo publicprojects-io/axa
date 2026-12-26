@@ -1,0 +1,268 @@
+#!/bin/sh
+# Build the service-template OCI image with rootless Podman, export a portable
+# .oci.tar archive, generate a CycloneDX 1.5 SBOM and SLSA v1.0 / in-toto
+# Statement v1 provenance bound to the OCI manifest SHA-256 digest, and write
+# RELEASE-MANIFEST.json and SHA256SUMS.
+#
+# Usage:
+#   bin/container-build [--platform linux/arm64|linux/amd64] [--offline]
+#                       [--local-axa] [--builder-image REF] [--output DIR]
+#                       [--tag TAG]
+set -eu
+
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+ROOT_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd -P)
+
+platform=""
+offline=0
+local_axa=0
+builder_image=""
+out_dir="$ROOT_DIR/target/containers"
+image_name="localhost/service-template"
+image_tag=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --platform) platform=$2; shift 2 ;;
+    --offline) offline=1; shift ;;
+    --local-axa) local_axa=1; shift ;;
+    --builder-image) builder_image=$2; shift 2 ;;
+    --output) out_dir=$2; shift 2 ;;
+    --tag) image_tag=$2; shift 2 ;;
+    -h|--help)
+      sed -n '2,10p' "$0"
+      exit 0
+      ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n 1)
+[ -n "$version" ] || { echo "could not read package version from Cargo.toml" >&2; exit 1; }
+revision=$(GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$ROOT_DIR" rev-parse HEAD 2>/dev/null || echo "unknown")
+
+if [ -z "$platform" ]; then
+  case "$(uname -m)" in
+    x86_64|amd64) platform="linux/amd64" ;;
+    arm64|aarch64) platform="linux/arm64" ;;
+    *) echo "unsupported host architecture: $(uname -m)" >&2; exit 1 ;;
+  esac
+fi
+
+arch_slug=$(printf '%s' "$platform" | tr '/' '-')
+if [ -z "$image_tag" ]; then
+  image_tag="${image_name}:${version}-${arch_slug}"
+fi
+latest_tag="${image_name}:${version}"
+
+mkdir -p "$out_dir"
+out_dir=$(CDPATH='' cd -- "$out_dir" && pwd -P)
+
+ctx="$ROOT_DIR"
+tmp_ctx=""
+cleanup() {
+  if [ -n "$tmp_ctx" ]; then
+    rm -rf "$tmp_ctx"
+  fi
+}
+trap cleanup EXIT INT TERM
+
+if [ "$local_axa" -eq 1 ]; then
+  tmp_ctx=$(mktemp -d "${TMPDIR:-/tmp}/axa-tpl-build.XXXXXX")
+  cp "$ROOT_DIR/Containerfile" "$ROOT_DIR/.containerignore" "$ROOT_DIR/Cargo.toml" "$tmp_ctx/"
+  cp -R "$ROOT_DIR/src" "$tmp_ctx/src"
+  mkdir -p "$tmp_ctx/.container-cache"
+  if [ -d "$ROOT_DIR/.container-cache" ]; then
+    cp -a "$ROOT_DIR/.container-cache/." "$tmp_ctx/.container-cache/"
+  fi
+  if [ "$offline" -eq 0 ]; then
+    cargo_home=$(mktemp -d "${TMPDIR:-/tmp}/axa-tpl-cargo.XXXXXX")
+    if [ ! -f "$ROOT_DIR/Cargo.lock" ] || ! awk '/^name = "axa"$/{f=1} f && /^source = "registry\+/{ok=1} f && /^$/{f=0} END{exit !ok}' "$ROOT_DIR/Cargo.lock"; then
+      CARGO_HOME="$cargo_home" cargo generate-lockfile --manifest-path "$tmp_ctx/Cargo.toml"
+      if [ ! -d "$tmp_ctx/.container-cache/vendor" ]; then
+        CARGO_HOME="$cargo_home" cargo vendor --manifest-path "$tmp_ctx/Cargo.toml" "$tmp_ctx/.container-cache/vendor" >/dev/null
+      fi
+    else
+      cp "$ROOT_DIR/Cargo.lock" "$tmp_ctx/Cargo.lock"
+      if [ ! -d "$tmp_ctx/.container-cache/vendor" ]; then
+        CARGO_HOME="$cargo_home" cargo vendor --locked --manifest-path "$tmp_ctx/Cargo.toml" "$tmp_ctx/.container-cache/vendor" >/dev/null
+      fi
+    fi
+    rm -rf "$cargo_home"
+  elif [ -f "$tmp_ctx/.container-cache/Cargo.lock" ]; then
+    cp "$tmp_ctx/.container-cache/Cargo.lock" "$tmp_ctx/Cargo.lock"
+  else
+    cp "$ROOT_DIR/Cargo.lock" "$tmp_ctx/Cargo.lock"
+  fi
+  ctx="$tmp_ctx"
+fi
+
+build_flags="--format oci --platform $platform --build-arg VERSION=$version --build-arg REVISION=$revision"
+if [ -n "$builder_image" ]; then
+  build_flags="$build_flags --build-arg BUILDER_IMAGE=$builder_image"
+fi
+if [ "$offline" -eq 1 ]; then
+  build_flags="$build_flags --no-cache --pull=never --network=none"
+fi
+
+echo "==> podman build ($platform, offline=$offline) -> $image_tag"
+# shellcheck disable=SC2086
+podman build $build_flags -f "$ctx/Containerfile" -t "$image_tag" "$ctx"
+podman tag "$image_tag" "$latest_tag"
+
+archive="$out_dir/service-template-${version}-${arch_slug}.oci.tar"
+rm -f "$archive"
+echo "==> podman save --format oci-archive -> $archive"
+podman save --format oci-archive -o "$archive" "$image_tag"
+
+# Extract the OCI image manifest digest directly from the portable archive.
+manifest_digest=$(python3 - "$archive" <<'PY'
+import json, sys, tarfile
+with tarfile.open(sys.argv[1], "r") as tf:
+    idx = json.load(tf.extractfile("index.json"))
+print(idx["manifests"][0]["digest"])
+PY
+)
+manifest_hex=${manifest_digest#sha256:}
+archive_sha256=$(shasum -a 256 "$archive" 2>/dev/null | awk '{print $1}' || sha256sum "$archive" | awk '{print $1}')
+archive_bytes=$(wc -c < "$archive" | tr -d ' ')
+
+sbom="$out_dir/service-template-${version}-${arch_slug}.cdx.json"
+python3 - "$ctx/Cargo.lock" "$version" "$sbom" <<'PY'
+import json, sys
+lock_path, version, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+components = []
+name = None
+ver = None
+with open(lock_path, encoding="utf-8") as fh:
+    for raw in fh:
+        line = raw.strip()
+        if line == "[[package]]":
+            if name and ver:
+                components.append({
+                    "type": "library",
+                    "name": name,
+                    "version": ver,
+                    "purl": f"pkg:cargo/{name}@{ver}",
+                })
+            name = ver = None
+        elif line.startswith('name = "'):
+            name = line.split('"', 2)[1]
+        elif line.startswith('version = "'):
+            ver = line.split('"', 2)[1]
+if name and ver:
+    components.append({
+        "type": "library",
+        "name": name,
+        "version": ver,
+        "purl": f"pkg:cargo/{name}@{ver}",
+    })
+components.sort(key=lambda c: (c["name"], c["version"]))
+bom = {
+    "bomFormat": "CycloneDX",
+    "specVersion": "1.5",
+    "version": 1,
+    "metadata": {
+        "component": {
+            "type": "application",
+            "name": "service-template",
+            "version": version,
+        }
+    },
+    "components": components,
+}
+with open(out_path, "w", encoding="utf-8") as out:
+    json.dump(bom, out, indent=2, sort_keys=True)
+    out.write("\n")
+PY
+
+provenance="$out_dir/service-template-${version}-${arch_slug}.provenance.intoto.json"
+python3 - "$image_tag" "$manifest_hex" "$platform" "$revision" "$version" "$offline" "$provenance" <<'PY'
+import datetime, json, sys
+image_tag, manifest_hex, platform, revision, version, offline, out_path = sys.argv[1:]
+now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+stmt = {
+    "_type": "https://in-toto.io/Statement/v1",
+    "subject": [
+        {
+            "name": image_tag,
+            "digest": {"sha256": manifest_hex},
+        }
+    ],
+    "predicateType": "https://slsa.dev/provenance/v1",
+    "predicate": {
+        "buildDefinition": {
+            "buildType": "https://publicprojects-io.github.io/axa/container-build/v1",
+            "externalParameters": {
+                "platform": platform,
+                "version": version,
+                "offline": offline == "1",
+            },
+            "internalParameters": {
+                "sourceRevision": revision,
+                "recipe": "Containerfile",
+            },
+            "resolvedDependencies": [],
+        },
+        "runDetails": {
+            "builder": {"id": "urn:axa:podman-local-builder"},
+            "metadata": {
+                "startedOn": now,
+                "finishedOn": now,
+            },
+        },
+    },
+}
+with open(out_path, "w", encoding="utf-8") as out:
+    json.dump(stmt, out, indent=2, sort_keys=True)
+    out.write("\n")
+PY
+
+manifest="$out_dir/RELEASE-MANIFEST.json"
+python3 - "$out_dir" "$version" "$revision" "$platform" "$image_tag" "$manifest_digest" "$archive" "$archive_sha256" "$archive_bytes" "$sbom" "$provenance" "$manifest" <<'PY'
+import hashlib, json, os, sys
+(out_dir, version, revision, platform, image_tag, manifest_digest,
+ archive, archive_sha256, archive_bytes, sbom, provenance, out_path) = sys.argv[1:]
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+data = {
+    "schemaVersion": 1,
+    "name": "service-template",
+    "version": version,
+    "revision": revision,
+    "images": [
+        {
+            "reference": image_tag,
+            "platform": platform,
+            "manifestDigest": manifest_digest,
+            "archive": os.path.basename(archive),
+            "archiveSha256": archive_sha256,
+            "archiveBytes": int(archive_bytes),
+            "sbom": os.path.basename(sbom),
+            "sbomSha256": sha256_file(sbom),
+            "provenance": os.path.basename(provenance),
+            "provenanceSha256": sha256_file(provenance),
+        }
+    ],
+}
+with open(out_path, "w", encoding="utf-8") as out:
+    json.dump(data, out, indent=2, sort_keys=True)
+    out.write("\n")
+PY
+
+(
+  cd "$out_dir"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$(basename "$archive")" "$(basename "$sbom")" "$(basename "$provenance")" "RELEASE-MANIFEST.json" > SHA256SUMS
+  else
+    shasum -a 256 "$(basename "$archive")" "$(basename "$sbom")" "$(basename "$provenance")" "RELEASE-MANIFEST.json" > SHA256SUMS
+  fi
+)
+
+echo "built $image_tag ($manifest_digest, ${archive_bytes} bytes)"
