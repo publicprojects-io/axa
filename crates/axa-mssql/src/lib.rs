@@ -1059,6 +1059,17 @@ mod tests {
     }
 
     #[test]
+    fn invalid_sql_server_endpoints_and_intents_are_refused() {
+        for input in [
+            "server=tcp:db,0",
+            "server=tcp:db,1433;ApplicationIntent=invalid",
+            "jdbc:sqlserver://db:1433;applicationIntent=invalid",
+        ] {
+            assert!(parse_connection_string(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
     fn the_command_timeout_reaches_the_driver() {
         let mut config = PoolConfig::new("server=tcp:db,1433");
         config.command_timeout = Some(Duration::from_secs(7));
