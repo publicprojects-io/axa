@@ -5,6 +5,23 @@ change carries the spec edit, the code edit, and the test. **Effort** is S, M, o
 dependency** names a crate to raise first (P-6). **Sources** are the studies in
 [`spec/compare/`](spec/compare/index.md) that point to it.
 
+## Release handoff, 27 December 2026
+
+[0.32.0](https://github.com/publicprojects-io/axa/releases/tag/v0.32.0) shipped from
+`f19d620` after [CI](https://github.com/publicprojects-io/axa/actions/runs/52095109537)
+and the six-crate dry run passed. The [publish workflow](https://github.com/publicprojects-io/axa/actions/runs/52096849538)
+uploaded the crates and the CycloneDX inventory. The asset digest matched.
+A fresh registry-only project passed `cargo check --locked` with the exact versions
+of all six crates listed in [CHANGELOG.md](CHANGELOG.md). The service template now
+locks to the published Axa 0.32.0. Dependabot PRs #89, #90 and #91 merged.
+GitHub reported no open PRs or Dependabot issues. Dependabot security alerts
+were disabled. The repository's Cargo audit and deny checks passed.
+
+| Id | Status | Priority | Effort | Work and acceptance criteria |
+|---|---|---|---|---|
+| T-197 | Open | Low | S | **Advisory metadata.** The lockfile has curve25519-dalek 4.1.4 and 5.1.1. Remove the existing RUSTSEC-2026-0620 exceptions from `.cargo/audit.toml` and `deny.toml` when RustSec recognizes the 4.1.4 backport or the 4.x dependency leaves. Rerun both checks. |
+| T-198 | Pending docs.rs | Low | S | **Published API documentation.** All six versions entered the [docs.rs queue](https://docs.rs/releases/queue). Verify each version's API page after processing and inspect the build logs for any failure. |
+
 ## Audit of 26 December and review of 13–26 December 2026
 
 The [audit](https://github.com/publicprojects-io/axa/blob/aae2efb99b244cc74ad3fb61a6e0083bf0df00b2/docs/audits/2026-12-26.md)
@@ -13,39 +30,39 @@ discrepancy in T-189 and the shutdown refund fixed under T-167.
 
 | Id | Status | Priority | Effort | Work and acceptance criteria |
 |---|---|---|---|---|
-| T-172 | Done, unreleased | P0 | M | **01. Job shutdown.** Cancel unfinished jobs at their deadline even while HTTP drains. Keep zero unlimited. |
-| T-173 | Done, unreleased | P0 | S | **02. Template worker flags.** Refuse all three worker spellings before listening when the service has no queue. |
-| T-174 | Done, unreleased | P0 | M | **03. Container scans.** Supply and validate the CISA known exploited vulnerabilities (KEV) catalog online and offline. Reject incomplete exceptions and test a listed medium finding. |
-| T-175 | Done, unreleased | P0 | M | **04. Local publishing.** Verify the exact tested commit and signed tag before publishing any crate. Test failures without publishing. |
-| T-176 | Done, unreleased | P1 | S | **05. Readiness.** A check that passes after shutdown starts must answer 503 with `shutting_down`. |
-| T-177 | Done, unreleased | P1 | M | **06. Queue supervision.** Surface a crashed loop while its siblings are pending and stop them across all three engines. |
-| T-178 | Done, unreleased | P1 | S | **07. Digest checks.** Fail on timeout, missing digest or empty inventory. Require a complete unchanged comparison for success. |
-| T-179 | Done, unreleased | P1 | M | **08. Image identity.** Rescan released digests and build local Axa with the checkout and a single lock shared with the cache. |
-| T-180 | Done, unreleased | P1 | M | **09. Template export.** Verify locked CI and release paths from a clean, renamed service, including its lockfile. |
-| T-181 | Done, unreleased | P1 | M | **10. Container tests.** Assert HTTP status and bodies, refusal reasons, collected logs, capabilities, DNS, CA data and volume persistence. Verify transfer on a second host or mark skipped. |
-| T-182 | Done, unreleased | P1 | S | **11. Shell syntax.** Run `sh -n` on every script separately in both workflows. Plant a fault in the second file. |
-| T-183 | Done, unreleased | P1 | M | **12. Pool settings.** Document adapter support and report explicitly configured minimum size, idle timeout or logging that cannot take effect. |
-| T-184 | Done, unreleased | P1 | M | **13. Benchmarks.** Fix read table sizes and settings, assert page lengths and HTTP outcomes, and compare like operations. |
-| T-185 | Done, unreleased | P1 | S | **14. Health CLI.** Parse a complete bounded HTTP status line. Test truncated codes, extra digits and binary bodies. |
-| T-186 | Done, unreleased | P1 | S | **15. Service preflight.** Make check and start agree on unreadable or conflicting service secrets. |
-| T-187 | Done, unreleased | P1 | S | **16. Provenance.** Record actual build times, builder and lock identities. Distinguish lock and runtime inventories. |
-| T-188 | Done, unreleased | P2 | S | **17. Coverage.** The [summary](docs/coverage/llvm-cov.json) and [run details](docs/coverage/run.txt) cover 40,757 of 41,749 workspace lines (97.62%) with all five services running on 27 December. The root crate reached 99.11%. |
-| T-189 | Done, unreleased | P2 | S | **18. README.** Document 408 for safe methods and 504 for possible writes after `6c3a5bb`, blank-setting exceptions and adapter-specific local URLs. |
-| T-190 | Done, unreleased | P2 | S | **19. Signing instructions.** Remove the unused signer identity variable from the signing example. |
-| T-191 | Done, unreleased | P2 | S | **20. Archive checksum.** Select the installed tool explicitly and reject an empty checksum. Test with only sha256sum. |
-| T-192 | Done, unreleased | P2 | S | **21. CI scope.** Document push and PR triggers, mutation exclusions, size limits and the aggregate check. |
+| T-172 | Done, 0.32.0 | P0 | M | **01. Job shutdown.** Cancel unfinished jobs at their deadline even while HTTP drains. Keep zero unlimited. |
+| T-173 | Done, 0.32.0 | P0 | S | **02. Template worker flags.** Refuse all three worker spellings before listening when the service has no queue. |
+| T-174 | Done, 0.32.0 | P0 | M | **03. Container scans.** Supply and validate the CISA known exploited vulnerabilities (KEV) catalog online and offline. Reject incomplete exceptions and test a listed medium finding. |
+| T-175 | Done, 0.32.0 | P0 | M | **04. Local publishing.** Verify the exact tested commit and signed tag before publishing any crate. Test failures without publishing. |
+| T-176 | Done, 0.32.0 | P1 | S | **05. Readiness.** A check that passes after shutdown starts must answer 503 with `shutting_down`. |
+| T-177 | Done, 0.32.0 | P1 | M | **06. Queue supervision.** Surface a crashed loop while its siblings are pending and stop them across all three engines. |
+| T-178 | Done, 0.32.0 | P1 | S | **07. Digest checks.** Fail on timeout, missing digest or empty inventory. Require a complete unchanged comparison for success. |
+| T-179 | Done, 0.32.0 | P1 | M | **08. Image identity.** Rescan released digests and build local Axa with the checkout and a single lock shared with the cache. |
+| T-180 | Done, 0.32.0 | P1 | M | **09. Template export.** Verify locked CI and release paths from a clean, renamed service, including its lockfile. |
+| T-181 | Done, 0.32.0 | P1 | M | **10. Container tests.** Assert HTTP status and bodies, refusal reasons, collected logs, capabilities, DNS, CA data and volume persistence. Verify transfer on a second host or mark skipped. |
+| T-182 | Done, 0.32.0 | P1 | S | **11. Shell syntax.** Run `sh -n` on every script separately in both workflows. Plant a fault in the second file. |
+| T-183 | Done, 0.32.0 | P1 | M | **12. Pool settings.** Document adapter support and report explicitly configured minimum size, idle timeout or logging that cannot take effect. |
+| T-184 | Done, 0.32.0 | P1 | M | **13. Benchmarks.** Fix read table sizes and settings, assert page lengths and HTTP outcomes, and compare like operations. |
+| T-185 | Done, 0.32.0 | P1 | S | **14. Health CLI.** Parse a complete bounded HTTP status line. Test truncated codes, extra digits and binary bodies. |
+| T-186 | Done, 0.32.0 | P1 | S | **15. Service preflight.** Make check and start agree on unreadable or conflicting service secrets. |
+| T-187 | Done, 0.32.0 | P1 | S | **16. Provenance.** Record actual build times, builder and lock identities. Distinguish lock and runtime inventories. |
+| T-188 | Done, 0.32.0 | P2 | S | **17. Coverage.** The [summary](docs/coverage/llvm-cov.json) and [run details](docs/coverage/run.txt) cover 40,757 of 41,749 workspace lines (97.62%) with all five services running on 27 December. The root crate reached 99.11%. |
+| T-189 | Done, 0.32.0 | P2 | S | **18. README.** Document 408 for safe methods and 504 for possible writes after `6c3a5bb`, blank-setting exceptions and adapter-specific local URLs. |
+| T-190 | Done, 0.32.0 | P2 | S | **19. Signing instructions.** Remove the unused signer identity variable from the signing example. |
+| T-191 | Done, 0.32.0 | P2 | S | **20. Archive checksum.** Select the installed tool explicitly and reject an empty checksum. Test with only sha256sum. |
+| T-192 | Done, 0.32.0 | P2 | S | **21. CI scope.** Document push and PR triggers, mutation exclusions, size limits and the aggregate check. |
 | T-193 | Done, 0.31.0 | High | S | **Queue overflow.** `923648b` bounded the shutdown refund introduced by `9f3a890` at i32::MAX. Retain the three database boundary tests (T-167). |
 | T-194 | Done, 24 December | High | S | **SQL Server image.** `f30a419` replaced the unresolvable pin from `137a854` in CI and Compose. The SQL Server job passed on `fda28bc`. |
-| T-195 | Done, unreleased | Medium | M | **Queue duplication.** Review the repeated check_job, scheduled_job, is_on, record and round logic from `9f3a890`. Share pure decisions where practical and test parity without hiding each engine's SQL. |
-| T-196 | Done, unreleased | Medium | M | **Pool timing.** Separate slow initial connections from saturation timing in the three Diesel and SQL Server tests changed in `cad5c0c`. Detect a late timeout well before the ten-second guard. |
+| T-195 | Done, 0.32.0 | Medium | M | **Queue duplication.** Review the repeated check_job, scheduled_job, is_on, record and round logic from `9f3a890`. Share pure decisions where practical and test parity without hiding each engine's SQL. |
+| T-196 | Done, 0.32.0 | Medium | M | **Pool timing.** Separate slow initial connections from saturation timing in the three Diesel and SQL Server tests changed in `cad5c0c`. Detect a late timeout well before the ten-second guard. |
 
 ## Containerization with Podman, 26 December 2026
 
 | Id | Status | Priority | Effort | Work and acceptance criteria |
 |---|---|---|---|---|
 | T-168 | Done, 26 December 2026 (0.31.1) | High | M | **Rootless Podman `FROM scratch` containerization.** Added [`spec/containerization-with-podman`](spec/containerization-with-podman/index.md), [`help/containerization-with-podman`](help/containerization-with-podman/index.md), `bin/check-containers` (P1–P10 + `--selftest`), `templates/service-template/Containerfile` (static MUSL + `cargo-auditable` `.dep-v0` -> `FROM scratch` as `65532:65532`), `bin/container-*` lifecycle scripts, `deploy/base`, `deploy/zot`, digest-pinned loopback-only `podman-compose.yml` / `.devcontainer/`, and MSSQL `axa_test` auto-creation in tests. Verified 4-step independence test on `linux/arm64`. |
-| T-169 | Open | Low | S | **Native `linux/amd64` container verification.** Run `templates/service-template/bin/container-test-independence` natively on `linux/amd64` and exercise `templates/service-template/deploy/base/build-debian-base.sh` (`mmdebstrap` + `buildah`) on a Debian x86-64 host when a service needs a non-`scratch` base. |
-| T-170 | Open | Low | S | **Cooldown-held and upstream-bound dependency updates.** Take updates that were inside the publish-age / Dependabot cooldown on 26 December 2026 once aged (`arrow` 60.3, `axum_session` 0.23.3, `mssql` 4.3.1, `curve25519-dalek` 5.1.1, `taiki-e/install-action` 2.91.10), and lift the three upstream-bound holds (`jsonwebtoken` 9 / `reqwest` 0.12 when `axum-keycloak-auth` moves; `libsqlite3-sys` 0.41 when `sqlx` moves). |
+| T-169 | Open | Low | S | **Native `linux/amd64` container verification.** Run `templates/service-template/bin/container-test-independence` natively on `linux/amd64`. Verify the signed bundle on a second host and record the result separately from the local copy test. Also exercise `templates/service-template/deploy/base/build-debian-base.sh` (`mmdebstrap` + `buildah`) on a Debian x86-64 host when a service needs a non-`scratch` base. |
+| T-170 | Part done, 0.32.0 | Low | S | **Upstream dependency constraints.** Updated all compatible lockfile entries without the cooldown, moved to mssql 5 and updated install-action to 2.91.10. Keep jsonwebtoken 9 and reqwest 0.12 aligned with axum-keycloak-auth, and libsqlite3-sys 0.40 aligned with sqlx. Recheck when those upstream crates move. Axum and crypto-common also pin matchit 0.8.4 and generic-array 0.14.7 respectively. |
 | T-171 | Open | Low | S | **Fast offline failure in `examples/multi-tenant`.** Bound `acquire_timeout` in `examples/multi-tenant`'s `unused_pool()` so `one_tenant_using_up_its_limit_leaves_the_others_theirs` fails fast when no Postgres server is listening on `localhost:5432` instead of retrying `ECONNREFUSED` for 30s per request across the 1-minute rate-limit window. |
 
 ## Audit of 25 December 2026
