@@ -36,10 +36,15 @@ Docker or Google accounts, software, registries, or hosted services.
 | Rust crates | `crates.io` (`Cargo.lock` SHA-256 checksums) | No | `cargo vendor` (`.container-cache/vendor/`) or private sparse registry |
 | Release signing | OpenSSH `ssh-keygen -Y sign` / `verify` (namespace `axa-container`, Ed25519) | No | GPG or self-hosted key signing |
 | Test service: PostgreSQL 19 | `docker.io/library/postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8` | **Flagged (`docker.io`)** | Install signed `postgresql-19` from PGDG (`https://apt.postgresql.org/pub/repos/apt`) on `deploy/base/` |
-| Test service: MySQL 8.4 | `docker.io/library/mysql:8.4@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea` | **Flagged (`docker.io`)** | Install signed distribution MariaDB/MySQL packages on `deploy/base/` |
+| Test service: MySQL 26.7 | `docker.io/library/mysql:26.7@sha256:625f74ddf93652d9d0f8d4ea7d741b9189554a5e96d27bb770abd0902d89c6e3` | **Flagged (`docker.io`)** | Install signed distribution MariaDB/MySQL packages on `deploy/base/` |
 | Test service: Redis 8 | `docker.io/library/redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2` | **Flagged (`docker.io`)** | Install signed `valkey-server` / `redis-server` from Debian main on `deploy/base/` |
-| Test service: S3 (RustFS 1.0.6) | `docker.io/rustfs/rustfs:1.0.6@sha256:ee717072290bec9b11abfc0365f8310b00df1cd9b3639943edae47bdef05044a` | **Flagged (`docker.io`)** | Build RustFS from source (`https://github.com/rustfs/rustfs`) and push to `zot` |
-| Test service: SQL Server 2022 | `mcr.microsoft.com/mssql/server:2022-latest@sha256:aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff` | No (`mcr.microsoft.com`) | External SQL Server test instance via `AXA_TEST_MSSQL_URL` |
+| Test service: S3 (RustFS 1.1.0) | `docker.io/rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620` | **Flagged (`docker.io`)** | Build RustFS from source (`https://github.com/rustfs/rustfs`) and push to `zot` |
+| Test service: SQL Server 2025 | `mcr.microsoft.com/mssql/server:2025-latest@sha256:8b39805405ae65bd6342cc9e848ee8fe33f7af819b85899654610c368ebfb901` | No (`mcr.microsoft.com`) | External SQL Server test instance via `AXA_TEST_MSSQL_URL` |
+
+The development stack starts MySQL 26.7 and SQL Server 2025 on fresh
+`mysql_26_data` and `mssql_2025_data` volumes. The previous `mysql_data` and
+`mssql_data` volumes stay intact. To keep existing data, export it from the
+old server and restore it into the new one before switching your service.
 
 > **Why test services still reference `docker.io`:** Upstream official builds of
 > PostgreSQL, MySQL, Redis, and RustFS are published on Docker Hub. Every

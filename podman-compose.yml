@@ -50,9 +50,9 @@ services:
     restart: unless-stopped
 
   mysql:
-    # Human-readable version: MySQL 8.4 LTS (8.4)
+    # Human-readable version: MySQL 26.7
     # Upstream entrypoint creates runtime directories and initializes volume ownership.
-    image: docker.io/library/mysql:8.4@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
+    image: docker.io/library/mysql:26.7@sha256:625f74ddf93652d9d0f8d4ea7d741b9189554a5e96d27bb770abd0902d89c6e3
     container_name: axa-mysql
     environment:
       MYSQL_ROOT_PASSWORD: axa
@@ -65,7 +65,8 @@ services:
     ports:
       - "127.0.0.1:3307:3306"
     volumes:
-      - mysql_data:/var/lib/mysql
+      # Keep the old mysql_data volume intact for a manual dump and restore.
+      - mysql_26_data:/var/lib/mysql
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-uaxa", "-paxa", "--silent"]
       interval: 5s
@@ -105,9 +106,9 @@ services:
     restart: unless-stopped
 
   s3:
-    # Human-readable version: RustFS 1.0.6 (S3-compatible endpoint)
+    # Human-readable version: RustFS 1.1.0 (S3-compatible endpoint)
     # Upstream image manages data directory initialization inside /data.
-    image: docker.io/rustfs/rustfs:1.0.6@sha256:ee717072290bec9b11abfc0365f8310b00df1cd9b3639943edae47bdef05044a
+    image: docker.io/rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
     container_name: axa-s3
     environment:
       RUSTFS_ACCESS_KEY: axatest
@@ -124,10 +125,10 @@ services:
     restart: unless-stopped
 
   mssql:
-    # Human-readable version: Microsoft SQL Server 2022 (2022-latest, linux/amd64)
+    # Human-readable version: Microsoft SQL Server 2025 (2025-latest, linux/amd64)
     # The same image as CI's SQL Server job. It is built for x86-64 only, so on Apple
     # silicon it runs under emulation. Upstream image writes state under /var/opt/mssql.
-    image: mcr.microsoft.com/mssql/server:2022-latest@sha256:aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff
+    image: mcr.microsoft.com/mssql/server:2025-latest@sha256:8b39805405ae65bd6342cc9e848ee8fe33f7af819b85899654610c368ebfb901
     platform: linux/amd64
     container_name: axa-mssql
     environment:
@@ -136,7 +137,8 @@ services:
     ports:
       - "127.0.0.1:1434:1433"
     volumes:
-      - mssql_data:/var/opt/mssql
+      # Keep mssql_data on SQL Server 2022 for backup or rollback.
+      - mssql_2025_data:/var/opt/mssql
     healthcheck:
       test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Axa_test_2026x -b -Q 'SELECT 1'"]
       interval: 5s
@@ -151,7 +153,7 @@ services:
 
 volumes:
   postgres_19_data:
-  mysql_data:
+  mysql_26_data:
   redis_data:
   s3_data:
-  mssql_data:
+  mssql_2025_data:
