@@ -15,19 +15,21 @@ set -eu
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 ROOT_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd -P)
 
+package=$(sed -n 's/^name = "\([^"]*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n 1)
 version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n 1)
-image=${1:-"localhost/service-template:${version}"}
+image=${1:-"localhost/${package}:${version}"}
 
 suffix="$$"
 cname="axa-tpl-smoke-${suffix}"
-cname_vol="axa-tpl-vol-${suffix}"
 netname="axa-tpl-net-${suffix}"
 secname="axa-tpl-sec-${suffix}"
 volname="axa-tpl-data-${suffix}"
 secret_marker="axa_smoke_secret_value_${suffix}"
 
+work=$(mktemp -d)
 cleanup() {
-  podman rm -f "$cname" "$cname_vol" >/dev/null 2>&1 || true
+  rm -rf "$work"
+  podman rm -f "$cname" >/dev/null 2>&1 || true
   podman secret rm "$secname" >/dev/null 2>&1 || true
   podman network rm "$netname" >/dev/null 2>&1 || true
   podman volume rm "$volname" >/dev/null 2>&1 || true
@@ -38,38 +40,38 @@ HARDEN="--user 65532:65532 --read-only --read-only-tmpfs=false --tmpfs /tmp:rw,n
 
 echo "==> checking image metadata ($image)"
 podman image inspect "$image" --format '{{.Config.User}} {{json .Config.Entrypoint}}' | grep -q '65532:65532'
-podman image inspect "$image" --format '{{json .Config.Entrypoint}}' | grep -q '"/usr/bin/service-template"'
+podman image inspect "$image" --format '{{json .Config.Entrypoint}}' | grep -Fq "\"/usr/bin/$package\""
 
 echo "==> checking --version and check subcommand under --network=none"
 # shellcheck disable=SC2086
-podman run --rm $HARDEN --network=none "$image" --version | grep -q "service-template"
+podman run --rm $HARDEN --network=none "$image" --version | grep -Fq "$package"
 # shellcheck disable=SC2086
 podman run --rm $HARDEN --network=none "$image" check >/dev/null
 
-echo "==> checking production fail-closed refusal (CORS *)"
-# shellcheck disable=SC2086
-if podman run --rm $HARDEN --network=none -e CORS_ALLOWED_ORIGINS='*' "$image" check >/dev/null 2>&1; then
-  echo "ERROR: production accepted CORS_ALLOWED_ORIGINS=*" >&2
-  exit 1
-fi
+refusal() {
+  diagnostic=$1
+  shift
+  status=0
+  "$@" >"$work/refusal" 2>&1 || status=$?
+  if [ "$status" -ne 1 ] || ! grep -Fq "$diagnostic" "$work/refusal"; then
+    echo "expected service refusal: $diagnostic (exit $status)" >&2
+    exit 1
+  fi
+}
 
-echo "==> checking production fail-closed refusal on secret conflict"
+# shellcheck disable=SC2086
+refusal 'CORS_ALLOWED_ORIGINS must list origins' podman run --rm $HARDEN --network=none \
+  -e CORS_ALLOWED_ORIGINS='*' "$image" check
 printf '%s\n' "$secret_marker" | podman secret create "$secname" - >/dev/null
 # shellcheck disable=SC2086
-if podman run --rm $HARDEN --network=none \
+refusal 'SERVICE_API_KEY and SERVICE_API_KEY_FILE are both set' podman run --rm $HARDEN --network=none \
   --secret "${secname},type=mount,target=/run/secrets/api_key,uid=65532,gid=65532,mode=0400" \
-  -e SERVICE_API_KEY="direct-conflict" \
-  -e SERVICE_API_KEY_FILE="/run/secrets/api_key" \
-  "$image" start >/dev/null 2>&1; then
-  echo "ERROR: production accepted conflicting SERVICE_API_KEY and SERVICE_API_KEY_FILE" >&2
-  exit 1
-fi
+  -e SERVICE_API_KEY="direct-conflict" -e SERVICE_API_KEY_FILE="/run/secrets/api_key" "$image" check
 
 echo "==> checking read-only rootfs, DNS, CA bundle, zoneinfo, and persistent volume"
 podman network create "$netname" >/dev/null
 podman volume create "$volname" >/dev/null
-# Verify writing to the persistent volume works across restart while rootfs stays read-only
-# (the scratch image has no shell, so we verify startup with the volume and secret mounted).
+
 # shellcheck disable=SC2086
 podman run -d --name "$cname" $HARDEN \
   --network "$netname" \
@@ -104,30 +106,47 @@ echo "==> checking health probes (HTTP and built-in CLI inside FROM scratch)"
 for path in /_health/live /_health/ready /_health/startup; do
   curl -sf "${base_url}${path}" >/dev/null
 done
-podman exec "$cname" /usr/bin/service-template health --ready
+podman exec "$cname" "/usr/bin/$package" health --ready
 
 echo "==> checking normal request, security headers, and RFC 9457 404 problem"
-headers=$(curl -sS -D - -o /dev/null "${base_url}/api/v1/status")
-printf '%s\n' "$headers" | grep -iq '^x-request-id:'
-printf '%s\n' "$headers" | grep -iq '^x-content-type-options: nosniff'
-printf '%s\n' "$headers" | grep -iq '^x-frame-options: DENY'
-printf '%s\n' "$headers" | grep -iq '^strict-transport-security:'
-not_found_code=$(curl -s -o /dev/null -w '%{http_code}' "${base_url}/does-not-exist")
-[ "$not_found_code" = "404" ]
+code=$(curl -sS -D "$work/headers" -o "$work/body" -w '%{http_code}' "${base_url}/api/v1/status")
+[ "$code" = 200 ]
+grep -iq '^x-request-id:' "$work/headers"
+grep -iq '^x-content-type-options: nosniff' "$work/headers"
+grep -iq '^x-frame-options: DENY' "$work/headers"
+grep -iq '^strict-transport-security:' "$work/headers"
+code=$(curl -sS -D "$work/problem-headers" -o "$work/problem" -w '%{http_code}' "${base_url}/does-not-exist")
+[ "$code" = 404 ]
+grep -iq '^content-type: application/problem+json' "$work/problem-headers"
+python3 - "$work" "$version" <<'PYTHON'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+if json.loads((root / "body").read_text()).get("version") != sys.argv[2]:
+    sys.exit("unexpected service version")
+problem = json.loads((root / "problem").read_text())
+if problem.get("status") != 404 or not problem.get("title") or not problem.get("type"):
+    sys.exit("expected a 404 problem")
+PYTHON
 
-echo "==> verifying no secrets in inspect output or container logs"
-if podman inspect "$cname" | grep -q "$secret_marker"; then
-  echo "ERROR: secret value leaked into podman inspect" >&2
+podman inspect "$cname" >"$work/inspect"
+podman logs "$cname" >"$work/logs" 2>&1
+if grep -Fq "$secret_marker" "$work/inspect" "$work/logs"; then
+  echo "ERROR: secret value leaked into inspect or logs" >&2
   exit 1
 fi
-if podman logs "$cname" 2>&1 | grep -q "$secret_marker"; then
-  echo "ERROR: secret value leaked into container logs" >&2
-  exit 1
-fi
-
-echo "==> verifying effective capabilities are empty and user is 65532"
-eff_uid=$(podman inspect "$cname" --format '{{.Config.User}}')
-[ "$eff_uid" = "65532:65532" ]
+[ "$(podman inspect "$cname" --format '{{.Config.User}}')" = "65532:65532" ]
+[ "$(podman inspect "$cname" --format '{{.HostConfig.ReadonlyRootfs}}')" = true ]
+podman top "$cname" capeff >"$work/caps"
+awk 'NR>1 && tolower($1) !~ /^(none|0+)$/ {exit 1} END {if (NR<2) exit 1}' "$work/caps"
+podman cp "$cname:/etc/ssl/certs/ca-certificates.crt" "$work/certs"
+grep -q 'BEGIN CERTIFICATE' "$work/certs"
+podman cp "$cname:/usr/share/zoneinfo/Europe/London" "$work/zone"
+[ "$(head -c 4 "$work/zone")" = TZif ]
+# A second scratch container must resolve its peer through Podman DNS.
+# shellcheck disable=SC2086
+podman run --rm $HARDEN --network "$netname" -e BINDING="$cname" "$image" health --ready
+printf 'volume-%s\n' "$suffix" >"$work/expected"
+podman cp "$work/expected" "$cname:/data/marker"
 
 echo "==> verifying read-only rootfs and graceful SIGTERM shutdown"
 podman stop -t 10 "$cname" >/dev/null
@@ -140,6 +159,8 @@ fi
 
 echo "==> verifying container restarts cleanly with persistent volume attached"
 podman start "$cname" >/dev/null
+podman cp "$cname:/data/marker" "$work/recovered"
+cmp "$work/expected" "$work/recovered"
 host_port=$(podman port "$cname" 1241/tcp | head -n 1 | awk -F: '{print $NF}')
 base_url="http://127.0.0.1:${host_port}"
 restarted=0

@@ -57,7 +57,7 @@ def fetch_digest(registry: str, repo: str, tag: str) -> str | None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="exit 1 if any digest differs")
+    parser.add_argument("--check", action="store_true", help="require complete and unchanged digests")
     parser.add_argument(
         "--root",
         default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -69,10 +69,13 @@ def main() -> int:
         "podman-compose.yml",
         os.path.join("deploy", "zot", "podman-compose.yml"),
     ]
+    errors = 0
     refs: dict[tuple[str, str, str, str], str] = {}
     for rel in files:
         path = os.path.join(args.root, rel)
         if not os.path.isfile(path):
+            print(f"missing inventory: {rel}", file=sys.stderr)
+            errors += 1
             continue
         with open(path, encoding="utf-8") as fh:
             for line in fh:
@@ -82,7 +85,6 @@ def main() -> int:
                     refs[m.groups()] = rel
 
     updates = 0
-    errors = 0
     for (registry, repo, tag, current), rel in sorted(refs.items()):
         try:
             latest = fetch_digest(registry, repo, tag)
@@ -90,7 +92,10 @@ def main() -> int:
             print(f"WARN {rel}: {registry}/{repo}:{tag}: {exc}", file=sys.stderr)
             errors += 1
             continue
-        if latest and latest != current:
+        if not latest or not re.fullmatch(r"sha256:[0-9a-f]{64}", latest):
+            print(f"missing or invalid digest: {rel} {repo}:{tag}", file=sys.stderr)
+            errors += 1
+        elif latest != current:
             print(f"UPDATE {rel}: {registry}/{repo}:{tag} {current} -> {latest}")
             updates += 1
         else:
@@ -98,7 +103,10 @@ def main() -> int:
 
     if args.check and updates > 0:
         return 1
-    if errors and not refs:
+    if not refs:
+        print("empty digest inventory", file=sys.stderr)
+        return 1
+    if errors:
         return 1
     return 0
 

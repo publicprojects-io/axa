@@ -3,7 +3,6 @@
 #
 # Usage:
 #   CONTAINER_SIGNING_KEY=/path/to/ed25519_key \
-#   CONTAINER_SIGNER_IDENTITY=you@example.org \
 #     bin/container-sign [DIR]
 set -eu
 

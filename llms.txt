@@ -123,7 +123,7 @@
 ## Modules
 
 - [boot](src/boot.rs): Test boot helpers, including `TestApp`
-- [cli](src/cli.rs): The shared command line
+- [cli](src/cli.rs): The shared command line, pool diagnostics and HTTP health probes
 - [client](src/client.rs): Client IP resolution, PROXY protocol v2, and trusted proxies
 - [conditional](src/conditional.rs): `ETag`, `304`, and `If-Match`, as RFC 9110 has them
 - [config](src/config.rs): Configuration from the process environment, and `Settings` for a service's own variables, with `_FILE` secrets
@@ -134,12 +134,12 @@
 - [extract](src/extract.rs): Extractors that reject with a problem saying what was wrong, `Form` and `FormContext` for HTML forms, and `Patch<T>` for a field left out, `null`, or set
 - [upload](src/upload.rs) (feature `upload`): Bounded multipart uploads, files spooled to temporary files
 - [format](src/format.rs): Response helpers and downloads with cleaned UTF-8 filenames and an ASCII fallback
-- [health](src/health.rs): Health routes
+- [health](src/health.rs): Health routes and shutdown-aware readiness
 - [logger](src/logger.rs): Logging setup, `init` and `init_with`
 - [middleware](src/middleware.rs): The standard HTTP middleware stack, with security headers, CORS, and a cross-site write guard
 - [model](src/model.rs): Model errors and validation
 - [prelude](src/prelude.rs): Common imports
-- [queue](src/queue.rs): The Postgres job queue, over `axa-postgres-job-queue` (feature `queue`)
+- [queue](src/queue.rs): The supervised Postgres job queue, over `axa-postgres-job-queue` (feature `queue`)
 - [routes](src/routes.rs): Route tables that become an ordinary `Router`
 - [server](src/server.rs): Serving, connection limits, and graceful shutdown of HTTP requests and jobs
 - [store](src/store.rs): Shared in-process store

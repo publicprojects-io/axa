@@ -292,7 +292,7 @@
     },
     {
       "name": "cli",
-      "purpose": "The shared command line"
+      "purpose": "The shared command line, pool diagnostics and HTTP health probes"
     },
     {
       "name": "client",
@@ -336,7 +336,7 @@
     },
     {
       "name": "health",
-      "purpose": "Health routes"
+      "purpose": "Health routes and shutdown-aware readiness"
     },
     {
       "name": "logger",
@@ -356,7 +356,7 @@
     },
     {
       "name": "queue",
-      "purpose": "The Postgres job queue (feature `queue`)"
+      "purpose": "The supervised Postgres job queue (feature `queue`)"
     },
     {
       "name": "routes",

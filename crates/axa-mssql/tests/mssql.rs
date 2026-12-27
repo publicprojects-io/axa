@@ -538,8 +538,15 @@ async fn a_pool_that_is_all_in_use_answers_with_an_error_in_time() {
     .unwrap();
     let held = pool.get().await.unwrap();
     let started = Instant::now();
-    let error = ping(&pool).await.unwrap_err();
-    assert!(started.elapsed() < Duration::from_secs(10));
+    let error = tokio::time::timeout(Duration::from_secs(10), ping(&pool))
+        .await
+        .unwrap()
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        (Duration::from_millis(1900)..Duration::from_secs(4)).contains(&elapsed),
+        "{elapsed:?}"
+    );
     assert!(matches!(error, Error::Pool(_)), "{error:?}");
     assert!(error.is_unavailable());
     drop(held);

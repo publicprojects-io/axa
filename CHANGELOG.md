@@ -7,6 +7,17 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Readiness rechecks shutdown after asynchronous checks. The health CLI reads a
+  bounded HTTP status line and accepts binary response bodies.
+- Queue loop failures propagate immediately and cancel sibling loops in all three
+  engines. The server reports worker failure even while HTTP is running.
+- Preflight reports unsupported pool settings and validates template service secrets.
+- Template builds use the selected package and lock, capture builder and timing
+  evidence and check archive hashes. Weekly jobs verify released archives and
+  reject incomplete digest comparisons. Runtime checks validate responses,
+  diagnostics, permissions, DNS and volume contents.
+- Database benchmarks isolate operations. HTTP benchmarks require the expected
+  status and ignore ambient settings.
 - A running job's shutdown timeout now starts at the stop signal even when HTTP drains.
 - The service template refuses worker modes before binding when no queue is configured.
 - Container scans require a valid CISA KEV catalog online and offline and reject

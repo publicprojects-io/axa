@@ -97,19 +97,9 @@ fetch_and_verify "$std_pkg" "https://static.rust-lang.org/dist/${std_pkg}" "$std
 fetch_and_verify "$aud_pkg" "https://github.com/rust-secure-code/cargo-auditable/releases/download/${CARGO_AUDITABLE_VERSION}/${aud_pkg}" "$aud_sha"
 
 echo "==> vendoring Rust crates into .container-cache/vendor"
-cargo_home=$(mktemp -d "${TMPDIR:-/tmp}/axa-cache-cargo.XXXXXX")
-cleanup() { rm -rf "$cargo_home"; }
+ctx=$(mktemp -d "${TMPDIR:-/tmp}/axa-cache.XXXXXX")
+cleanup() { rm -rf "$ctx"; }
 trap cleanup EXIT INT TERM
-if [ "$local_axa" -eq 1 ]; then
-  work_manifest_dir=$(mktemp -d "${TMPDIR:-/tmp}/axa-cache-manifest.XXXXXX")
-  cp "$ROOT_DIR/Cargo.toml" "$work_manifest_dir/Cargo.toml"
-  cp -R "$ROOT_DIR/src" "$work_manifest_dir/src"
-  CARGO_HOME="$cargo_home" cargo generate-lockfile --manifest-path "$work_manifest_dir/Cargo.toml"
-  cp "$work_manifest_dir/Cargo.lock" "$CACHE_DIR/Cargo.lock"
-  CARGO_HOME="$cargo_home" cargo vendor --locked --manifest-path "$work_manifest_dir/Cargo.toml" "$CACHE_DIR/vendor" >/dev/null
-  rm -rf "$work_manifest_dir"
-else
-  CARGO_HOME="$cargo_home" cargo vendor --locked --manifest-path "$ROOT_DIR/Cargo.toml" "$CACHE_DIR/vendor" >/dev/null
-fi
+"$SCRIPT_DIR/container-prepare" "$ctx" "$local_axa" cache
 
 echo "container-cache populated in $CACHE_DIR ($platform)"

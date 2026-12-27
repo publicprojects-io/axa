@@ -90,3 +90,27 @@ available locally and in continuous integration (CI).
    image, and run the smoke tests without pulling from a registry.
 4. Record which checks passed, which were skipped, and any remaining
    provider dependencies.
+
+
+## Verification in the service template
+
+- `bin/check-scripts` parses each shell script separately. `bin/container-update-digests --check`
+  needs at least one reference and fails on a missing inventory, lookup error,
+  malformed response or changed digest.
+- Build and cache use `bin/container-prepare`. Local Axa builds must select the
+  checkout as a path dependency. Offline builds require the vendor lock to
+  match the build lock. A standalone export ships a registry lock and must
+  build and test under its chosen package name after refreshing the name in
+  the lock. The parent repository runs `bin/test-service-template` for this.
+- Provenance records the build start and finish, builder reference and image
+  ID, and lock checksum. CycloneDX lists locked packages. Runtime coverage
+  comes from the binary scan. Reject an empty or invalid archive checksum.
+- Weekly scans verify the checksum and OCI digest of the latest released
+  archive separately from the rebuild. Record an explicit skip if there
+  are no released images.
+- `tests/test_container_release.py` exercises digest, syntax, release and smoke
+  failures. The smoke test requires the expected HTTP statuses and JSON, the
+  expected refusal diagnostic and successful log collection. It checks peer
+  DNS, effective capabilities, a read-only root, CA and zone data and a volume
+  marker across restart. A local rehearsal must verify tag removal and report
+  the second-host check as skipped.

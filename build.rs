@@ -31,6 +31,7 @@ fn main() {
         values.join(", ")
     );
     println!("cargo::rustc-cfg=axa_db=\"{db}\"");
+    println!("cargo::rustc-env=AXA_SELECTED_DB={db}");
     // A library is built when any database feature on it is. sqlx is also built for the
     // queue, the outbox, and idempotency keys, and for SeaORM, whose errors are read as
     // sqlx's.

@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -23,6 +24,7 @@ class Scan(unittest.TestCase):
         self.root = Path(directory.name)
         self.bin = self.root / "bin"
         shutil.copytree(Path(__file__).resolve().parents[1] / "bin", self.bin)
+        (self.bin / "python3").symlink_to(sys.executable)
         with tarfile.open(self.root / "image.tar", "w"):
             pass
         self.exceptions = self.root / "container-vuln-exceptions.json"

@@ -48,9 +48,9 @@ jobs:
       - name: Documentation
         run: cargo doc --locked --no-deps --all-features
       - name: Container scan regression tests
-        run: python3 tests/test_container_scan.py
+        run: python3 -m unittest discover -s tests -p 'test_*.py'
       - name: Container script syntax
-        run: sh -n bin/container-build bin/container-test bin/container-scan bin/container-sign bin/container-verify bin/container-publish bin/container-cache bin/container-test-independence deploy/base/*.sh
+        run: bin/check-scripts
 
   # Database tests, for a service with a database feature on. Uncomment to use.
   # db-test:
@@ -148,8 +148,15 @@ jobs:
       - run: rustup toolchain install 1.99 --profile minimal
       - name: Build release
         run: cargo build --locked --release
+      - name: Build and test the release archive
+        run: |
+          bin/container-build
+          bin/container-test
+          bin/container-scan target/containers/*.oci.tar
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" target/release/service-template --verify-tag --generate-notes
+        run: |
+          package=$(sed -n 's/^name = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          gh release create "$TAG" "target/release/$package" target/containers/* --verify-tag --generate-notes

@@ -351,7 +351,13 @@ async fn a_pool_that_is_all_in_use_answers_with_an_error_in_time() {
     };
     let pool = connect(&config).await.unwrap();
     let held = pool.get().await.unwrap();
+    let started = std::time::Instant::now();
     let waited = tokio::time::timeout(Duration::from_secs(10), pool.get()).await;
+    let elapsed = started.elapsed();
+    assert!(
+        (Duration::from_millis(1900)..Duration::from_secs(4)).contains(&elapsed),
+        "{elapsed:?}"
+    );
     assert!(waited.expect("the pool's own limit comes first").is_err());
     drop(held);
     assert!(pool.get().await.is_ok());

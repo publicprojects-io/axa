@@ -71,7 +71,8 @@ jobs:
       - name: Release and container scan regression tests
         run: |
           python3 bin/test-publish
-          python3 templates/service-template/tests/test_container_scan.py
+          bin/sync-queue
+          python3 -m unittest discover -s templates/service-template/tests -p 'test_*.py'
 
       # RCA-ENF-5. Production code only: tests and examples
       # may use plain operators (RCA-SCOPE-4). The path is given, as `rg` reads stdin without one. The
@@ -750,12 +751,14 @@ jobs:
       - name: Documentation listings compile
         run: bin/docs-listings
 
+      - name: Export and rename a service with a registry lock
+        run: bin/test-service-template
       - name: Service template, against this repository's axa
         working-directory: templates/service-template
         run: |
           cargo clippy --all-targets --config 'patch.crates-io.axa.path="../.."' -- -D warnings
           cargo test --config 'patch.crates-io.axa.path="../.."'
-          sh -n bin/container-build bin/container-test bin/container-scan bin/container-sign bin/container-verify bin/container-publish bin/container-cache bin/container-test-independence deploy/base/*.sh
+          bin/check-scripts
 
   coverage:
     name: coverage floor (cargo-llvm-cov, no database servers)

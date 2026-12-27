@@ -401,6 +401,16 @@ impl Drop for Hung {
 #[tokio::test]
 #[ignore = "needs AXA_TEST_DB_URL"]
 async fn a_hung_job_cannot_hold_shutdown_past_its_limit() -> TestResult {
+    check_hung_job_shutdown(None, 0).await
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_hung_job_stops_while_http_is_still_draining() -> TestResult {
+    check_hung_job_shutdown(Some(axum::Router::new()), 3).await
+}
+
+async fn check_hung_job_shutdown(router: Option<axum::Router>, drain: u64) -> TestResult {
     let _table = TABLE.lock().await;
     let mut queue = queue().await?;
     queue.register(HangWorker);
@@ -408,65 +418,41 @@ async fn a_hung_job_cannot_hold_shutdown_past_its_limit() -> TestResult {
     let id = queue.enqueue("HangWorker", serde_json::json!(null)).await?;
     let config = axa::config::Server {
         shutdown_timeout_seconds: 1,
-        shutdown_drain_seconds: 0,
-        header_read_timeout_seconds: 0,
-        keep_alive_timeout_seconds: 0,
-        send_stall_timeout_seconds: 0,
-        max_connections: 1,
+        shutdown_drain_seconds: drain,
         ..local_server()
     };
-    for _ in 0_i32..50_i32 {
-        if status_of(&queue, &id).await?.0 == "queued" {
-            break;
+    // Start the shutdown clock only once the worker is inside perform.
+    let (signal, signalled) = tokio::sync::oneshot::channel();
+    let stop = async move {
+        while HUNG.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = signal.send(());
+    };
+    let run = axa::server::run_until(router, Some(queue.clone()), &config, stop);
+    tokio::pin!(run);
+    tokio::select! {
+        result = &mut run => return Err(format!("ended before shutdown: {result:?}").into()),
+        started = tokio::time::timeout(Duration::from_secs(10), signalled) => started??,
     }
-    let stop = tokio::time::sleep(Duration::from_millis(500));
-    let run = axa::server::run_until(None, Some(queue.clone()), &config, stop);
-    let ended = tokio::time::timeout(Duration::from_secs(5), run).await;
-    ended.map_err(|_| "a hung job held shutdown")??;
+    if drain > 0 {
+        tokio::select! {
+            result = &mut run => return Err(format!("HTTP ended before the drain: {result:?}").into()),
+            () = tokio::time::sleep(Duration::from_secs(2)) => {}
+        }
+        assert_eq!(
+            HUNG.load(Ordering::SeqCst),
+            0,
+            "job exceeded its limit during HTTP drain"
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(5), run).await??;
     assert_eq!(status_of(&queue, &id).await?.0, "running");
     assert_eq!(
-        HUNG.load(std::sync::atomic::Ordering::SeqCst),
+        HUNG.load(Ordering::SeqCst),
         0,
-        "the hung job was left running after shutdown"
+        "job left running after shutdown"
     );
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "needs AXA_TEST_DB_URL"]
-async fn a_hung_job_stops_while_http_is_still_draining() -> TestResult {
-    let _table = TABLE.lock().await;
-    let mut queue = queue().await?;
-    queue.register(HangWorker);
-    let queue = Arc::new(queue);
-    queue.enqueue("HangWorker", serde_json::json!(null)).await?;
-    let config = axa::config::Server {
-        shutdown_timeout_seconds: 1,
-        shutdown_drain_seconds: 3,
-        ..local_server()
-    };
-    let stop = async {
-        while HUNG.load(Ordering::SeqCst) == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    let run = axa::server::run_until(Some(axum::Router::new()), Some(queue), &config, stop);
-    tokio::pin!(run);
-    let observe = async {
-        while HUNG.load(Ordering::SeqCst) == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        HUNG.load(Ordering::SeqCst)
-    };
-    let during_drain = tokio::select! {
-        result = &mut run => return Err(format!("HTTP ended before the drain: {result:?}").into()),
-        count = tokio::time::timeout(Duration::from_secs(10), observe) => count?,
-    };
-    tokio::time::timeout(Duration::from_secs(5), run).await??;
-    assert_eq!(during_drain, 0, "job exceeded its limit during HTTP drain");
     Ok(())
 }
 

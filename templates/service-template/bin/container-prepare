@@ -1,0 +1,67 @@
+#!/bin/sh
+# Materialize one locked build context for container-build and container-cache.
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+ctx=$(CDPATH='' cd -- "${1:?context directory}" && pwd -P)
+local_axa=${2:?local flag}
+mode=${3:?online, offline or cache}
+cache="$root/.container-cache"
+mkdir -p "$cache" "$ctx/.container-cache"
+cp "$root/Cargo.toml" "$root/.containerignore" "$ctx/"
+cp -R "$root/src" "$ctx/src"
+package=$(sed -n 's/^name = "\([^"]*\)"/\1/p' "$root/Cargo.toml" | head -n 1)
+case "$package" in ""|*[!a-zA-Z0-9_-]*) echo "invalid package name" >&2; exit 1 ;; esac
+sed "s/service-template/$package/g" "$root/Containerfile" > "$ctx/Containerfile"
+if [ "$local_axa" = 1 ]; then
+  axa=$(CDPATH='' cd -- "$root/../.." && pwd -P)
+  # Copy source and compile-time documentation, never the whole checkout.
+  mkdir -p "$ctx/axa"
+  cp "$axa/Cargo.toml" "$axa/build.rs" "$axa/README.md" "$ctx/axa/"
+  cp -R "$axa/src" "$ctx/axa/src"
+  for path in help/background-jobs/index.md help/idempotency-keys/index.md skill/axa-skill/SKILL.md; do
+    mkdir -p "$ctx/axa/$(dirname "$path")"
+    cp "$axa/$path" "$ctx/axa/$path"
+  done
+  for crate in "$axa"/crates/*; do
+    dest="$ctx/axa/crates/$(basename "$crate")"
+    mkdir -p "$dest"
+    cp "$crate/Cargo.toml" "$dest/"
+    cp -R "$crate/src" "$dest/src"
+    if [ -f "$crate/build.rs" ]; then cp "$crate/build.rs" "$dest/"; fi
+  done
+  printf '\n[patch.crates-io]\naxa = { path = "axa" }\n' >> "$ctx/Cargo.toml"
+  sed '/^COPY src /i\
+COPY axa ./axa
+' "$ctx/Containerfile" > "$ctx/recipe"
+  mv "$ctx/recipe" "$ctx/Containerfile"
+  if [ -f "$cache/local-axa.lock" ]; then
+    cp "$cache/local-axa.lock" "$ctx/Cargo.lock"
+  elif [ "$mode" = offline ]; then
+    echo 'prepare the local lock with bin/container-cache --local-axa first' >&2
+    exit 1
+  fi
+  if [ "$mode" != offline ]; then
+    resolved=$(cargo tree --manifest-path "$ctx/Cargo.toml" --depth 1 --prefix none)
+    printf '%s\n' "$resolved" | grep -F "($ctx/axa)" >/dev/null || {
+      echo 'Cargo did not resolve the local Axa dependency' >&2
+      exit 1
+    }
+    cp "$ctx/Cargo.lock" "$cache/local-axa.lock"
+  fi
+else
+  cp "$root/Cargo.lock" "$ctx/Cargo.lock" || {
+    echo 'restore the committed service Cargo.lock' >&2
+    exit 1
+  }
+fi
+
+if [ "$mode" = cache ]; then
+  cargo vendor --locked --manifest-path "$ctx/Cargo.toml" "$cache/vendor" >/dev/null
+  cp "$ctx/Cargo.lock" "$cache/vendor.lock"
+elif [ "$mode" = offline ]; then
+  cmp "$ctx/Cargo.lock" "$cache/vendor.lock" || {
+    echo 'refresh the vendor cache for this lockfile' >&2
+    exit 1
+  }
+  cp -R "$cache/vendor" "$cache/tools" "$cache/rpms" "$ctx/.container-cache/"
+fi

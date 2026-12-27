@@ -265,6 +265,14 @@ Please include:
 
 ---
 
+## Keeping the queue engines in sync
+
+The three queue crates ship independently. Edit the shared functions in
+`crates/axa-postgres-job-queue/src/lib.rs` and run `bin/sync-queue --write`.
+Review the diff in all three engines. CI runs `bin/sync-queue` to catch drift
+in job validation, scheduling, claim checks, result retries, job execution
+and loop supervision. Leave the SQL and locking in each engine.
+
 ## Architecture
 
 For a detailed understanding of axa's architecture, see:

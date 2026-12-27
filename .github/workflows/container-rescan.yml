@@ -32,6 +32,12 @@ jobs:
           sudo install -m 0755 trivy /usr/local/bin/trivy
           rm -f trivy.tgz trivy
 
+      - name: Scan previously released OCI archives by digest
+        working-directory: templates/service-template
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bin/container-rescan
+
       - name: Build, test, and scan service-template OCI image
         working-directory: templates/service-template
         run: |

@@ -19,7 +19,7 @@ use std::{
 
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, error::ErrorKind};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpStream,
 };
 
@@ -539,29 +539,39 @@ pub async fn probe(binding: &str, port: u16, path: &str, timeout: Duration) -> R
             format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         stream.write_all(request.as_bytes()).await?;
         let mut head = Vec::with_capacity(64);
-        while head.len() < 12 {
-            if stream.read_buf(&mut head).await? == 0 {
-                break;
-            }
-        }
+        BufReader::new(stream.take(8192))
+            .read_until(b'\n', &mut head)
+            .await?;
         Ok::<_, std::io::Error>(head)
     };
     let head = tokio::time::timeout(timeout, ask)
         .await
         .map_err(|_| Error::string(&format!("{path}: no answer from port {port} in time")))?
         .map_err(|error| Error::string(&format!("{path}: port {port}: {error}")))?;
-    let status = std::str::from_utf8(&head)
-        .ok()
-        .and_then(|text| {
-            text.strip_prefix("HTTP/1.1 ")
-                .or_else(|| text.strip_prefix("HTTP/1.0 "))
+    let status = head
+        .strip_suffix(b"\r\n")
+        .and_then(|line| {
+            line.strip_prefix(b"HTTP/1.1 ")
+                .or_else(|| line.strip_prefix(b"HTTP/1.0 "))
         })
+        .filter(|rest| rest.get(3) == Some(&b' '))
         .and_then(|rest| rest.get(..3))
-        .and_then(|code| code.parse::<u16>().ok());
+        .and_then(|code| axum::http::StatusCode::from_bytes(code).ok())
+        .map(|code| code.as_u16());
     match status {
         Some(code) if (200..300).contains(&code) => Ok(()),
         Some(code) => Err(Error::string(&format!("{path}: answered {code}"))),
         None => Err(Error::string(&format!("{path}: not an HTTP answer"))),
+    }
+}
+
+/// Settings in the shared configuration that the selected pool cannot apply.
+fn unsupported_pool_settings(adapter: &str) -> &'static [&'static str] {
+    match adapter {
+        "diesel" => &["DB_MIN_CONNECTIONS", "DB_IDLE_TIMEOUT", "DB_LOGGING"],
+        "toasty" => &["DB_MIN_CONNECTIONS", "DB_LOGGING"],
+        "sqlx" => &["DB_LOGGING"],
+        _ => &[],
     }
 }
 
@@ -577,7 +587,7 @@ pub fn check_report(
     defaults: &Defaults,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<String> {
-    let config = Config::from_lookup(environment, defaults, lookup)?;
+    let config = Config::from_lookup(environment, defaults, &lookup)?;
     let mut lines = vec![format!(
         "APP_ENV={}",
         redact("APP_ENV", &environment.to_string())
@@ -586,6 +596,15 @@ pub fn check_report(
     lines.extend(settings.map(|(name, value)| format!("{name}={value}")));
     let warnings = config.logger.warnings.iter();
     lines.extend(warnings.map(|warning| format!("warning: {warning}")));
+    let adapter = env!("AXA_SELECTED_DB");
+    let driver = adapter
+        .rsplit_once('_')
+        .map_or(adapter, |(_, driver)| driver);
+    for name in unsupported_pool_settings(driver) {
+        if lookup(name).is_some_and(|value| !value.trim().is_empty()) {
+            lines.push(format!("warning: {adapter} does not apply {name}"));
+        }
+    }
     Ok(lines.join("\n") + "\n")
 }
 
@@ -633,6 +652,36 @@ pub fn exit_code<E: std::fmt::Display>(result: std::result::Result<(), E>) -> Ex
 mod tests {
     use super::*;
     use crate::config::REDACTED;
+
+    #[test]
+    fn check_names_only_explicit_unsupported_pool_settings() {
+        let defaults = Defaults::default();
+        let report = |key: &str| {
+            check_report(&Environment::Test, &defaults, |name| {
+                (key == name).then(|| "1".to_string())
+            })
+            .unwrap()
+        };
+        for (name, drivers) in [
+            ("DB_LOGGING", &["sqlx", "toasty", "diesel"][..]),
+            ("DB_MIN_CONNECTIONS", &["toasty", "diesel"][..]),
+            ("DB_IDLE_TIMEOUT", &["diesel"][..]),
+        ] {
+            for driver in ["sqlx", "toasty", "diesel", "seaorm"] {
+                assert_eq!(
+                    unsupported_pool_settings(driver).contains(&name),
+                    drivers.contains(&driver)
+                );
+            }
+            let selected = env!("AXA_SELECTED_DB");
+            let expected = drivers.iter().any(|driver| selected.ends_with(driver));
+            assert_eq!(
+                report(name).contains(&format!("does not apply {name}")),
+                expected
+            );
+        }
+        assert!(!report("").contains("does not apply"));
+    }
 
     #[test]
     fn a_failure_is_written_as_its_message_alone() {
@@ -835,6 +884,33 @@ mod tests {
             String::from_utf8_lossy(&asked[..read]).to_string()
         });
         (port, server)
+    }
+
+    #[tokio::test]
+    async fn health_requires_a_complete_status_line_and_ignores_the_body() {
+        for (bytes, passes) in [
+            (&b"HTTP/1.1 200 OK\r\n\r\n"[..], true),
+            (b"HTTP/1.1 503 Down\r\n\r\n", false),
+            (b"HTTP/1.1 200", false),
+            (b"HTTP/1.1 2000 wrong\r\n\r\n", false),
+            (b"HTTP/1.0 200 OK\r\nContent-Length: 1\r\n\r\n\xff", true),
+        ] {
+            for split in [0, 11] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let server = tokio::spawn(async move {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let _ = stream.read(&mut [0; 1024]).await.unwrap();
+                    let (first, last) = bytes.split_at(split);
+                    stream.write_all(first).await.unwrap();
+                    tokio::task::yield_now().await;
+                    stream.write_all(last).await.unwrap();
+                });
+                let result = probe("127.0.0.1", port, crate::health::LIVE, HEALTH_TIMEOUT).await;
+                server.await.unwrap();
+                assert_eq!(result.is_ok(), passes, "{bytes:?} at {split}: {result:?}");
+            }
+        }
     }
 
     #[tokio::test]

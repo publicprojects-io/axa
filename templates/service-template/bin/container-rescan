@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Rescan the most recent published OCI bundle independently of the current build."""
+
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+
+def rescan(bundle):
+    images = json.loads((bundle / "RELEASE-MANIFEST.json").read_text())["images"]
+    if not images:
+        sys.exit("empty release manifest")
+    for image in images:
+        name = image["archive"]
+        if Path(name).name != name or not name.endswith(".oci.tar"):
+            sys.exit("invalid archive name")
+        archive = bundle / name
+        with archive.open("rb") as stream:
+            sha = hashlib.sha256()
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                sha.update(block)
+        if sha.hexdigest() != image["archiveSha256"]:
+            sys.exit(f"archive digest mismatch for {name}")
+        with tarfile.open(archive) as tar:
+            descriptors = json.load(tar.extractfile("index.json"))["manifests"]
+            if len(descriptors) != 1 or descriptors[0]["digest"] != image["manifestDigest"]:
+                sys.exit(f"OCI manifest mismatch for {name}")
+            digest = image["manifestDigest"].removeprefix("sha256:")
+            manifest = tar.extractfile("blobs/sha256/" + digest).read()
+            if hashlib.sha256(manifest).hexdigest() != digest:
+                sys.exit(f"OCI manifest bytes differ for {name}")
+        print(f"Rescanning released {name} at {image['manifestDigest']}", flush=True)
+        subprocess.run([Path(__file__).with_name("container-scan"), archive], check=True)
+
+
+def main():
+    # A library release need not carry an image. Find the latest image release
+    # even when newer releases only publish crates.
+    tag = subprocess.check_output([
+        "gh", "api", "--paginate", "repos/{owner}/{repo}/releases?per_page=100",
+        "--jq", '.[] | select(.draft == false and any(.assets[]; .name | endswith(".oci.tar"))) | .tag_name',
+    ], text=True).splitlines()
+    if not tag:
+        print("SKIP released image scan: no published OCI archives")
+        return
+    with tempfile.TemporaryDirectory() as directory:
+        subprocess.run(["gh", "release", "download", "--dir", directory, "--pattern",
+                        "RELEASE-MANIFEST.json", "--pattern", "*.oci.tar", "--", tag[0]], check=True)
+        rescan(Path(directory))
+
+
+if __name__ == "__main__":
+    main()

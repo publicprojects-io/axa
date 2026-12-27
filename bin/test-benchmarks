@@ -36,10 +36,10 @@ webhook, 4 KiB body/hmac: verify
 webhook, 4 KiB body/ed25519: sign
 webhook, 4 KiB body/ed25519: verify
 escape_like/216 bytes
-databases/sqlite: ping
-databases/sqlite: insert
-databases/sqlite: read by key
-databases/sqlite: page of 50'
+database ping/sqlite
+database insert/sqlite
+database read by key/sqlite
+database page of 50/sqlite'
 
 measured() {
     grep -Fq "{\"reason\":\"benchmark-complete\",\"id\":\"$1\"," "$tmp/index.json"
@@ -59,8 +59,8 @@ if [ "$missing" -ne 0 ]; then
 fi
 
 backends="sqlite"
-measured "databases/postgres: ping" && backends="$backends, postgres"
-measured "databases/mysql: ping" && backends="$backends, mysql"
+measured "database ping/postgres" && backends="$backends, postgres"
+measured "database ping/mysql" && backends="$backends, mysql"
 
 if ! criterion-table <"$tmp/index.json" >"$tmp/index.md" || ! grep -q '^| ' "$tmp/index.md"; then
     echo "bin/test-benchmarks: criterion-table produced no table; $dst is unchanged" >&2
@@ -77,6 +77,8 @@ cat >>"$tmp/index.md" <<EOF
 - Rust: $(rustc --version)
 - Host: $(uname -srm), $(rustc -vV | sed -n 's/^host: //p')
 - Databases: $backends
+- Each operation starts with 1,000 rows. The page contains 50 rows.
+- HTTP uses test and development defaults with no environment overrides.
 - Date: $(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
 

@@ -2724,9 +2724,14 @@ impl Queue {
     /// a caller that must stop by a time limit drops this future at it, which aborts those
     /// jobs and leaves them for stale recovery. Housekeeping runs straight away, to recover
     /// anything a previous process left behind, and then on a timer.
+    ///
+    /// # Panics
+    ///
+    /// A loop panic stops its siblings and propagates to the caller. A panic
+    /// inside an individual job is still recorded as a job failure.
     pub async fn run(self: Arc<Self>, shutdown: watch::Receiver<bool>) {
-        let mut loops = Vec::new();
-        loops.push(AbortOnDrop(tokio::spawn(every_until(
+        let mut loops = tokio::task::JoinSet::new();
+        loops.spawn(every_until(
             shutdown.clone(),
             self.options.maintenance_interval,
             {
@@ -2736,10 +2741,10 @@ impl Queue {
                     async move { queue.maintain().await }
                 }
             },
-        ))));
+        ));
         if !self.schedules.is_empty() {
             let queue = self.clone();
-            loops.push(AbortOnDrop(tokio::spawn(every_until(
+            loops.spawn(every_until(
                 shutdown.clone(),
                 self.options.poll_interval,
                 move || {
@@ -2750,20 +2755,20 @@ impl Queue {
                         let _ = queue.tick_schedules().await;
                     }
                 },
-            ))));
+            ));
         }
         let wake = Arc::new(Notify::new());
-        loops.push(AbortOnDrop(tokio::spawn(listen(
+        loops.spawn(listen(
             self.pool.clone(),
             wake.clone(),
             self.options.poll_interval,
             shutdown.clone(),
-        ))));
+        ));
         for _ in 0..self.options.workers.max(1) {
             let queue = self.clone();
             let wake = wake.clone();
             let mut shutdown = shutdown.clone();
-            loops.push(AbortOnDrop(tokio::spawn(async move {
+            loops.spawn(async move {
                 let stop = shutdown.clone();
                 while !stopping(&shutdown) {
                     let round = async {
@@ -2774,11 +2779,9 @@ impl Queue {
                     };
                     work_or_wait(&wake, queue.options.poll_interval, &mut shutdown, round).await;
                 }
-            })));
+            });
         }
-        for job_loop in &mut loops {
-            let _ = (&mut job_loop.0).await;
-        }
+        supervise_loops(loops).await;
     }
 
     /// The names of the job types this queue handles.
@@ -2876,9 +2879,34 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
+/// Observe the first loop failure even if an earlier loop is still waiting.
+/// Dropping the set aborts its remaining tasks, including on cancellation.
+async fn supervise_loops(loops: tokio::task::JoinSet<()>) {
+    loops.join_all().await;
+}
+
 #[cfg(test)]
 #[expect(clippy::string_slice, reason = "RCA-SCOPE-4: tests may slice strings")]
 mod tests {
+    #[tokio::test]
+    async fn a_loop_panic_ends_its_pending_sibling() {
+        let (holding, released) = tokio::sync::oneshot::channel::<()>();
+        let mut loops = tokio::task::JoinSet::new();
+        loops.spawn(async move {
+            let _holding = holding;
+            std::future::pending::<()>().await;
+        });
+        loops.spawn(async { std::panic::resume_unwind(Box::new("loop failure")) });
+        let run = tokio::spawn(supervise_loops(loops));
+        let timeout = std::time::Duration::from_secs(5);
+        let failure = tokio::time::timeout(timeout, run).await;
+        assert!(matches!(failure, Ok(Err(error)) if error.is_panic()));
+        assert!(matches!(
+            tokio::time::timeout(timeout, released).await,
+            Ok(Err(_))
+        ));
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 

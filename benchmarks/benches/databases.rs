@@ -21,6 +21,14 @@ use tokio::runtime::Runtime;
 /// Rows in the table before reads are measured.
 const ROWS: i64 = 1_000;
 
+#[derive(Clone, Copy)]
+enum Operation {
+    Ping,
+    Insert,
+    Read,
+    Page,
+}
+
 /// The SQL that differs between databases: only the placeholders.
 struct Dialect {
     insert: &'static str,
@@ -47,7 +55,7 @@ const DROP: &str = "DROP TABLE IF EXISTS axa_bench_items";
 /// Benchmark one database, given its pool and dialect. A macro, as sqlx's executors
 /// differ in type for each database.
 macro_rules! bench_database {
-    ($group:expr, $runtime:expr, $name:expr, $pool:expr, $dialect:expr, $ping:path) => {{
+    ($group:expr, $operation:expr, $runtime:expr, $name:expr, $pool:expr, $dialect:expr, $ping:path) => {{
         let pool = $pool;
         let dialect = &$dialect;
         $runtime.block_on(async {
@@ -62,51 +70,59 @@ macro_rules! bench_database {
                     .unwrap();
             }
         });
+        let count: i64 = $runtime
+            .block_on(sqlx::query_scalar("SELECT COUNT(*) FROM axa_bench_items").fetch_one(&pool))
+            .unwrap();
+        assert_eq!(count, ROWS);
         let next = AtomicI64::new(ROWS);
-        $group.bench_function(format!("{}: ping", $name), |b| {
-            b.to_async($runtime)
-                .iter(|| async { $ping(&pool).await.unwrap() });
-        });
-        $group.bench_function(format!("{}: insert", $name), |b| {
-            b.to_async($runtime).iter(|| async {
-                let id = next.fetch_add(1, Ordering::Relaxed);
-                sqlx::query(dialect.insert)
-                    .bind(id)
-                    .bind("new")
-                    .execute(&pool)
-                    .await
-                    .unwrap();
-            });
-        });
-        $group.bench_function(format!("{}: read by key", $name), |b| {
-            b.to_async($runtime).iter(|| async {
-                sqlx::query(dialect.by_id)
-                    .bind(ROWS / 2)
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap();
-            });
-        });
-        $group.bench_function(format!("{}: page of 50", $name), |b| {
-            b.to_async($runtime).iter(|| async {
-                sqlx::query(dialect.page)
-                    .bind(ROWS / 2)
-                    .fetch_all(&pool)
-                    .await
-                    .unwrap();
-            });
-        });
+        match $operation {
+            Operation::Ping => $group.bench_function($name, |b| {
+                b.to_async($runtime)
+                    .iter(|| async { $ping(&pool).await.unwrap() });
+            }),
+            Operation::Insert => $group.bench_function($name, |b| {
+                b.to_async($runtime).iter(|| async {
+                    let id = next.fetch_add(1, Ordering::Relaxed);
+                    sqlx::query(dialect.insert)
+                        .bind(id)
+                        .bind("new")
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                });
+            }),
+            Operation::Read => $group.bench_function($name, |b| {
+                b.to_async($runtime).iter(|| async {
+                    sqlx::query(dialect.by_id)
+                        .bind(ROWS / 2)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                });
+            }),
+            Operation::Page => $group.bench_function($name, |b| {
+                b.to_async($runtime).iter(|| async {
+                    let rows = sqlx::query(dialect.page)
+                        .bind(ROWS / 2)
+                        .fetch_all(&pool)
+                        .await
+                        .unwrap();
+                    assert_eq!(rows.len(), 50);
+                });
+            }),
+        };
         $runtime.block_on(async { sqlx::query(DROP).execute(&pool).await.unwrap() });
     }};
 }
 
-fn sqlite(group: &mut BenchmarkGroup<'_, WallTime>, runtime: &Runtime) {
+fn sqlite(group: &mut BenchmarkGroup<'_, WallTime>, operation: Operation, runtime: &Runtime) {
     let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("axa_bench.sqlite");
     let _ = std::fs::remove_file(&path);
     let config = axa_sqlite_sqlx::PoolConfig::new(format!("sqlite://{}?mode=rwc", path.display()));
     let pool = runtime.block_on(axa_sqlite_sqlx::connect(&config)).unwrap();
     bench_database!(
         group,
+        operation,
         runtime,
         "sqlite",
         pool,
@@ -115,7 +131,7 @@ fn sqlite(group: &mut BenchmarkGroup<'_, WallTime>, runtime: &Runtime) {
     );
 }
 
-fn postgres(group: &mut BenchmarkGroup<'_, WallTime>, runtime: &Runtime) {
+fn postgres(group: &mut BenchmarkGroup<'_, WallTime>, operation: Operation, runtime: &Runtime) {
     let Ok(url) = std::env::var("AXA_BENCH_POSTGRES_URL") else {
         eprintln!("postgres: skipped, AXA_BENCH_POSTGRES_URL is not set");
         return;
@@ -126,6 +142,7 @@ fn postgres(group: &mut BenchmarkGroup<'_, WallTime>, runtime: &Runtime) {
         .unwrap();
     bench_database!(
         group,
+        operation,
         runtime,
         "postgres",
         pool,
@@ -134,7 +151,7 @@ fn postgres(group: &mut BenchmarkGroup<'_, WallTime>, runtime: &Runtime) {
     );
 }
 
-fn mysql(group: &mut BenchmarkGroup<'_, WallTime>, runtime: &Runtime) {
+fn mysql(group: &mut BenchmarkGroup<'_, WallTime>, operation: Operation, runtime: &Runtime) {
     let Ok(url) = std::env::var("AXA_BENCH_MYSQL_URL") else {
         eprintln!("mysql: skipped, AXA_BENCH_MYSQL_URL is not set");
         return;
@@ -143,6 +160,7 @@ fn mysql(group: &mut BenchmarkGroup<'_, WallTime>, runtime: &Runtime) {
     let pool = runtime.block_on(axa_mysql_sqlx::connect(&config)).unwrap();
     bench_database!(
         group,
+        operation,
         runtime,
         "mysql",
         pool,
@@ -153,11 +171,18 @@ fn mysql(group: &mut BenchmarkGroup<'_, WallTime>, runtime: &Runtime) {
 
 fn databases(c: &mut Criterion) {
     let runtime = Runtime::new().unwrap();
-    let mut group = c.benchmark_group("databases");
-    sqlite(&mut group, &runtime);
-    postgres(&mut group, &runtime);
-    mysql(&mut group, &runtime);
-    group.finish();
+    for (name, operation) in [
+        ("database ping", Operation::Ping),
+        ("database insert", Operation::Insert),
+        ("database read by key", Operation::Read),
+        ("database page of 50", Operation::Page),
+    ] {
+        let mut group = c.benchmark_group(name);
+        sqlite(&mut group, operation, &runtime);
+        postgres(&mut group, operation, &runtime);
+        mysql(&mut group, operation, &runtime);
+        group.finish();
+    }
 }
 
 criterion_group!(benches, databases);

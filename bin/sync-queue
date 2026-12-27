@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""Keep the shared queue decisions in sync across independently published crates.
+
+Postgres is the editable source. Run with --write to refresh the two copies.
+Database queries, claim locking and scheduling I/O stay in their own engines.
+"""
+
+import argparse
+from pathlib import Path
+import re
+import sys
+
+
+def shared(source, name):
+    # Match one rustfmt-formatted function through its same-indent closing brace.
+    pattern = rf"^(?P<indent> *)(?:async )?fn {name}\(.*?^\1\}}$"
+    matches = list(re.finditer(pattern, source, re.MULTILINE | re.DOTALL))
+    if len(matches) != 1:
+        sys.exit(f"expected one definition of {name}, found {len(matches)}")
+    return matches[0]
+
+
+def engine(name):
+    return Path(__file__).resolve().parents[1] / "crates" / f"axa-{name}-job-queue/src/lib.rs"
+
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--write", action="store_true")
+args = parser.parse_args()
+original = engine("postgres").read_text()
+failed = False
+for backend in ("mysql", "sqlite"):
+    path = engine(backend)
+    before = source = path.read_text()
+    for name in ("check_job", "scheduled_job", "is_on", "record", "round", "supervise_loops"):
+        reference = shared(original, name).group()
+        copy = shared(source, name)
+        if copy.group() != reference:
+            print(f"{backend}: {name} differs from Postgres", file=sys.stderr)
+            source = source[:copy.start()] + reference + source[copy.end():]
+    if source != before:
+        if args.write:
+            path.write_text(source)
+        else:
+            failed = True
+if failed:
+    sys.exit("Review the difference, then run bin/sync-queue --write")

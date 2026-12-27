@@ -223,6 +223,18 @@ response that sets a cookie or says `no-store` is never compressed.
 
 ---
 
+### Pool setting support
+
+`check` warns when a nonblank setting has no effect on the selected Axa pool.
+The same rules apply for every database supported by that adapter.
+
+| Adapter | DB_MIN_CONNECTIONS | DB_IDLE_TIMEOUT | DB_LOGGING |
+|---|---|---|---|
+| sqlx | Yes | Yes | No |
+| SeaORM | Yes | Yes | Yes |
+| Diesel | No | No | No |
+| Toasty | No | Yes | No |
+
 ### Database URL by Environment
 
 With `DB_URL` unset, development and test use a local database named for the database

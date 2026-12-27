@@ -501,6 +501,10 @@ impl Queue {
     /// Run job loops, housekeeping, and schedules until `shutdown` changes to
     /// `true`, or until every sender is dropped (WRK-46). Jobs in progress finish first. `start` bounds that wait by the
     /// shutdown time limit, and stops the jobs still running at it.
+    ///
+    /// # Panics
+    ///
+    /// A queue loop panic propagates after cancelling its siblings.
     pub async fn run(self: Arc<Self>, shutdown: watch::Receiver<bool>) {
         self.engine.clone().run(shutdown).await;
     }

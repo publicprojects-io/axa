@@ -910,13 +910,16 @@ pub async fn run_after(
     };
     let mut jobs = AbortOnDrop(jobs);
     let finish_jobs = async {
-        let _ = stopping.wait_for(|stop| *stop).await;
+        let deadline = async {
+            let _ = stopping.wait_for(|stop| *stop).await;
+            grace(config, *told.get_or_init(Instant::now)).await;
+        };
         tokio::select! {
             finished = &mut jobs.0 => {
                 finished.map_err(|error| Error::string(&format!("job loops failed: {error}")))
             }
             // A job cut off is recovered as lost by the next worker.
-            () = grace(config, *told.get_or_init(Instant::now)) => {
+            () = deadline => {
                 tracing::warn!("jobs were still running at the shutdown time limit");
                 jobs.0.abort();
                 let _ = (&mut jobs.0).await;
@@ -924,8 +927,9 @@ pub async fn run_after(
             }
         }
     };
-    let (served, finished) = tokio::join!(serve, finish_jobs);
-    finished?;
+    // An unexpected loop failure ends the service promptly. A bind error
+    // still signals the workers and waits for them to finish.
+    let (served, ()) = tokio::try_join!(async { Ok(serve.await) }, finish_jobs)?;
     served
 }
 

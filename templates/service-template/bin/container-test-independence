@@ -33,9 +33,10 @@ if [ -z "$platform" ]; then
   esac
 fi
 
+package=$(sed -n 's/^name = "\([^"]*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n 1)
 version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n 1)
 arch_slug=$(printf '%s' "$platform" | tr '/' '-')
-image="localhost/service-template:${version}-${arch_slug}"
+image="localhost/${package}:${version}-${arch_slug}"
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/axa-indep.XXXXXX")
 cleanup() {
@@ -93,7 +94,7 @@ PATH="$work/bin:$PATH" CONTAINERS_REGISTRIES_CONF="$work/registries-step1.conf" 
 PATH="$work/bin:$PATH" CONTAINERS_REGISTRIES_CONF="$work/registries-step1.conf" \
   "$SCRIPT_DIR/container-test" "$image"
 PATH="$work/bin:$PATH" CONTAINERS_REGISTRIES_CONF="$work/registries-step1.conf" \
-  "$SCRIPT_DIR/container-scan" "$bundle"/service-template-"${version}"-"${arch_slug}".oci.tar
+  "$SCRIPT_DIR/container-scan" "$bundle/$package"-"${version}"-"${arch_slug}".oci.tar
 
 echo "=== STEP 2: Cache pinned inputs and rebuild offline (--network=none) ==="
 # shellcheck disable=SC2086
@@ -102,7 +103,7 @@ echo "=== STEP 2: Cache pinned inputs and rebuild offline (--network=none) ==="
 PATH="$work/bin:$PATH" CONTAINERS_REGISTRIES_CONF="$work/registries-none.conf" \
   "$SCRIPT_DIR/container-build" --platform "$platform" --offline $local_flag --output "$bundle"
 PATH="$work/bin:$PATH" CONTAINERS_REGISTRIES_CONF="$work/registries-none.conf" \
-  "$SCRIPT_DIR/container-scan" --offline "$bundle"/service-template-"${version}"-"${arch_slug}".oci.tar
+  "$SCRIPT_DIR/container-scan" --offline "$bundle/$package"-"${version}"-"${arch_slug}".oci.tar
 
 echo "=== STEP 3: Sign, transfer, delete local tags, verify offline, load, and smoke test ==="
 ssh-keygen -q -t ed25519 -N '' -C "indep-test@example.org" -f "$work/release_key"
@@ -110,9 +111,9 @@ printf 'indep-test@example.org %s\n' "$(cat "$work/release_key.pub")" > "$work/a
 CONTAINER_SIGNING_KEY="$work/release_key" \
   "$SCRIPT_DIR/container-sign" "$bundle"
 
-cp "$bundle"/service-template-"${version}"-"${arch_slug}".oci.tar \
-   "$bundle"/service-template-"${version}"-"${arch_slug}".cdx.json \
-   "$bundle"/service-template-"${version}"-"${arch_slug}".provenance.intoto.json \
+cp "$bundle/$package"-"${version}"-"${arch_slug}".oci.tar \
+   "$bundle/$package"-"${version}"-"${arch_slug}".cdx.json \
+   "$bundle/$package"-"${version}"-"${arch_slug}".provenance.intoto.json \
    "$bundle"/RELEASE-MANIFEST.json \
    "$bundle"/RELEASE-MANIFEST.json.sig \
    "$stage/"
@@ -125,17 +126,22 @@ if "$SCRIPT_DIR/container-verify" --allowed-signers "$work/allowed_signers" --si
   exit 1
 fi
 
-podman rmi -f "$image" "localhost/service-template:${version}" >/dev/null 2>&1 || true
+for tag in "$image" "localhost/${package}:${version}"; do
+  podman untag "$tag" "$tag"
+  status=0
+  podman image exists "$tag" || status=$?
+  [ "$status" = 1 ] || { echo "could not confirm removal of $tag" >&2; exit 1; }
+done
 
 PATH="$work/bin:$PATH" CONTAINERS_REGISTRIES_CONF="$work/registries-none.conf" \
   "$SCRIPT_DIR/container-verify" --allowed-signers "$work/allowed_signers" --signer indep-test@example.org "$stage"
 PATH="$work/bin:$PATH" CONTAINERS_REGISTRIES_CONF="$work/registries-none.conf" \
-  podman load -i "$stage"/service-template-"${version}"-"${arch_slug}".oci.tar
+  podman load -i "$stage/$package"-"${version}"-"${arch_slug}".oci.tar
 PATH="$work/bin:$PATH" CONTAINERS_REGISTRIES_CONF="$work/registries-none.conf" \
   "$SCRIPT_DIR/container-test" "$image"
 
 echo "=== STEP 4: Independence test summary ==="
-python3 - "$bundle/RELEASE-MANIFEST.json" "$bundle/service-template-${version}-${arch_slug}.cdx.json" <<'PY'
+python3 - "$bundle/RELEASE-MANIFEST.json" "$bundle/${package}-${version}-${arch_slug}.cdx.json" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as fh:
     m = json.load(fh)
@@ -144,7 +150,8 @@ with open(sys.argv[2], encoding="utf-8") as fh:
 img = m["images"][0]
 print(f"PASS step 1: clean build, runtime test, and scan (Docker/Google blocked)")
 print(f"PASS step 2: offline rebuild (--no-cache --pull=never --network=none) and offline scan")
-print(f"PASS step 3: Ed25519 sign, tamper rejection, transfer, offline verify, podman load, smoke test")
+print(f"PASS step 3: Ed25519 sign, tamper rejection, local copy, offline verify, podman load, smoke test")
+print("SKIP second-host transfer: both directories are on this host")
 print(f"platform:   {img['platform']}")
 print(f"reference:  {img['reference']}")
 print(f"manifest:   {img['manifestDigest']}")
@@ -155,5 +162,6 @@ print("  - registry.fedoraproject.org (Fedora 43 builder; alternative: deploy/ba
 print("  - static.rust-lang.org (Rust 1.101.0 tarballs, SHA-256 pinned)")
 print("  - github.com/rust-secure-code/cargo-auditable (v0.7.8, SHA-256 pinned)")
 print("  - crates.io (Cargo.lock checksums, vendored offline)")
+print("  - www.cisa.gov (KEV catalog)")
 print("  - ghcr.io/aquasecurity/trivy-db:2 (vulnerability feed, overrides mirror.gcr.io default)")
 PY

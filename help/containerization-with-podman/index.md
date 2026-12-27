@@ -66,14 +66,29 @@ Docker or Google accounts, software, registries, or hosted services.
   Actions, Woodpecker CI, or a local workstation can run them unchanged.
 - Contributors build and test without registry credentials.
 
-## Independence test record
+## Independence test evidence
 
-Executed `2026-12-26` on macOS `arm64` (rootless Podman, Trivy `0.77.0`) via
-`CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow templates/service-template/bin/container-test-independence --local-axa`.
+The 26 December 2026 run used two directories on one Mac. Its smoke test did
+not measure DNS, effective capabilities, response bodies or stored data. No
+second-host pass was established. Rerun the revised checks before recording a pass.
+Keep the logs, archive manifest, platform and source revision together.
 
-| Step | Check | Status | Notes |
-|---|---|---|---|
-| 1 | Clean build, runtime test, and scan with Docker CLI and Docker/Google registries blocked | **PASS** | Built `localhost/service-template:0.1.0-linux-arm64` (`FROM scratch`, static MUSL + `cargo-auditable` `.dep-v0` verified via `readelf`), passed `bin/container-test` (`65532:65532`, read-only rootfs, `--cap-drop=ALL`, `no-new-privileges`, secret mount zero leakage, `/_health/{live,ready,startup}`, in-container `health --ready`, security headers, RFC 9457 `404`, persistent volume restart, `SIGTERM` exit `0`), and passed Trivy `0.77.0` scan via `ghcr.io/aquasecurity/trivy-db:2` (`108` `rustbinary` packages, `0` vulnerabilities/secrets/misconfigurations). |
-| 2 | Cache pinned inputs and rebuild offline (`--no-cache --pull=never --network=none`) + offline scan | **PASS** | Cached pinned Fedora 43 base image, 39 GPG-verified RPMs, SHA-256-verified Rust `1.101.0` + musl std + `cargo-auditable` `v0.7.8`, and `cargo vendor` crates. Rebuilt offline with all registries blocked (`location = "*"`, `blocked = true`): manifest `sha256:c419a84c8ff5e3ce8d7cac237c41eabbaa08fbcb00a6b451d8892c4f7bb5660a`, `service-template-0.1.0-linux-arm64.oci.tar` (`3,870,720` bytes), `158` CycloneDX components. Offline Trivy scan passed (`108` `rustbinary` packages, `0` blocking findings). |
-| 3 | Ed25519 sign, tamper rejection, transfer, delete local tags, offline verify, `podman load`, and smoke test | **PASS** | Signed `RELEASE-MANIFEST.json` with an independent Ed25519 key (`ssh-keygen -Y sign -n axa-container`), confirmed tampered manifest rejection, copied bundle to isolated dir, deleted local tags, verified signature + archive/inner blob/SBOM/provenance SHA-256 offline with all registries blocked, loaded via `podman load`, and passed `bin/container-test`. |
-| 4 | Scope and remaining dependencies | **RECORDED** | Native `linux/amd64` was not executed on this `arm64` host (CI runs on `ubuntu-latest` x86-64). Remaining build-time dependencies (zero Docker/Google): `registry.fedoraproject.org`, `static.rust-lang.org`, `github.com/rust-secure-code/cargo-auditable`, `crates.io`, and `ghcr.io/aquasecurity/trivy-db:2` (each has a replacement listed in the inventory above). |
+`bin/container-test` now checks peer DNS with a second container, reads the CA
+bundle and zone data, checks effective capabilities, verifies the read-only flag
+and compares a volume marker across restart. This checks the mount, not application
+write permissions. The local transfer rehearsal requires both tags to be gone
+before loading. Run verification and smoke tests again on a separate host for
+the transfer requirement.
+
+Weekly jobs select the latest published OCI assets independently of the current
+build. They compare the archive checksum and the embedded OCI manifest digest
+before scanning. A library without published archives explicitly skips that step.
+CycloneDX here inventories locked dependencies, including build and test packages.
+Trivy reports the Rust packages detected in the runtime binary.
+
+The revised smoke test passed on 27 December 2026 on Linux ARM64 under rootless
+Podman. Trivy reported 108 Rust packages and zero blocking findings using the
+23 December CISA catalog. The tested OCI manifest was
+`sha256:8dcd4d3585f744ed138f8bdb7a94d7b6c1ceecf3815170d07160a961e309ff36`.
+Podman omitted `HEALTHCHECK` from the OCI export. Configure probes at deployment.
+This run did not test a second host.

@@ -1,0 +1,10 @@
+#!/bin/sh
+# POSIX sh parses one script per invocation.
+set -eu
+cd "$(dirname "$0")/.."
+for script in bin/* deploy/base/*.sh; do
+  [ -f "$script" ] || continue
+  if [ "$(head -n 1 "$script")" = '#!/bin/sh' ]; then
+    sh -n "$script"
+  fi
+done

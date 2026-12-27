@@ -18,7 +18,8 @@ offline=0
 local_axa=0
 builder_image=""
 out_dir="$ROOT_DIR/target/containers"
-image_name="localhost/service-template"
+package=$(sed -n 's/^name = "\([^"]*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n 1)
+image_name="localhost/$package"
 image_tag=""
 
 while [ $# -gt 0 ]; do
@@ -50,53 +51,25 @@ if [ -z "$platform" ]; then
 fi
 
 arch_slug=$(printf '%s' "$platform" | tr '/' '-')
+latest_tag=""
 if [ -z "$image_tag" ]; then
   image_tag="${image_name}:${version}-${arch_slug}"
+  latest_tag="${image_name}:${version}"
 fi
-latest_tag="${image_name}:${version}"
 
 mkdir -p "$out_dir"
 out_dir=$(CDPATH='' cd -- "$out_dir" && pwd -P)
 
-ctx="$ROOT_DIR"
-tmp_ctx=""
-cleanup() {
-  if [ -n "$tmp_ctx" ]; then
-    rm -rf "$tmp_ctx"
-  fi
-}
+ctx=$(mktemp -d "${TMPDIR:-/tmp}/axa-tpl-build.XXXXXX")
+cleanup() { rm -rf "$ctx"; }
 trap cleanup EXIT INT TERM
-
-if [ "$local_axa" -eq 1 ]; then
-  tmp_ctx=$(mktemp -d "${TMPDIR:-/tmp}/axa-tpl-build.XXXXXX")
-  cp "$ROOT_DIR/Containerfile" "$ROOT_DIR/.containerignore" "$ROOT_DIR/Cargo.toml" "$tmp_ctx/"
-  cp -R "$ROOT_DIR/src" "$tmp_ctx/src"
-  mkdir -p "$tmp_ctx/.container-cache"
-  if [ -d "$ROOT_DIR/.container-cache" ]; then
-    cp -a "$ROOT_DIR/.container-cache/." "$tmp_ctx/.container-cache/"
-  fi
-  if [ "$offline" -eq 0 ]; then
-    cargo_home=$(mktemp -d "${TMPDIR:-/tmp}/axa-tpl-cargo.XXXXXX")
-    if [ ! -f "$ROOT_DIR/Cargo.lock" ] || ! awk '/^name = "axa"$/{f=1} f && /^source = "registry\+/{ok=1} f && /^$/{f=0} END{exit !ok}' "$ROOT_DIR/Cargo.lock"; then
-      CARGO_HOME="$cargo_home" cargo generate-lockfile --manifest-path "$tmp_ctx/Cargo.toml"
-      if [ ! -d "$tmp_ctx/.container-cache/vendor" ]; then
-        CARGO_HOME="$cargo_home" cargo vendor --manifest-path "$tmp_ctx/Cargo.toml" "$tmp_ctx/.container-cache/vendor" >/dev/null
-      fi
-    else
-      cp "$ROOT_DIR/Cargo.lock" "$tmp_ctx/Cargo.lock"
-      if [ ! -d "$tmp_ctx/.container-cache/vendor" ]; then
-        CARGO_HOME="$cargo_home" cargo vendor --locked --manifest-path "$tmp_ctx/Cargo.toml" "$tmp_ctx/.container-cache/vendor" >/dev/null
-      fi
-    fi
-    rm -rf "$cargo_home"
-  elif [ -f "$tmp_ctx/.container-cache/Cargo.lock" ]; then
-    cp "$tmp_ctx/.container-cache/Cargo.lock" "$tmp_ctx/Cargo.lock"
-  else
-    cp "$ROOT_DIR/Cargo.lock" "$tmp_ctx/Cargo.lock"
-  fi
-  ctx="$tmp_ctx"
+mode=online
+if [ "$offline" = 1 ]; then mode=offline; fi
+"$SCRIPT_DIR/container-prepare" "$ctx" "$local_axa" "$mode"
+if [ -z "$builder_image" ]; then
+  builder_image=$(sed -n 's/^ARG BUILDER_IMAGE=//p' "$ctx/Containerfile")
 fi
-
+started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 build_flags="--format oci --platform $platform --build-arg VERSION=$version --build-arg REVISION=$revision"
 if [ -n "$builder_image" ]; then
   build_flags="$build_flags --build-arg BUILDER_IMAGE=$builder_image"
@@ -108,9 +81,11 @@ fi
 echo "==> podman build ($platform, offline=$offline) -> $image_tag"
 # shellcheck disable=SC2086
 podman build $build_flags -f "$ctx/Containerfile" -t "$image_tag" "$ctx"
-podman tag "$image_tag" "$latest_tag"
+finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+builder_id=$(podman image inspect "$builder_image" --format '{{.Id}}')
+if [ -n "$latest_tag" ]; then podman tag "$image_tag" "$latest_tag"; fi
 
-archive="$out_dir/service-template-${version}-${arch_slug}.oci.tar"
+archive="$out_dir/${package}-${version}-${arch_slug}.oci.tar"
 rm -f "$archive"
 echo "==> podman save --format oci-archive -> $archive"
 podman save --format oci-archive -o "$archive" "$image_tag"
@@ -124,11 +99,20 @@ print(idx["manifests"][0]["digest"])
 PY
 )
 manifest_hex=${manifest_digest#sha256:}
-archive_sha256=$(shasum -a 256 "$archive" 2>/dev/null | awk '{print $1}' || sha256sum "$archive" | awk '{print $1}')
+if command -v sha256sum >/dev/null 2>&1; then
+  checksum=$(sha256sum "$archive")
+else
+  checksum=$(shasum -a 256 "$archive")
+fi
+archive_sha256=${checksum%% *}
+printf '%s\n' "$archive_sha256" | grep -Eq '^[0-9a-f]{64}$' || {
+  echo "invalid archive checksum" >&2
+  exit 1
+}
 archive_bytes=$(wc -c < "$archive" | tr -d ' ')
 
-sbom="$out_dir/service-template-${version}-${arch_slug}.cdx.json"
-python3 - "$ctx/Cargo.lock" "$version" "$sbom" <<'PY'
+sbom="$out_dir/${package}-${version}-${arch_slug}.cdx.json"
+python3 - "$ctx/Cargo.lock" "$version" "$sbom" "$package" <<'PY'
 import json, sys
 lock_path, version, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
 components = []
@@ -163,9 +147,10 @@ bom = {
     "specVersion": "1.5",
     "version": 1,
     "metadata": {
+        "properties": [{"name": "axa:inventory", "value": "Cargo.lock (includes build and test dependencies)"}],
         "component": {
             "type": "application",
-            "name": "service-template",
+            "name": sys.argv[4],
             "version": version,
         }
     },
@@ -176,11 +161,13 @@ with open(out_path, "w", encoding="utf-8") as out:
     out.write("\n")
 PY
 
-provenance="$out_dir/service-template-${version}-${arch_slug}.provenance.intoto.json"
-python3 - "$image_tag" "$manifest_hex" "$platform" "$revision" "$version" "$offline" "$provenance" <<'PY'
-import datetime, json, sys
-image_tag, manifest_hex, platform, revision, version, offline, out_path = sys.argv[1:]
-now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+provenance="$out_dir/${package}-${version}-${arch_slug}.provenance.intoto.json"
+python3 - "$image_tag" "$manifest_hex" "$platform" "$revision" "$version" "$offline" "$provenance" "$started" "$finished" "$builder_image" "$builder_id" "$ctx/Cargo.lock" "$local_axa" <<'PY'
+import hashlib, json, sys
+(image_tag, manifest_hex, platform, revision, version, offline, out_path,
+ started, finished, builder, builder_id, lock, local) = sys.argv[1:]
+with open(lock, "rb") as fh:
+    lock_digest = hashlib.sha256(fh.read()).hexdigest()
 stmt = {
     "_type": "https://in-toto.io/Statement/v1",
     "subject": [
@@ -197,18 +184,22 @@ stmt = {
                 "platform": platform,
                 "version": version,
                 "offline": offline == "1",
+                "localAxa": local == "1",
             },
             "internalParameters": {
                 "sourceRevision": revision,
                 "recipe": "Containerfile",
             },
-            "resolvedDependencies": [],
+            "resolvedDependencies": [
+                {"uri": "file:Cargo.lock", "digest": {"sha256": lock_digest}},
+                {"uri": "oci:" + builder, "digest": {"sha256": builder_id.removeprefix("sha256:")}},
+            ],
         },
         "runDetails": {
             "builder": {"id": "urn:axa:podman-local-builder"},
             "metadata": {
-                "startedOn": now,
-                "finishedOn": now,
+                "startedOn": started,
+                "finishedOn": finished,
             },
         },
     },
@@ -219,10 +210,10 @@ with open(out_path, "w", encoding="utf-8") as out:
 PY
 
 manifest="$out_dir/RELEASE-MANIFEST.json"
-python3 - "$out_dir" "$version" "$revision" "$platform" "$image_tag" "$manifest_digest" "$archive" "$archive_sha256" "$archive_bytes" "$sbom" "$provenance" "$manifest" <<'PY'
+python3 - "$out_dir" "$version" "$revision" "$platform" "$image_tag" "$manifest_digest" "$archive" "$archive_sha256" "$archive_bytes" "$sbom" "$provenance" "$manifest" "$package" <<'PY'
 import hashlib, json, os, sys
 (out_dir, version, revision, platform, image_tag, manifest_digest,
- archive, archive_sha256, archive_bytes, sbom, provenance, out_path) = sys.argv[1:]
+ archive, archive_sha256, archive_bytes, sbom, provenance, out_path, package) = sys.argv[1:]
 
 def sha256_file(path):
     h = hashlib.sha256()
@@ -233,7 +224,7 @@ def sha256_file(path):
 
 data = {
     "schemaVersion": 1,
-    "name": "service-template",
+    "name": package,
     "version": version,
     "revision": revision,
     "images": [

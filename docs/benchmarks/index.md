@@ -3,7 +3,10 @@
 ## Table of Contents
 
 - [Benchmark Results](#benchmark-results)
-    - [databases](#databases)
+    - [database ping](#database-ping)
+    - [database insert](#database-insert)
+    - [database read by key](#database-read-by-key)
+    - [database page of 50](#database-page-of-50)
     - [a GET](#a-get)
     - [cursor page](#cursor-page)
     - [webhook, 4 KiB body](#webhook,-4-kib-body)
@@ -11,35 +14,57 @@
 
 ## Benchmark Results
 
-### databases
+The host was under heavy concurrent build load during this run. Use these
+measurements to verify the fixtures and report structure. Rerun on an idle
+host before drawing performance conclusions.
 
-|        | `sqlite: ping`           | `sqlite: insert`                | `sqlite: read by key`           | `sqlite: page of 50`            | `postgres: ping`                  | `postgres: insert`                | `postgres: read by key`           | `postgres: page of 50`            | `mysql: ping`                     | `mysql: insert`                 | `mysql: read by key`              | `mysql: page of 50`               |
-|:-------|:-------------------------|:--------------------------------|:--------------------------------|:--------------------------------|:----------------------------------|:----------------------------------|:----------------------------------|:----------------------------------|:----------------------------------|:--------------------------------|:----------------------------------|:--------------------------------- |
-|        | `45.59 us` (✅ **1.00x**) | `3.36 ms` (❌ *73.60x slower*)   | `90.93 us` (❌ *1.99x slower*)   | `75.77 us` (❌ *1.66x slower*)   | `760.01 us` (❌ *16.67x slower*)   | `479.46 us` (❌ *10.52x slower*)   | `826.15 us` (❌ *18.12x slower*)   | `662.53 us` (❌ *14.53x slower*)   | `468.78 us` (❌ *10.28x slower*)   | `1.68 ms` (❌ *36.86x slower*)   | `622.65 us` (❌ *13.66x slower*)   | `436.61 us` (❌ *9.58x slower*)    |
+### database ping
+
+|        | `sqlite`                  | `postgres`                     | `mysql`                         |
+|:-------|:--------------------------|:-------------------------------|:------------------------------- |
+|        | `796.32 us` (✅ **1.00x**) | `2.75 ms` (❌ *3.45x slower*)   | `3.88 ms` (❌ *4.87x slower*)    |
+
+### database insert
+
+|        | `sqlite`                | `postgres`                     | `mysql`                           |
+|:-------|:------------------------|:-------------------------------|:--------------------------------- |
+|        | `1.93 ms` (✅ **1.00x**) | `9.22 ms` (❌ *4.78x slower*)   | `22.72 ms` (❌ *11.79x slower*)    |
+
+### database read by key
+
+|        | `sqlite`                  | `postgres`                     | `mysql`                         |
+|:-------|:--------------------------|:-------------------------------|:------------------------------- |
+|        | `711.04 us` (✅ **1.00x**) | `5.87 ms` (❌ *8.26x slower*)   | `3.50 ms` (❌ *4.93x slower*)    |
+
+### database page of 50
+
+|        | `sqlite`                  | `postgres`                     | `mysql`                         |
+|:-------|:--------------------------|:-------------------------------|:------------------------------- |
+|        | `644.73 us` (✅ **1.00x**) | `2.25 ms` (❌ *3.48x slower*)   | `4.08 ms` (❌ *6.32x slower*)    |
 
 ### a GET
 
-|        | `bare axum`               | `axa, test settings`            | `axa, development settings`          | `axa, an unknown path as a problem`           |
-|:-------|:--------------------------|:--------------------------------|:-------------------------------------|:--------------------------------------------- |
-|        | `407.64 ns` (✅ **1.00x**) | `9.15 us` (❌ *22.45x slower*)   | `9.32 us` (❌ *22.86x slower*)        | `9.57 us` (❌ *23.47x slower*)                 |
+|        | `bare axum`             | `axa, test settings`              | `axa, development settings`          | `axa, an unknown path as a problem`           |
+|:-------|:------------------------|:----------------------------------|:-------------------------------------|:--------------------------------------------- |
+|        | `4.78 us` (✅ **1.00x**) | `115.10 us` (❌ *24.08x slower*)   | `88.84 us` (❌ *18.59x slower*)       | `101.77 us` (❌ *21.29x slower*)               |
 
 ### cursor page
 
-|        | `first page`              | `next page, cursor verified`           |
-|:-------|:--------------------------|:-------------------------------------- |
-|        | `218.54 ns` (✅ **1.00x**) | `397.33 ns` (❌ *1.82x slower*)         |
+|        | `first page`            | `next page, cursor verified`           |
+|:-------|:------------------------|:-------------------------------------- |
+|        | `3.96 us` (✅ **1.00x**) | `6.71 us` (❌ *1.70x slower*)           |
 
 ### webhook, 4 KiB body
 
-|        | `hmac: sign`            | `hmac: verify`                 | `ed25519: sign`                 | `ed25519: verify`                 |
-|:-------|:------------------------|:-------------------------------|:--------------------------------|:--------------------------------- |
-|        | `2.00 us` (✅ **1.00x**) | `2.02 us` (✅ **1.01x slower**) | `14.37 us` (❌ *7.18x slower*)   | `27.34 us` (❌ *13.66x slower*)    |
+|        | `hmac: sign`             | `hmac: verify`                  | `ed25519: sign`                  | `ed25519: verify`                  |
+|:-------|:-------------------------|:--------------------------------|:---------------------------------|:---------------------------------- |
+|        | `30.11 us` (✅ **1.00x**) | `35.86 us` (❌ *1.19x slower*)   | `203.65 us` (❌ *6.76x slower*)   | `352.39 us` (❌ *11.70x slower*)    |
 
 ### escape_like
 
-|        | `216 bytes`                |
-|:-------|:-------------------------- |
-|        | `417.52 ns` (✅ **1.00x**)  |
+|        | `216 bytes`              |
+|:-------|:------------------------ |
+|        | `7.08 us` (✅ **1.00x**)  |
 
 ---
 Made with [criterion-table](https://github.com/nu11ptr/criterion-table)
@@ -47,8 +72,10 @@ Made with [criterion-table](https://github.com/nu11ptr/criterion-table)
 
 ## Environment
 
-- Revision: 19d7ff2aa12590736b9bfc162cf97a1ee4a3c485, with uncommitted changes
-- Rust: rustc 1.100.1 (20ddd0171 2026-11-25) (Homebrew)
+- Revision: 17c85aa105b079ae704ead43c6802f6dfc1355cb, with uncommitted changes
+- Rust: rustc 1.101.0 (4fe83d837 2026-12-22)
 - Host: Darwin 27.2.0 arm64, aarch64-apple-darwin
 - Databases: sqlite, postgres, mysql
-- Date: 2026-12-24T06:31:25Z
+- Each operation starts with 1,000 rows. The page contains 50 rows.
+- HTTP uses test and development defaults with no environment overrides.
+- Date: 2026-12-27T01:22:35Z

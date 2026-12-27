@@ -1,0 +1,22 @@
+#!/bin/sh
+# Start from the same files a new service gets and test the documented rename.
+set -eu
+cd "$(dirname "$0")/../templates/service-template"
+exported=$(mktemp -d)
+cleanup() { rm -rf "$exported"; }
+trap cleanup EXIT INT TERM
+git ls-files -z | tar -cf - --null -T - | tar -xf - -C "$exported"
+cd "$exported"
+cargo metadata --locked --format-version 1 > /dev/null
+sed 's/^name = "service-template"/name = "orders"/' Cargo.toml > manifest
+mv manifest Cargo.toml
+sed 's/"service_template"/"orders"/g' src/main.rs > main
+mv main src/main.rs
+cargo check
+cargo test --locked
+cargo build --locked
+"${CARGO_TARGET_DIR:-target}/debug/orders" --version | grep '^orders '
+mkdir context
+bin/container-prepare "$exported/context" 0 online
+grep -q 'ENTRYPOINT \["/usr/bin/orders"\]' context/Containerfile
+bin/check-scripts

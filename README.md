@@ -266,7 +266,7 @@ From the outside in:
 | Security headers | `x-content-type-options`, `x-frame-options`, `referrer-policy`, `cross-origin-opener-policy` and `cross-origin-resource-policy` of `same-origin`, `permissions-policy`, and optionally HSTS. A handler's own value wins |
 | CORS | Off unless origins are configured |
 | Cross-site write guard | Answers `403` to an unsafe method or WebSocket upgrade that a browser marks `sec-fetch-site: cross-site`, or, with no `sec-fetch-site`, whose `origin` is not the request's host. A request with neither header, an origin CORS lists, and a path in `Http::cross_site_paths` pass |
-| Timeout | Answers `408` after `REQUEST_TIMEOUT_SECONDS`. `Routes::timeout` and `Routes::add_with_timeout` set a route's own, and `Http::timeout_overrides` sets one by exact path, trailing slashes aside |
+| Timeout | After `REQUEST_TIMEOUT_SECONDS`, answers `408` for safe methods and `504` for methods that may write. `Routes::timeout` and `Routes::add_with_timeout` set a route's own, and `Http::timeout_overrides` sets one by exact path, trailing slashes aside |
 | Not modified | Answers `304` to a `GET` or `HEAD` holding the `ETag` of its answer. See [Conditional requests](#conditional-requests) |
 | No store | `cache-control: no-store` on a response that sets a cookie, unless its handler said how to cache it |
 | Compression | Gzip, Brotli, and deflate when enabled, and Zstd with the `zstd` feature, but never a response that sets a cookie or is `no-store`, which compression can leak (BREACH) |
@@ -402,9 +402,9 @@ tests that reads no variables.
 | `PORT`, `BINDING`, `HOST` | Listening port, address, and public URL |
 | `DB_URL` | Connection string. Required in production for a service with a database, where it must set `sslmode` to `require`, `verify-ca`, or `verify-full` unless it stays on this machine. `DB_URL_FILE` may name a file holding it instead |
 | `DB_ALLOW_INSECURE` | Let a production service reach its database without demanding TLS, as on a network that encrypts its own traffic |
-| `DB_MIN_CONNECTIONS`, `DB_MAX_CONNECTIONS` | Pool size |
-| `DB_CONNECT_TIMEOUT`, `DB_IDLE_TIMEOUT` | Pool timeouts, in milliseconds. 5 seconds and 10 minutes by default, or a service's `Defaults` |
-| `DB_LOGGING`, `DB_AUTO_MIGRATE` | Statement logging, and migrating at boot. A service sharing a database it does not own sets `Defaults::auto_migrate` to `false` |
+| `DB_MIN_CONNECTIONS`, `DB_MAX_CONNECTIONS` | Pool size. Diesel and Toasty do not use the minimum |
+| `DB_CONNECT_TIMEOUT`, `DB_IDLE_TIMEOUT` | Pool timeouts, in milliseconds. Diesel does not use the idle timeout. 5 seconds and 10 minutes by default, or a service's `Defaults` |
+| `DB_LOGGING`, `DB_AUTO_MIGRATE` | Statement logging (SeaORM only), and migrating at boot. A service sharing a database it does not own sets `Defaults::auto_migrate` to `false` |
 | `DB_STATEMENT_TIMEOUT_MS`, `DB_APPLICATION_NAME`, `DB_READ_ONLY` | Postgres and MySQL: a statement timeout on every connection, `0` by default for none, which on MySQL is `max_execution_time` and stops only a read-only `SELECT`; the `application_name` that `pg_stat_activity` shows, the database name stem by default, on Postgres only; and read-only transactions, for a replica |
 | `LOG_ENABLE`, `LOG_LEVEL`, `LOG_FORMAT`, `LOG_FILTER` | Logging. `RUST_LOG` wins over `LOG_LEVEL` and `LOG_FILTER`, and not over the other two |
 | `HTTP_REQUEST_BODY_LIMIT_BYTE_COUNT` | Largest accepted request body |
@@ -442,12 +442,15 @@ Defaults change with the environment:
 A setting that is set but invalid, such as `HTTP_HSTS=tru`, is a mistake, and a
 silent default would hide it. In production and any unknown environment it stops
 the boot, and the error names the variable and its value. Elsewhere the default
-applies and `logger::init` prints a warning. A blank value counts as unset, which
-is what a compose file sends for an unset variable. Flags take `1`, `true`, `yes`,
+applies and `logger::init` prints a warning. Most blank values count as unset. Blank
+`BINDING` and `HOST` stay blank and blank `CORS_ALLOWED_ORIGINS` gives an empty list. Flags take `1`, `true`, `yes`,
 `on`, `0`, `false`, `no`, or `off`.
 
-In development and test, the local database is
-`postgres://postgres:postgres@localhost:5432/<name>_<environment>`.
+In development and test with no `DB_URL`, the selected pool determines the local URL.
+Postgres uses `postgres://postgres:postgres@localhost:5432/<name>_<environment>`,
+MySQL uses `mysql://root@localhost:3306/<name>_<environment>`, and SQLite uses
+`sqlite://<name>_<environment>.sqlite3?mode=rwc`. The `check` command warns about
+explicit pool settings the selected adapter cannot apply.
 
 `Config::from_lookup` takes the lookup as a function, so configuration can be
 tested without touching the process environment:

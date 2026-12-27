@@ -401,17 +401,19 @@ async fn readiness<D: crate::context::PingDb>(
     shutdown: Shutdown,
 ) -> Response {
     // A service shutting down takes itself out of rotation, whatever its checks say.
-    if shutdown.has_begun() {
-        return respond(
-            Answer {
-                ok: false,
-                failed: Vec::new(),
-            },
-            "shutting_down",
-        );
+    if !shutdown.has_begun() {
+        let answer = ctx.health_checks.answer(built_in(&ctx, false)).await;
+        if !shutdown.has_begun() {
+            return respond(answer, "not_ready");
+        }
     }
-    let answer = ctx.health_checks.answer(built_in(&ctx, false)).await;
-    respond(answer, "not_ready")
+    respond(
+        Answer {
+            ok: false,
+            failed: Vec::new(),
+        },
+        "shutting_down",
+    )
 }
 
 async fn startup<D: crate::context::PingDb>(State(ctx): State<AppContext<D>>) -> Response {
@@ -540,6 +542,22 @@ mod tests {
         );
         assert_eq!(status_of(failing(), LIVE).await, StatusCode::OK);
         assert_eq!(status_of(failing(), STARTUP).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_a_passing_check_refuses_readiness() {
+        let (announce, announced) = tokio::sync::watch::channel(false);
+        let shutdown = Shutdown::from_receiver(announced);
+        let checks = Checks::new().add("late", move || {
+            announce.send_replace(true);
+            passes()
+        });
+        let router = with_checks(checks).layer(axum::Extension(shutdown));
+        let (status, body) = answer(router.clone()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains("shutting_down"));
+        let live = Request::builder().uri(LIVE).body(Body::empty()).unwrap();
+        assert_eq!(router.oneshot(live).await.unwrap().status(), StatusCode::OK);
     }
 
     #[tokio::test]

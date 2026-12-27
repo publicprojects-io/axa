@@ -55,6 +55,12 @@ async fn run() -> Result<()> {
     let environment = parsed.environment();
     let defaults = defaults();
 
+    if matches!(parsed.command, Command::Check) {
+        let (_, warnings) = read_service_settings(&environment, |name| std::env::var(name).ok())?;
+        for warning in warnings {
+            eprintln!("warning: {warning}");
+        }
+    }
     if let Some(answered) = cli::answer(&parsed, &environment, &defaults).await {
         return answered;
     }

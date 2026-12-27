@@ -17,27 +17,27 @@ discrepancy in T-189 and the shutdown refund fixed under T-167.
 | T-173 | Done, unreleased | P0 | S | **02. Template worker flags.** Refuse all three worker spellings before listening when the service has no queue. |
 | T-174 | Done, unreleased | P0 | M | **03. Container scans.** Supply and validate the CISA known exploited vulnerabilities (KEV) catalog online and offline. Reject incomplete exceptions and test a listed medium finding. |
 | T-175 | Done, unreleased | P0 | M | **04. Local publishing.** Verify the exact tested commit and signed tag before publishing any crate. Test failures without publishing. |
-| T-176 | Open | P1 | S | **05. Readiness.** A check that passes after shutdown starts must answer 503 with `shutting_down`. |
-| T-177 | Open | P1 | M | **06. Queue supervision.** Surface a crashed loop while its siblings are pending and stop them across all three engines. |
-| T-178 | Open | P1 | S | **07. Digest checks.** Fail on timeout, missing digest or empty inventory. Require a complete unchanged comparison for success. |
-| T-179 | Open | P1 | M | **08. Image identity.** Rescan released digests and build local Axa with the checkout and a single lock shared with the cache. |
-| T-180 | Open | P1 | M | **09. Template export.** Verify locked CI and release paths from a clean, renamed service, including its lockfile. |
-| T-181 | Open | P1 | M | **10. Container tests.** Assert HTTP status and bodies, refusal reasons, collected logs, capabilities, DNS, CA data and volume persistence. Verify transfer on a second host or mark skipped. |
-| T-182 | Open | P1 | S | **11. Shell syntax.** Run `sh -n` on every script separately in both workflows. Plant a fault in the second file. |
-| T-183 | Open | P1 | M | **12. Pool settings.** Document adapter support and report explicitly configured minimum size, idle timeout or logging that cannot take effect. |
-| T-184 | Open | P1 | M | **13. Benchmarks.** Fix read table sizes and settings, assert page lengths and HTTP outcomes, and compare like operations. |
-| T-185 | Open | P1 | S | **14. Health CLI.** Parse a complete bounded HTTP status line. Test truncated codes, extra digits and binary bodies. |
-| T-186 | Open | P1 | S | **15. Service preflight.** Make check and start agree on unreadable or conflicting service secrets. |
-| T-187 | Open | P1 | S | **16. Provenance.** Record actual build times, builder and lock identities. Distinguish lock and runtime inventories. |
-| T-188 | Open | P2 | S | **17. Coverage.** Refresh the compact summary and run metadata together with the services running. |
-| T-189 | Open | P2 | S | **18. README.** Document 408 for safe methods and 504 for possible writes after `6c3a5bb`, blank-setting exceptions and adapter-specific local URLs. |
-| T-190 | Open | P2 | S | **19. Signing instructions.** Remove the unused signer identity variable from the signing example. |
-| T-191 | Open | P2 | S | **20. Archive checksum.** Select the installed tool explicitly and reject an empty checksum. Test with only sha256sum. |
-| T-192 | Open | P2 | S | **21. CI scope.** Document push and PR triggers, mutation exclusions, size limits and the aggregate check. |
+| T-176 | Done, unreleased | P1 | S | **05. Readiness.** A check that passes after shutdown starts must answer 503 with `shutting_down`. |
+| T-177 | In verification | P1 | M | **06. Queue supervision.** Surface a crashed loop while its siblings are pending and stop them across all three engines. |
+| T-178 | Done, unreleased | P1 | S | **07. Digest checks.** Fail on timeout, missing digest or empty inventory. Require a complete unchanged comparison for success. |
+| T-179 | Done, unreleased | P1 | M | **08. Image identity.** Rescan released digests and build local Axa with the checkout and a single lock shared with the cache. |
+| T-180 | Done, unreleased | P1 | M | **09. Template export.** Verify locked CI and release paths from a clean, renamed service, including its lockfile. |
+| T-181 | Done, unreleased | P1 | M | **10. Container tests.** Assert HTTP status and bodies, refusal reasons, collected logs, capabilities, DNS, CA data and volume persistence. Verify transfer on a second host or mark skipped. |
+| T-182 | Done, unreleased | P1 | S | **11. Shell syntax.** Run `sh -n` on every script separately in both workflows. Plant a fault in the second file. |
+| T-183 | Done, unreleased | P1 | M | **12. Pool settings.** Document adapter support and report explicitly configured minimum size, idle timeout or logging that cannot take effect. |
+| T-184 | Done, unreleased | P1 | M | **13. Benchmarks.** Fix read table sizes and settings, assert page lengths and HTTP outcomes, and compare like operations. |
+| T-185 | Done, unreleased | P1 | S | **14. Health CLI.** Parse a complete bounded HTTP status line. Test truncated codes, extra digits and binary bodies. |
+| T-186 | Done, unreleased | P1 | S | **15. Service preflight.** Make check and start agree on unreadable or conflicting service secrets. |
+| T-187 | Done, unreleased | P1 | S | **16. Provenance.** Record actual build times, builder and lock identities. Distinguish lock and runtime inventories. |
+| T-188 | In verification | P2 | S | **17. Coverage.** Refresh the compact summary and run metadata together with the services running. |
+| T-189 | Done, unreleased | P2 | S | **18. README.** Document 408 for safe methods and 504 for possible writes after `6c3a5bb`, blank-setting exceptions and adapter-specific local URLs. |
+| T-190 | Done, unreleased | P2 | S | **19. Signing instructions.** Remove the unused signer identity variable from the signing example. |
+| T-191 | Done, unreleased | P2 | S | **20. Archive checksum.** Select the installed tool explicitly and reject an empty checksum. Test with only sha256sum. |
+| T-192 | Done, unreleased | P2 | S | **21. CI scope.** Document push and PR triggers, mutation exclusions, size limits and the aggregate check. |
 | T-193 | Done, 0.31.0 | High | S | **Queue overflow.** `923648b` bounded the shutdown refund introduced by `9f3a890` at i32::MAX. Retain the three database boundary tests (T-167). |
 | T-194 | Done, 24 December | High | S | **SQL Server image.** `f30a419` replaced the unresolvable pin from `137a854` in CI and Compose. The SQL Server job passed on `fda28bc`. |
-| T-195 | Open | Medium | M | **Queue duplication.** Review the repeated check_job, scheduled_job, is_on, record and round logic from `9f3a890`. Share pure decisions where practical and test parity without hiding each engine's SQL. |
-| T-196 | Open | Medium | M | **Pool timing.** Separate slow initial connections from saturation timing in the three Diesel and SQL Server tests changed in `cad5c0c`. Detect a late timeout well before the ten-second guard. |
+| T-195 | Done, unreleased | Medium | M | **Queue duplication.** Review the repeated check_job, scheduled_job, is_on, record and round logic from `9f3a890`. Share pure decisions where practical and test parity without hiding each engine's SQL. |
+| T-196 | In verification | Medium | M | **Pool timing.** Separate slow initial connections from saturation timing in the three Diesel and SQL Server tests changed in `cad5c0c`. Detect a late timeout well before the ten-second guard. |
 
 ## Containerization with Podman, 26 December 2026
 

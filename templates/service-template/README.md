@@ -15,12 +15,17 @@ git init
 ```
 
 Replace `service-template` and `service_template` with your service's name, in
-`Cargo.toml`, `src/main.rs` (`SERVICE_NAME`), `Containerfile`, and the docs. Then delete
+`Cargo.toml`, `src/main.rs` (`SERVICE_NAME`) and the docs. The build renders
+the container recipe and names the binary and release assets from the package name.
+Refresh the package name in the supplied registry lock after renaming and commit it before the first CI run. Then delete
 the `[workspace]` table at the end of `Cargo.toml` if your service joins a workspace of
 its own.
 
 ```sh
-cargo run -- start
+cargo check
+cargo test --locked
+git add Cargo.lock
+cargo run --locked -- start
 curl localhost:1241/api/v1/status
 curl localhost:1241/_health/ready
 ```
@@ -75,6 +80,10 @@ bin/container-scan target/containers/*.oci.tar
 bin/container-test-independence  # runs all 4 independence checks including offline rebuild
 ```
 
+Podman omits the Containerfile's `HEALTHCHECK` from OCI exports. Configure the
+orchestrator to run `/usr/bin/<package> health --ready` or probe `/_health/ready`.
+The smoke test runs the command explicitly.
+
 Online scans and `bin/container-cache` fetch the CISA Known Exploited Vulnerabilities
 catalog and save a validated copy in `.container-cache/kev.json`. For an offline scan,
 run `bin/container-scan --offline` with the archives and a populated Trivy cache.
@@ -87,6 +96,11 @@ expiry date (YYYY-MM-DD, UTC).
 To publish to a replaceable OCI registry such as self-hosted [zot](deploy/zot/README.md),
 sign `RELEASE-MANIFEST.json` with `CONTAINER_SIGNING_KEY=... bin/container-sign`, verify
 offline with `bin/container-verify`, and push with `bin/container-publish`.
+
+The release job attaches the OCI bundle. Weekly scans verify and scan the most recent
+published archive separately from the fresh build. The independence test rehearses
+a transfer locally. Verify the signed bundle on another host before recording a
+second-host pass.
 
 ## Add a route
 
