@@ -576,7 +576,7 @@ dependencies = [
 
 [[package]]
 name = "axa"
-version = "0.31.1"
+version = "0.32.0"
 dependencies = [
  "async-trait",
  "axa-accepts-version-negotiation",
@@ -763,7 +763,7 @@ dependencies = [
 
 [[package]]
 name = "axa-mssql"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "deadpool",
  "mssql",
@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "axa-mysql-job-queue"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "croner",
  "jiff 1.1.1",
@@ -903,7 +903,7 @@ dependencies = [
 
 [[package]]
 name = "axa-postgres-job-queue"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "croner",
  "jiff 1.1.1",
@@ -1014,7 +1014,7 @@ dependencies = [
 
 [[package]]
 name = "axa-sqlite-job-queue"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "croner",
  "jiff 1.1.1",
@@ -1073,7 +1073,7 @@ dependencies = [
 
 [[package]]
 name = "axa-test"
-version = "0.22.1"
+version = "0.23.0"
 dependencies = [
  "authentication-verifier",
  "axa",

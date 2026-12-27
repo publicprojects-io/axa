@@ -29,6 +29,7 @@ Read these rather than guessing at an API:
 | Everything Axa provides, with examples | [README](https://github.com/publicprojects-io/axa/blob/main/README.md) |
 | Exact behaviour, and the test proving it | [Specification](https://github.com/publicprojects-io/axa/blob/main/spec/index.md) |
 | What changed between versions | [Changelog](https://github.com/publicprojects-io/axa/blob/main/CHANGELOG.md) |
+| SQL Server and service changes for 0.32 | [Upgrading to 0.32](../../help/upgrading-to-0.32/index.md) |
 | Queue and outbox migration for 0.31 | [Upgrading to 0.31](../../help/upgrading-to-0.31/index.md) |
 | Upgrading to 0.30 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.30/index.md) |
 | Upgrading to 0.29 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.29/index.md) |
@@ -42,7 +43,7 @@ Read these rather than guessing at an API:
 
 ```toml
 [dependencies]
-axa = { version = "0.31", features = ["postgres-sqlx", "queue"] }
+axa = { version = "0.32", features = ["postgres-sqlx", "queue"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 

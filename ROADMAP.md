@@ -5,11 +5,15 @@ This document outlines the planned development path for axa. See
 
 ---
 
-## Current Version: 0.31.1
+## Current Version: 0.32.0
 
 ---
 
 ## Recently Completed
+
+### Version 0.32.0
+- SQL Server driver 5, concurrent worker shutdown and queue supervision
+- Release verification, template preflight and reproducible container checks
 
 ### Version 0.31.1
 - Rootless Podman `FROM scratch` containerization, `bin/check-containers` policy checks

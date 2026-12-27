@@ -5,6 +5,21 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.32.0] - 2026-12-27
+
+This release covers `axa` 0.32.0, `axa-test` 0.23.0, `axa-mssql` 0.3.0,
+`axa-postgres-job-queue` 0.8.2, `axa-mysql-job-queue` 0.6.5 and
+`axa-sqlite-job-queue` 0.4.3.
+
+### Changed
+
+- SQL Server now uses `mssql` 5. Its public numeric conversions and connection
+  string validation changed. See [Upgrading to 0.32](help/upgrading-to-0.32/index.md).
+- Updated the lockfile, including Arrow 60.3, axum_session 0.23.3 and both
+  curve25519-dalek patch lines. CI uses install-action 2.91.10, MySQL 26.7,
+  RustFS 1.1.0 and SQL Server 2025. Compose gives each new database major its
+  own volume.
+
 ### Fixed
 
 - Readiness rechecks shutdown after asynchronous checks. The health CLI reads a

@@ -1,6 +1,6 @@
 # Axa documentation
 
-Where to find things, in the order most people need them. This matches Axa 0.31.1.
+Where to find things, in the order most people need them. This matches Axa 0.32.0.
 
 ## Try it
 
@@ -53,6 +53,7 @@ Each minor version that breaks has a guide, and its first lines say whether a se
 upgrades by changing the version alone. The [changelog](../CHANGELOG.md) has every
 release.
 
+- [Upgrading to 0.32](../help/upgrading-to-0.32/index.md)
 - [Upgrading to 0.31](../help/upgrading-to-0.31/index.md)
 - [Upgrading to 0.30](../help/upgrading-to-0.30/index.md)
 - [Upgrading to 0.29](../help/upgrading-to-0.29/index.md)

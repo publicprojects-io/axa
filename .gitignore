@@ -16,3 +16,4 @@ target/
 /docs/coverage/html
 /docs/coverage/lcov.info
 *.profraw
+/templates/service-template/tests/__pycache__/

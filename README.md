@@ -17,7 +17,7 @@ Add it from crates.io:
 
 ```toml
 [dependencies]
-axa = "0.31"
+axa = "0.32"
 ```
 
 ### Always included
@@ -878,6 +878,9 @@ how to move a service across.
 - [axa for Topcoat users](help/axa-for-topcoat-users/index.md)
 
 ## Upgrading Axa
+
+For SQL Server driver 5 and service template changes, read
+[Upgrading to Axa 0.32](help/upgrading-to-0.32/index.md).
 
 Before upgrading the queues and outbox from 0.30, read
 [Upgrading to Axa 0.31](help/upgrading-to-0.31/index.md).
