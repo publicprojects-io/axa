@@ -26,8 +26,8 @@
 #
 # `bin/publish --local [--allow-publish-age] RELEASE` is the fallback, for a crate that has
 # no trusted publishing set up on crates.io yet (bin/trusted-publishing sets it up): the
-# same checks as --tag, then the publishing of step 3 from this machine with its own
-# crates.io login, then the signed tag. The tag still starts publish.yml, which finds
+# checkout must equal RELEASE and have a successful main CI run. Sign and verify
+# before publishing with this machine's crates.io login, then push the signed tag. The tag still starts publish.yml, which finds
 # every crate published and skips them.
 #
 # The publish age. `axa` depends on subcrates published minutes before it, `axa-test`
@@ -47,7 +47,7 @@
 #   --list                print the order and the tag, and publish nothing
 #   --tag                 sign and push the tag for RELEASE; publish.yml publishes
 #   --ci                  publish the checked-out tag; only in publish.yml
-#   --local               publish from this machine, then sign and push the tag
+#   --local               verify CI, sign, publish locally, then push the tag
 #   --allow-publish-age   with --local: let a crate take a sibling under the minimum age
 #   RELEASE               the full commit id that CI passed on
 set -eu
@@ -80,7 +80,8 @@ fi
 # Every directory under crates/ is a crate of that name. axa-test goes last.
 subcrates=$(find crates -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | grep -v -x -e axa-problem -e axa-test | sort)
 order="axa-problem $subcrates"
-version=$(cargo pkgid -p axa | sed 's/.*[#@]//')
+package=$(cargo pkgid -p axa)
+version=$(echo "$package" | sed 's/.*[#@]//')
 tag="v$version"
 signers="$ROOT/.github/allowed_signers"
 
@@ -107,30 +108,53 @@ check_main() {
     echo "$usage" >&2
     exit 2
   fi
-  release=$(git rev-parse --verify "$release^{commit}")
+  commit=$(git rev-parse --verify "$release^{commit}")
+  if [ "$mode" = local ] && [ "$release" != "$commit" ]; then
+    echo "pass the full commit id that CI passed on" >&2
+    exit 1
+  fi
+  release=$commit
   git fetch -q origin main
   if [ "$(git rev-parse --abbrev-ref HEAD)" != main ] || [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
     echo "check out main at origin/main first: git checkout main && git pull --ff-only" >&2
+    exit 1
+  fi
+  if [ "$mode" = local ] && [ "$(git rev-parse HEAD)" != "$release" ]; then
+    echo "local publishing requires HEAD to equal $release" >&2
     exit 1
   fi
   if ! git merge-base --is-ancestor "$release" HEAD; then
     echo "main does not contain the release commit $release: merge the release first" >&2
     exit 1
   fi
-  if [ -n "$(git status --porcelain)" ]; then
+  changes=$(git status --porcelain)
+  if [ -n "$changes" ]; then
     echo "the working tree is not clean" >&2
     exit 1
   fi
-  if git rev-parse -q --verify "refs/tags/$tag" >/dev/null && [ "$(git rev-parse "$tag^{commit}")" != "$release" ]; then
+  if git rev-parse -q --verify "refs/tags/$tag" >/dev/null && [ "$(git rev-parse "refs/tags/$tag^{commit}")" != "$release" ]; then
     echo "$tag already names another commit: is the version in Cargo.toml the new one?" >&2
     exit 1
   fi
 }
 
-sign_and_push_tag() {
+check_local_ci() {
+  passed=$(gh run list --repo publicprojects-io/axa --workflow ci.yml --commit "$release" \
+    --branch main --event push --limit 1 --json headSha,conclusion \
+    --jq '.[0] | select(.conclusion == "success") | .headSha')
+  if [ "$passed" != "$release" ]; then
+    echo "no successful main CI run for $release" >&2
+    exit 1
+  fi
+}
+
+sign_tag() {
   git rev-parse -q --verify "refs/tags/$tag" >/dev/null || git tag -s "$tag" -m "axa $version" "$release"
   verify_tag
-  git push origin "$tag"
+  if [ "$(git rev-parse "refs/tags/$tag^{commit}")" != "$release" ]; then
+    echo "$tag does not name $release" >&2
+    exit 1
+  fi
 }
 
 publish_all() {
@@ -184,7 +208,8 @@ publish_all() {
 case "$mode" in
   tag)
     check_main
-    sign_and_push_tag
+    sign_tag
+    git push origin "refs/tags/$tag"
     echo "== pushed $tag: approve the publish workflow's run in the release environment"
     ;;
   ci)
@@ -201,7 +226,7 @@ case "$mode" in
       exit 1
     fi
     verify_tag
-    if [ "$(git rev-parse HEAD)" != "$(git rev-parse "$tag^{commit}")" ]; then
+    if [ "$(git rev-parse HEAD)" != "$(git rev-parse "refs/tags/$tag^{commit}")" ]; then
       echo "the checkout is not the commit $tag names" >&2
       exit 1
     fi
@@ -210,11 +235,13 @@ case "$mode" in
     ;;
   local)
     check_main
+    check_local_ci
+    sign_tag
     if [ "$allow_age" = 1 ]; then
       export CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow
     fi
     publish_all
-    sign_and_push_tag
+    git push origin "refs/tags/$tag"
     echo "== done: axa $version is published and tagged $tag. Check each crate on crates.io."
     ;;
 esac

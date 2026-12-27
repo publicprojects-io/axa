@@ -47,6 +47,8 @@ jobs:
         run: cargo test --locked --all-targets
       - name: Documentation
         run: cargo doc --locked --no-deps --all-features
+      - name: Container scan regression tests
+        run: python3 tests/test_container_scan.py
       - name: Container script syntax
         run: sh -n bin/container-build bin/container-test bin/container-scan bin/container-sign bin/container-verify bin/container-publish bin/container-cache bin/container-test-independence deploy/base/*.sh
 

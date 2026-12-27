@@ -436,6 +436,76 @@ async fn a_hung_job_cannot_hold_shutdown_past_its_limit() -> TestResult {
 
 #[tokio::test]
 #[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_hung_job_stops_while_http_is_still_draining() -> TestResult {
+    let _table = TABLE.lock().await;
+    let mut queue = queue().await?;
+    queue.register(HangWorker);
+    let queue = Arc::new(queue);
+    queue.enqueue("HangWorker", serde_json::json!(null)).await?;
+    let config = axa::config::Server {
+        shutdown_timeout_seconds: 1,
+        shutdown_drain_seconds: 3,
+        ..local_server()
+    };
+    let stop = async {
+        while HUNG.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let run = axa::server::run_until(Some(axum::Router::new()), Some(queue), &config, stop);
+    tokio::pin!(run);
+    let observe = async {
+        while HUNG.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        HUNG.load(Ordering::SeqCst)
+    };
+    let during_drain = tokio::select! {
+        result = &mut run => return Err(format!("HTTP ended before the drain: {result:?}").into()),
+        count = tokio::time::timeout(Duration::from_secs(10), observe) => count?,
+    };
+    tokio::time::timeout(Duration::from_secs(5), run).await??;
+    assert_eq!(during_drain, 0, "job exceeded its limit during HTTP drain");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn zero_job_timeout_allows_completion_after_http_drains() -> TestResult {
+    let _table = TABLE.lock().await;
+    let mut queue = queue().await?;
+    queue.register(SlowWorker);
+    let queue = Arc::new(queue);
+    let id = queue
+        .enqueue("SlowWorker", serde_json::json!(1800_i32))
+        .await?;
+    let config = axa::config::Server {
+        shutdown_drain_seconds: 1,
+        ..local_server()
+    };
+    let stop = {
+        let queue = queue.clone();
+        let id = id.clone();
+        async move {
+            while !matches!(status_of(&queue, &id).await, Ok((status, _)) if status == "running") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
+    let run = axa::server::run_until(
+        Some(axum::Router::new()),
+        Some(queue.clone()),
+        &config,
+        stop,
+    );
+    tokio::time::timeout(Duration::from_secs(10), run).await??;
+    assert_eq!(status_of(&queue, &id).await?.0, "completed");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
 async fn jobs_held_back_for_migrations_are_never_claimed_and_shutdown_still_ends() -> TestResult {
     let _table = TABLE.lock().await;
     let mut queue = queue_with(QueueOptions {

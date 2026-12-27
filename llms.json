@@ -364,7 +364,7 @@
     },
     {
       "name": "server",
-      "purpose": "Serving, connection limits, and graceful shutdown"
+      "purpose": "Serving, connection limits, and graceful shutdown of HTTP requests and jobs"
     },
     {
       "name": "store",

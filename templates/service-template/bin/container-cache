@@ -4,6 +4,7 @@
 #   - GPG-verified Fedora 43 RPMs for the target architecture
 #   - SHA-256-verified Rust 1.101.0, musl std, and cargo-auditable v0.7.8 archives
 #   - vendored Rust crates from Cargo.lock
+#   - validated CISA KEV catalog for offline scans
 #
 # Usage: bin/container-cache [--platform linux/arm64|linux/amd64] [--local-axa]
 set -eu
@@ -53,6 +54,8 @@ case "$platform" in
 esac
 
 mkdir -p "$CACHE_DIR/rpms/$oci_arch" "$CACHE_DIR/tools" "$CACHE_DIR/vendor"
+
+python3 "$SCRIPT_DIR/container-kev" >/dev/null
 
 echo "==> pulling pinned builder image ($platform)"
 podman pull --platform "$platform" "$BUILDER_IMAGE"

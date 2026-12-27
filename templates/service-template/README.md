@@ -52,7 +52,9 @@ service-template/
 
 From Axa, with no code of its own:
 
-- **Shared CLI** (`start`, `db`, `task`, `check`, `health --ready`).
+- **Shared CLI** (`start`, `db`, `task`, `check`, `health --ready`). Use plain `start`
+  for HTTP. The template has no job queue and refuses `--worker`, `--all` and
+  `--server-and-worker` before listening.
 - **Health probes** at `/_health/live`, `/_health/ready`, and `/_health/startup`.
   Readiness fails as soon as shutdown begins.
 - **The standard middleware**: request ids, security headers, CORS, a cross-site write
@@ -72,6 +74,15 @@ bin/container-test               # read-only, 65532:65532, cap-drop ALL, secrets
 bin/container-scan target/containers/*.oci.tar
 bin/container-test-independence  # runs all 4 independence checks including offline rebuild
 ```
+
+Online scans and `bin/container-cache` fetch the CISA Known Exploited Vulnerabilities
+catalog and save a validated copy in `.container-cache/kev.json`. For an offline scan,
+run `bin/container-scan --offline` with the archives and a populated Trivy cache.
+Set `SCAN_KEV_FILE` to use a local CISA JSON catalog in either mode. Check the
+reported release date before relying on a saved copy. A missing or invalid catalog
+stops the scan. A listed CVE blocks release at any severity unless its entry in
+`container-vuln-exceptions.json` has an id, reason, owner, mitigation and current
+expiry date (YYYY-MM-DD, UTC).
 
 To publish to a replaceable OCI registry such as self-hosted [zot](deploy/zot/README.md),
 sign `RELEASE-MANIFEST.json` with `CONTAINER_SIGNING_KEY=... bin/container-sign`, verify

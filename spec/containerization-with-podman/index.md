@@ -65,6 +65,11 @@ available locally and in continuous integration (CI).
 - Block releases with fixable high or critical findings or known exploited
   vulnerabilities. Review remaining high and critical findings. Record the
   reason, owner, mitigation, and expiry for any exception.
+- Online scans and cache preparation fetch and validate the dated CISA KEV catalog.
+  Offline scans use the validated cache. Both modes accept a local `SCAN_KEV_FILE`.
+  A missing, malformed, empty or inconsistent catalog or an incomplete or expired
+  exception fails the scan. The template's `tests/test_container_scan.py` covers
+  both modes with a listed medium finding.
 - Generate a software bill of materials (SBOM) and build provenance for
   each release. Sign the image digest with independently controlled keys.
   Verify the digest, signer, and provenance before deployment.

@@ -28,6 +28,12 @@ tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/axa-trivy.XXXXXX")
 cleanup() { rm -rf "$tmp_dir"; }
 trap cleanup EXIT INT TERM
 
+if [ "$offline" -eq 1 ]; then
+  python3 "$SCRIPT_DIR/container-kev" --offline >"$tmp_dir/kev"
+else
+  python3 "$SCRIPT_DIR/container-kev" >"$tmp_dir/kev"
+fi
+
 for archive in "$@"; do
   [ -f "$archive" ] || { echo "archive not found: $archive" >&2; exit 1; }
   abs_archive=$(CDPATH='' cd -- "$(dirname -- "$archive")" && pwd -P)/$(basename -- "$archive")
@@ -79,29 +85,33 @@ for archive in "$@"; do
   fi
   rm -rf "$oci_dir"
 
-  python3 - "$report" "$EXC_FILE" "$abs_archive" "${SCAN_KEV_FILE:-}" <<'PY'
+  python3 - "$report" "$EXC_FILE" "$abs_archive" "$tmp_dir/kev" <<'PY'
 import datetime, json, os, sys
 
 report_path, exc_path, archive_name, kev_path = sys.argv[1:5]
 with open(report_path, encoding="utf-8") as fh:
     report = json.load(fh)
 
-today = datetime.date.today()
-exceptions = {}
-if os.path.isfile(exc_path):
-    with open(exc_path, encoding="utf-8") as fh:
-        for item in json.load(fh).get("exceptions", []):
-            exp = datetime.date.fromisoformat(item["expiry"])
-            if exp >= today:
-                exceptions[item["id"]] = item
+with open(kev_path, encoding="utf-8") as fh:
+    kev_ids = set(fh.read().splitlines())
 
-kev_ids = set()
-if kev_path and os.path.isfile(kev_path):
-    with open(kev_path, encoding="utf-8") as fh:
-        for entry in json.load(fh).get("vulnerabilities", []):
-            cve = entry.get("cveID")
-            if cve:
-                kev_ids.add(cve)
+today = datetime.datetime.now(datetime.timezone.utc).date()
+exceptions = set()
+try:
+    with open(exc_path, encoding="utf-8") as fh:
+        items = json.load(fh)["exceptions"]
+    if not isinstance(items, list):
+        raise ValueError("expected a list")
+    for item in items:
+        for field in ("id", "reason", "owner", "mitigation", "expiry"):
+            if not isinstance(item, dict) or not isinstance(item.get(field), str) or not item[field].strip():
+                raise ValueError(f"missing {field}")
+        expiry = datetime.date.fromisoformat(item["expiry"])
+        if expiry.isoformat() != item["expiry"] or expiry < today:
+            raise ValueError(f"invalid or expired entry for {item['id']}")
+        exceptions.add(item["id"])
+except (OSError, ValueError, KeyError, TypeError) as error:
+    sys.exit(f"invalid vulnerability exceptions in {exc_path}: {error}")
 
 rust_pkgs = 0
 blocking = []

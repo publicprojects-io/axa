@@ -141,7 +141,7 @@
 - [prelude](src/prelude.rs): Common imports
 - [queue](src/queue.rs): The Postgres job queue, over `axa-postgres-job-queue` (feature `queue`)
 - [routes](src/routes.rs): Route tables that become an ordinary `Router`
-- [server](src/server.rs): Serving, connection limits, and graceful shutdown
+- [server](src/server.rs): Serving, connection limits, and graceful shutdown of HTTP requests and jobs
 - [store](src/store.rs): Shared in-process store
 - [task](src/task.rs): Command-line tasks
 - [tls](src/tls.rs): The one rustls crypto provider, aws-lc-rs, installed before a connection

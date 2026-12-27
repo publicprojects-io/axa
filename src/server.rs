@@ -864,6 +864,7 @@ pub async fn run_after(
     };
     tracing::info!("modes: {modes}");
     let (stop_jobs, stopped) = watch::channel(false);
+    let mut stopping = stopped.clone();
     let jobs = queue.map(|queue| {
         let mut waiting = stopped.clone();
         tokio::spawn(async move {
@@ -877,41 +878,54 @@ pub async fn run_after(
             }
         })
     });
-    // Requests and jobs hear at once, and share one time limit, so that no job
-    // is claimed during the wait and the whole of shutdown stays under it.
-    let stop_jobs = Arc::new(stop_jobs);
+    // Both the signal and a bind failure stop the queue. Record the first
+    // instant so the HTTP drain cannot extend the job deadline.
     let told = Arc::new(OnceLock::new());
+    let stop_jobs = {
+        let told = told.clone();
+        move || {
+            told.get_or_init(Instant::now);
+            stop_jobs.send_replace(true);
+        }
+    };
     let stop = {
-        let (stop_jobs, told) = (stop_jobs.clone(), told.clone());
+        let stop_jobs = stop_jobs.clone();
         async move {
             stop.await;
-            told.get_or_init(Instant::now);
-            let _ = stop_jobs.send(true);
+            stop_jobs();
         }
     };
-    let served = if let Some(router) = router {
-        bind_and_serve(router, config, stop).await
-    } else {
-        stop.await;
-        Ok(())
+    let serve = async {
+        let result = if let Some(router) = router {
+            bind_and_serve(router, config, stop).await
+        } else {
+            stop.await;
+            Ok(())
+        };
+        stop_jobs();
+        result
     };
-    // A server that could not start was never told to stop.
-    let told = *told.get_or_init(Instant::now);
-    let _ = stop_jobs.send(true);
-    if let Some(mut jobs) = jobs {
+    let Some(jobs) = jobs else {
+        return serve.await;
+    };
+    let mut jobs = AbortOnDrop(jobs);
+    let finish_jobs = async {
+        let _ = stopping.wait_for(|stop| *stop).await;
         tokio::select! {
-            finished = &mut jobs => {
-                finished.map_err(|error| Error::string(&format!("job loops failed: {error}")))?;
+            finished = &mut jobs.0 => {
+                finished.map_err(|error| Error::string(&format!("job loops failed: {error}")))
             }
-            // Stopped, not left running detached: dropping the handle alone would not.
             // A job cut off is recovered as lost by the next worker.
-            () = grace(config, told) => {
+            () = grace(config, *told.get_or_init(Instant::now)) => {
                 tracing::warn!("jobs were still running at the shutdown time limit");
-                jobs.abort();
-                let _ = jobs.await;
+                jobs.0.abort();
+                let _ = (&mut jobs.0).await;
+                Ok(())
             }
         }
-    }
+    };
+    let (served, finished) = tokio::join!(serve, finish_jobs);
+    finished?;
     served
 }
 

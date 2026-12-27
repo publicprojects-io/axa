@@ -5,6 +5,15 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A running job's shutdown timeout now starts at the stop signal even when HTTP drains.
+- The service template refuses worker modes before binding when no queue is configured.
+- Container scans require a valid CISA KEV catalog online and offline and reject
+  incomplete or expired exceptions.
+- Local publishing checks the exact main commit and CI result and verifies a signed
+  tag before publishing. The tag is pushed after all crates succeed.
+
 ## [0.31.1] - 2026-12-26
 
 This release covers `axa` 0.31.1 and `axa-test` 0.22.1. Every other crate keeps its

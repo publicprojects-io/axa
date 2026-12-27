@@ -371,7 +371,9 @@ stops reading a response is dropped after `SEND_STALL_TIMEOUT_SECONDS`, 60 by de
   A worker without `perform_for` refuses a job with a tenant. On the engines directly,
   `NewJob::tenant(id)` and `Queue::handle_with_tenant`.
 - **Nothing runs jobs by itself.** A service needs `start --all` or a separate
-  `start --worker`. Call `queue::warn_if_unserved` (or `queue::warn_if_unserved_for` when
+  `start --worker`. The stock template refuses both modes and the `--server-and-worker`
+  alias until you wire in a queue. A running job's shutdown timeout starts at the stop
+  signal, even while HTTP drains. Call `queue::warn_if_unserved` (or `queue::warn_if_unserved_for` when
   `AppContext<D>` names its own pool type) at boot so a forgotten worker shows up.
 - A job gets one attempt by default, because a retry repeats its work. Raise
   `max_attempts` only for jobs written to be repeated. Retries back off with jitter. A job

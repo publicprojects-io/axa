@@ -68,6 +68,10 @@ jobs:
 
       - name: Container policy
         run: python3 bin/check-containers --selftest && python3 bin/check-containers
+      - name: Release and container scan regression tests
+        run: |
+          python3 bin/test-publish
+          python3 templates/service-template/tests/test_container_scan.py
 
       # RCA-ENF-5. Production code only: tests and examples
       # may use plain operators (RCA-SCOPE-4). The path is given, as `rg` reads stdin without one. The

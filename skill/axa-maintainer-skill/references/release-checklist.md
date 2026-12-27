@@ -60,8 +60,10 @@ the commit CI passed on: it signs the tag and pushes it, which starts
 the signature, the commit, and CI, and publishes with a crates.io token from trusted
 publishing. A crate added since the last release needs `bin/trusted-publishing` first,
 with a crates.io token that has the trusted-publishing scope. If the workflow cannot
-publish, `bin/publish --local [--allow-publish-age] <commit>` publishes from the owner's
-machine and then signs and pushes the tag. The rest of this section is what it does and
+publish, `bin/publish --local [--allow-publish-age] <commit>` requires the full commit
+id at clean, current main. It checks the latest main push run for that commit with
+`gh`, signs and verifies the local tag, publishes from the owner's machine and
+pushes the tag. A retry verifies the existing tag again. The rest of this section is what it does and
 why, and how to recover when it stops: a failed run of the workflow can be run again,
 as published crates are skipped.
 

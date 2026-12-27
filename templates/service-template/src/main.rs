@@ -71,6 +71,9 @@ async fn run() -> Result<()> {
 
     let ctx = AppContext::new(environment, (), config);
     match parsed.command {
+        Command::Start { worker: true, .. } | Command::Start { all: true, .. } => Err(
+            axa::Error::Message("this service has no job worker configured".to_string()),
+        ),
         Command::Start { .. } => {
             let server_config = ctx.config.server.clone();
             let router = routes::routes().into_app(ctx)?;
