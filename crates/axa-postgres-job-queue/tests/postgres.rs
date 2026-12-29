@@ -51,7 +51,7 @@ fn quick() -> QueueOptions {
 /// `connect` makes it again.
 async fn fresh(options: QueueOptions) -> Queue {
     let admin = PgPool::connect(&uri()).await.expect("connect");
-    sqlx::query("DROP TABLE IF EXISTS axa_job_acts")
+    sqlx::query("DROP TABLE IF EXISTS axa_job_acts, axa_queue, axa_schedule")
         .execute(&admin)
         .await
         .unwrap();
@@ -1586,6 +1586,10 @@ async fn rejected_changes(setup: &[&'static str], reason: &str) -> Vec<Result<bo
         .execute(queue.pool())
         .await
         .unwrap();
+    sqlx::query("DROP TRIGGER IF EXISTS interfere ON axa_job_acts")
+        .execute(queue.pool())
+        .await
+        .unwrap();
     assert_eq!(state(&queue, first).await, JobState::Cancelled);
     assert_eq!(queue.acts(first).await.unwrap().len(), 1);
     for (id, before) in [
@@ -2000,6 +2004,138 @@ async fn a_stale_job_with_tries_left_is_queued_again_and_one_without_fails() {
     assert_eq!(state(&queue, left).await, JobState::Queued);
     assert_eq!(state(&queue, spent).await, JobState::Failed);
     assert_eq!(queue.requeue_stale().await.unwrap(), 0);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_skipped_stale_recovery_reports_zero_and_recovers_on_a_later_pass() {
+    for setup in [
+        [
+            "CREATE OR REPLACE FUNCTION keep_stale() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RETURN OLD; END $$",
+            "CREATE TRIGGER keep_stale BEFORE UPDATE ON axa_queue
+             FOR EACH ROW WHEN (OLD.status = 'running' AND OLD.name = 'Held')
+             EXECUTE FUNCTION keep_stale()",
+        ],
+        [
+            "CREATE OR REPLACE FUNCTION keep_stale() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RETURN NULL; END $$",
+            "CREATE TRIGGER keep_stale BEFORE UPDATE ON axa_queue
+             FOR EACH ROW WHEN (OLD.status = 'running' AND OLD.name = 'Held')
+             EXECUTE FUNCTION keep_stale()",
+        ],
+        [
+            "CREATE OR REPLACE FUNCTION keep_stale() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 UPDATE axa_queue
+                 SET status = OLD.status, started_at = OLD.started_at, error = OLD.error
+                 WHERE id = OLD.id;
+                 RETURN NULL;
+             END $$",
+            "CREATE TRIGGER keep_stale AFTER UPDATE ON axa_queue
+             FOR EACH ROW WHEN (OLD.status = 'running' AND OLD.name = 'Held' AND NEW.status <> 'running')
+             EXECUTE FUNCTION keep_stale()",
+        ],
+    ] {
+        let queue = fresh(quick()).await;
+        let left = queue
+            .enqueue_job(
+                &NewJob::new("Held", serde_json::Value::Null)
+                    .max_attempts(Some(3_i32))
+                    .safe_to_repeat(),
+            )
+            .await
+            .unwrap();
+        let spent = queue
+            .enqueue_job(
+                &NewJob::new("Held", serde_json::Value::Null)
+                    .max_attempts(Some(1_i32))
+                    .safe_to_repeat(),
+            )
+            .await
+            .unwrap();
+        let review = queue
+            .enqueue_job(&NewJob::new("Held", serde_json::Value::Null).max_attempts(Some(3_i32)))
+            .await
+            .unwrap();
+        let healthy = queue
+            .enqueue_job(
+                &NewJob::new("Free", serde_json::Value::Null)
+                    .max_attempts(Some(3_i32))
+                    .safe_to_repeat(),
+            )
+            .await
+            .unwrap();
+        for id in [left, spent, review, healthy] {
+            abandon(&queue, id, 1).await;
+        }
+        for sql in setup {
+            sqlx::query(sql).execute(queue.pool()).await.unwrap();
+        }
+        assert_eq!(queue.requeue_stale().await.unwrap(), 1);
+        assert_eq!(state(&queue, healthy).await, JobState::Queued);
+        for id in [left, spent, review] {
+            let job = queue.job(id).await.unwrap().unwrap();
+            assert_eq!(job.state, JobState::Running);
+            assert!(job.error.is_none());
+        }
+        assert_eq!(queue.requeue_stale().await.unwrap(), 0);
+        for sql in [
+            "DROP TRIGGER keep_stale ON axa_queue",
+            "DROP FUNCTION keep_stale()",
+        ] {
+            sqlx::query(sql).execute(queue.pool()).await.unwrap();
+        }
+        assert_eq!(queue.requeue_stale().await.unwrap(), 1);
+        let requeued = queue.job(left).await.unwrap().unwrap();
+        assert_eq!(requeued.state, JobState::Queued);
+        assert!(requeued.started_at.is_none());
+        let failed = queue.job(spent).await.unwrap().unwrap();
+        assert_eq!(failed.state, JobState::Failed);
+        assert_eq!(failed.error.as_deref(), Some("abandoned by its worker"));
+        let needs_review = queue.job(review).await.unwrap().unwrap();
+        assert_eq!(needs_review.state, JobState::NeedsReview);
+        assert_eq!(
+            needs_review.error.as_deref(),
+            Some("abandoned by its worker")
+        );
+        assert_eq!(queue.requeue_stale().await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_skipped_schedule_archive_reports_zero_and_archives_on_a_later_pass() {
+    let mut first = fresh(quick()).await;
+    every(&mut first, "retired", Duration::from_hours(1));
+    assert_eq!(first.tick_schedules().await.unwrap(), 1);
+    sqlx::query(
+        "UPDATE axa_schedule SET seen_at = now() - interval '2 hours' WHERE name = 'retired'",
+    )
+    .execute(first.pool())
+    .await
+    .unwrap();
+    let second = replica(quick()).await;
+    for sql in [
+        "CREATE OR REPLACE FUNCTION keep_unarchived() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RETURN OLD; END $$",
+        "CREATE TRIGGER keep_unarchived BEFORE UPDATE ON axa_schedule
+         FOR EACH ROW WHEN (NEW.archived_at IS NOT NULL)
+         EXECUTE FUNCTION keep_unarchived()",
+    ] {
+        sqlx::query(sql).execute(second.pool()).await.unwrap();
+    }
+    assert_eq!(second.archive_schedules().await.unwrap(), 0);
+    assert!(second.schedules().await.unwrap()[0].archived_at.is_none());
+    for sql in [
+        "DROP TRIGGER keep_unarchived ON axa_schedule",
+        "DROP FUNCTION keep_unarchived()",
+    ] {
+        sqlx::query(sql).execute(second.pool()).await.unwrap();
+    }
+    assert_eq!(second.archive_schedules().await.unwrap(), 1);
+    assert!(second.schedules().await.unwrap()[0].archived_at.is_some());
+    assert_eq!(second.archive_schedules().await.unwrap(), 0);
 }
 
 #[tokio::test]

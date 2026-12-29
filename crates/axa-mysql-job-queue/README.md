@@ -12,7 +12,10 @@ A handler starts only after its job enters `running`. The worker checks
 that the same attempt stored each heartbeat time. It retries a skipped
 heartbeat and stops the handler before stale recovery if it cannot confirm
 a renewal. It retries a skipped result or review write without calling
-the handler again.
+the handler again. Stale recovery and schedule archiving read back each
+transition after triggers run, rolling back an unapplied write so the row
+stays eligible for a later pass and counting only confirmed transitions
+under either row-count setting.
 
 Each scheduled job commits together with its schedule's next due time or
 end. If the database skips that update, the job rolls back and the schedule

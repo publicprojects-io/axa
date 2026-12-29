@@ -453,7 +453,9 @@ stops reading a response is dropped after `SEND_STALL_TIMEOUT_SECONDS`, 60 by de
   Return `true` from `BackgroundWorker::safe_to_repeat`, or call
   `NewJob::safe_to_repeat`, only for work that may be done again, even while the lost
   run still goes on. Such a job is queued again while it has attempts left.
-  `max_attempts` alone does not rerun a lost job.
+  `max_attempts` alone does not rerun a lost job. Stale recovery and schedule
+  archiving verify each stored transition after triggers run and roll back
+  unapplied writes so a later pass can retry them.
 - A job in **`needs_review`** was lost, or lost its claim and was stopped, so it may have
   run in part or twice. Nothing retries it: check what it did, then call `queue::retry`,
   which is kept as `released`. Watch `counts().needs_review`.

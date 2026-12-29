@@ -682,7 +682,9 @@ when to come back, from a receiver's `Retry-After`, fails with
 lost with its worker may have done its work, so it waits for a person, in
 `needs_review`. A worker whose work is safe to repeat says so with
 `BackgroundWorker::safe_to_repeat`, and its lost jobs are queued again while they have
-attempts left, then fail, so a crash cannot loop forever. Finished rows are deleted after `retention_days`.
+attempts left, then fail, so a crash cannot loop forever. Stale recovery and schedule
+archiving read back each transition after triggers run, rolling back an unapplied write
+so the row stays eligible for a later pass and reporting only confirmed transitions. Finished rows are deleted after `retention_days`.
 
 `queue::enqueue_on` queues a job on the caller's sqlx transaction, so the job and
 the record it is about commit together. For an atomic batch, use

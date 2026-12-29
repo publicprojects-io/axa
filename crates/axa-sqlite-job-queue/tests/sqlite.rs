@@ -1904,6 +1904,119 @@ async fn a_stale_job_with_tries_left_is_queued_again_and_one_without_fails() {
 }
 
 #[tokio::test]
+async fn a_skipped_stale_recovery_reports_zero_and_recovers_on_a_later_pass() {
+    for trigger in [
+        "CREATE TRIGGER keep_stale BEFORE UPDATE ON axa_queue
+             WHEN OLD.status = 'running' AND OLD.name = 'Held'
+             BEGIN SELECT RAISE(IGNORE); END",
+        "CREATE TRIGGER keep_stale AFTER UPDATE ON axa_queue
+             WHEN OLD.status = 'running' AND OLD.name = 'Held'
+             BEGIN
+                 UPDATE axa_queue
+                 SET status = OLD.status, started_at = OLD.started_at, error = OLD.error
+                 WHERE id = OLD.id;
+             END",
+    ] {
+        let queue = fresh(quick()).await;
+        let left = queue
+            .enqueue_job(
+                &NewJob::new("Held", serde_json::Value::Null)
+                    .max_attempts(Some(3_i32))
+                    .safe_to_repeat(),
+            )
+            .await
+            .unwrap();
+        let spent = queue
+            .enqueue_job(
+                &NewJob::new("Held", serde_json::Value::Null)
+                    .max_attempts(Some(1_i32))
+                    .safe_to_repeat(),
+            )
+            .await
+            .unwrap();
+        let review = queue
+            .enqueue_job(&NewJob::new("Held", serde_json::Value::Null).max_attempts(Some(3_i32)))
+            .await
+            .unwrap();
+        let healthy = queue
+            .enqueue_job(
+                &NewJob::new("Free", serde_json::Value::Null)
+                    .max_attempts(Some(3_i32))
+                    .safe_to_repeat(),
+            )
+            .await
+            .unwrap();
+        for id in [left, spent, review, healthy] {
+            abandon(&queue, id, 1).await;
+        }
+        sqlx::query(trigger).execute(queue.pool()).await.unwrap();
+        // Only the unblocked job is requeued; the held jobs stay running.
+        assert_eq!(queue.requeue_stale().await.unwrap(), 1);
+        assert_eq!(state(&queue, healthy).await, JobState::Queued);
+        for id in [left, spent, review] {
+            let job = queue.job(id).await.unwrap().unwrap();
+            assert_eq!(job.state, JobState::Running);
+            assert!(job.error.is_none());
+        }
+        // A second pass with only held jobs reports zero to match stored state.
+        assert_eq!(queue.requeue_stale().await.unwrap(), 0);
+        sqlx::query("DROP TRIGGER keep_stale")
+            .execute(queue.pool())
+            .await
+            .unwrap();
+        // Savepoint rollback preserved the stale timestamps, so one later pass recovers all three.
+        assert_eq!(queue.requeue_stale().await.unwrap(), 1);
+        let requeued = queue.job(left).await.unwrap().unwrap();
+        assert_eq!(requeued.state, JobState::Queued);
+        assert!(requeued.started_at.is_none());
+        let failed = queue.job(spent).await.unwrap().unwrap();
+        assert_eq!(failed.state, JobState::Failed);
+        assert_eq!(failed.error.as_deref(), Some("abandoned by its worker"));
+        let needs_review = queue.job(review).await.unwrap().unwrap();
+        assert_eq!(needs_review.state, JobState::NeedsReview);
+        assert_eq!(
+            needs_review.error.as_deref(),
+            Some("abandoned by its worker")
+        );
+        assert_eq!(queue.requeue_stale().await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_skipped_schedule_archive_reports_zero_and_archives_on_a_later_pass() {
+    let mut first = fresh(quick()).await;
+    every(&mut first, "retired", Duration::from_hours(1));
+    assert_eq!(first.tick_schedules().await.unwrap(), 1);
+    sqlx::query(
+        "UPDATE axa_schedule
+         SET seen_at = CAST(unixepoch('subsec') * 1000000 AS INTEGER) - 7200000000
+         WHERE name = 'retired'",
+    )
+    .execute(first.pool())
+    .await
+    .unwrap();
+    let second = replica(quick()).await;
+    sqlx::query(
+        "CREATE TRIGGER keep_unarchived AFTER UPDATE ON axa_schedule
+         WHEN NEW.archived_at IS NOT NULL BEGIN
+             UPDATE axa_schedule SET archived_at = NULL WHERE name = OLD.name;
+         END",
+    )
+    .execute(second.pool())
+    .await
+    .unwrap();
+    assert_eq!(second.archive_schedules().await.unwrap(), 0);
+    assert!(second.schedules().await.unwrap()[0].archived_at.is_none());
+    sqlx::query("DROP TRIGGER keep_unarchived")
+        .execute(second.pool())
+        .await
+        .unwrap();
+    assert_eq!(second.archive_schedules().await.unwrap(), 1);
+    assert!(second.schedules().await.unwrap()[0].archived_at.is_some());
+    assert_eq!(second.archive_schedules().await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn a_queue_starting_recovers_a_job_a_dead_worker_left() {
     let mut queue = fresh(quick()).await;
     let gauge = Gauge::default();
@@ -3119,13 +3232,22 @@ async fn an_ignored_result_is_retried_without_running_the_handler_again() {
             .execute(queue.pool())
             .await
             .unwrap();
-        sqlx::query(
+        sqlx::query(if expected == JobState::Failed {
+            "CREATE TRIGGER skip_result AFTER UPDATE ON axa_queue
+                     WHEN NEW.status = 'failed' BEGIN
+                         INSERT INTO skipped_results VALUES (1);
+                         UPDATE axa_queue SET status = OLD.status, error = OLD.error,
+                             started_at = OLD.started_at, updated_at = OLD.updated_at,
+                             run_at = OLD.run_at
+                         WHERE id = OLD.id;
+                     END"
+        } else {
             "CREATE TRIGGER skip_result BEFORE UPDATE ON axa_queue
-                 WHEN NEW.status IN ('completed', 'failed', 'queued', 'needs_review') BEGIN
-                     INSERT INTO skipped_results VALUES (1);
-                     SELECT RAISE(IGNORE);
-                 END",
-        )
+                     WHEN NEW.status IN ('completed', 'failed', 'queued', 'needs_review') BEGIN
+                         INSERT INTO skipped_results VALUES (1);
+                         SELECT RAISE(IGNORE);
+                     END"
+        })
         .execute(queue.pool())
         .await
         .unwrap();
@@ -3212,6 +3334,27 @@ async fn a_claim_that_did_not_start_never_runs_the_handler() {
         .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(!result.unwrap());
+    assert_eq!(state(&queue, id).await, JobState::Queued);
+    // An AFTER UPDATE trigger reverting the claim still returns a row from
+    // RETURNING, so claim must verify the stored state and refuse to run it.
+    sqlx::query(
+        "CREATE TRIGGER revert_claim AFTER UPDATE ON axa_queue
+             WHEN NEW.status = 'running' BEGIN
+                 UPDATE axa_queue SET status = OLD.status, attempts = OLD.attempts,
+                     started_at = OLD.started_at, updated_at = OLD.updated_at
+                 WHERE id = OLD.id;
+             END",
+    )
+    .execute(queue.pool())
+    .await
+    .unwrap();
+    let reverted = queue.run_one().await;
+    sqlx::query("DROP TRIGGER revert_claim")
+        .execute(queue.pool())
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(reverted.is_err(), "{reverted:?}");
     assert_eq!(state(&queue, id).await, JobState::Queued);
     assert_one_run(&queue).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);

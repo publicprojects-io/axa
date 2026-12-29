@@ -536,7 +536,7 @@ const UNIQUE_FIND: &str = "SELECT id FROM axa_queue
     WHERE name = ? AND unique_slot = CONCAT(COALESCE(?, ''), ' ', ?) FOR SHARE";
 /// The ready job with the highest priority, oldest first, among `names`, which
 /// [`placeholders`] fills in.
-const CLAIM_PICK: &str = "SELECT id FROM axa_queue
+const CLAIM_PICK: &str = "SELECT id, attempts FROM axa_queue
     WHERE status = 'queued' AND run_at <= UTC_TIMESTAMP(6) AND name IN ({names})
     ORDER BY priority DESC, run_at
     LIMIT 1
@@ -547,7 +547,7 @@ const CLAIM_MARK: &str = "UPDATE axa_queue
     WHERE id = ?";
 const CLAIMED: &str =
     "SELECT id, name, args, attempts, max_attempts, timeout_ms, tenant FROM axa_queue
-     WHERE id = ? AND status = 'running'";
+     WHERE id = ? AND status = 'running' AND attempts = ? AND started_at IS NOT NULL";
 /// `attempts` identifies this run of the job, so a run that was given up on
 /// finds no row here and changes nothing.
 const HEARTBEAT: &str = concat!(
@@ -573,20 +573,51 @@ const RETURN: &str = "UPDATE axa_queue
     SET status = 'queued', started_at = NULL, updated_at = UTC_TIMESTAMP(6),
         max_attempts = ?
     WHERE id = ? AND attempts = ? AND status = 'running'";
+/// Stale running jobs, locked for recovery under `READ COMMITTED`.
+const STALE_JOBS: &str = "SELECT id, attempts, max_attempts, safe_to_repeat FROM axa_queue
+    WHERE status = 'running' AND updated_at < UTC_TIMESTAMP(6) - INTERVAL ? MINUTE
+    FOR UPDATE";
 /// A job lost with its worker may have done part of its work, so it waits for a person,
 /// unless it was queued as safe to repeat.
-const REVIEW_STALE: &str = "UPDATE axa_queue
-    SET status = 'needs_review', error = 'abandoned by its worker', updated_at = UTC_TIMESTAMP(6)
-    WHERE status = 'running' AND updated_at < UTC_TIMESTAMP(6) - INTERVAL ? MINUTE
-      AND NOT safe_to_repeat";
-const REQUEUE_STALE: &str = "UPDATE axa_queue
-    SET status = 'queued', started_at = NULL, updated_at = UTC_TIMESTAMP(6)
-    WHERE status = 'running' AND updated_at < UTC_TIMESTAMP(6) - INTERVAL ? MINUTE
-      AND safe_to_repeat AND attempts < COALESCE(max_attempts, ?)";
-const FAIL_STALE: &str = "UPDATE axa_queue
-    SET status = 'failed', error = 'abandoned by its worker', updated_at = UTC_TIMESTAMP(6)
-    WHERE status = 'running' AND updated_at < UTC_TIMESTAMP(6) - INTERVAL ? MINUTE
-      AND safe_to_repeat AND attempts >= COALESCE(max_attempts, ?)";
+const REVIEW_STALE: &str = concat!(
+    "UPDATE axa_queue
+    SET status = 'needs_review', error = 'abandoned by its worker', updated_at = ",
+    from_epoch_micros!(),
+    " WHERE id = ? AND attempts = ? AND status = 'running'"
+);
+const REVIEW_STALE_CHECK: &str = concat!(
+    "SELECT 1 FROM axa_queue
+    WHERE id = ? AND attempts = ? AND status = 'needs_review'
+      AND error = 'abandoned by its worker' AND ",
+    epoch_micros!("updated_at"),
+    " = ?"
+);
+const REQUEUE_STALE: &str = concat!(
+    "UPDATE axa_queue
+    SET status = 'queued', started_at = NULL, updated_at = ",
+    from_epoch_micros!(),
+    " WHERE id = ? AND attempts = ? AND status = 'running'"
+);
+const REQUEUE_STALE_CHECK: &str = concat!(
+    "SELECT 1 FROM axa_queue
+    WHERE id = ? AND attempts = ? AND status = 'queued'
+      AND started_at IS NULL AND ",
+    epoch_micros!("updated_at"),
+    " = ?"
+);
+const FAIL_STALE: &str = concat!(
+    "UPDATE axa_queue
+    SET status = 'failed', error = 'abandoned by its worker', updated_at = ",
+    from_epoch_micros!(),
+    " WHERE id = ? AND attempts = ? AND status = 'running'"
+);
+const FAIL_STALE_CHECK: &str = concat!(
+    "SELECT 1 FROM axa_queue
+    WHERE id = ? AND attempts = ? AND status = 'failed'
+      AND error = 'abandoned by its worker' AND ",
+    epoch_micros!("updated_at"),
+    " = ?"
+);
 const PURGE: &str = "DELETE FROM axa_queue
     WHERE status IN ('completed', 'failed', 'cancelled')
       AND updated_at < UTC_TIMESTAMP(6) - INTERVAL ? DAY";
@@ -707,9 +738,23 @@ const SCHEDULE_EXISTS: &str =
 /// is seen within a minute, so one unseen for `stale_minutes` is in none, and an
 /// old replica in a rolling deploy keeps its schedules until it stops. `{kept}`
 /// leaves out the names this process has.
-const SCHEDULE_ARCHIVE: &str = "UPDATE axa_schedule
-    SET archived_at = UTC_TIMESTAMP(6), updated_at = UTC_TIMESTAMP(6)
-    WHERE archived_at IS NULL AND seen_at < UTC_TIMESTAMP(6) - INTERVAL ? MINUTE{kept}";
+const SCHEDULE_ARCHIVE_CANDIDATES: &str = "SELECT name FROM axa_schedule
+    WHERE archived_at IS NULL AND seen_at < UTC_TIMESTAMP(6) - INTERVAL ? MINUTE{kept}
+    FOR UPDATE";
+const SCHEDULE_ARCHIVE: &str = concat!(
+    "UPDATE axa_schedule SET archived_at = ",
+    from_epoch_micros!(),
+    ", updated_at = ",
+    from_epoch_micros!(),
+    " WHERE name = ? AND archived_at IS NULL"
+);
+const SCHEDULE_ARCHIVE_CHECK: &str = concat!(
+    "SELECT 1 FROM axa_schedule WHERE name = ? AND ",
+    epoch_micros!("archived_at"),
+    " = ? AND ",
+    epoch_micros!("updated_at"),
+    " = ?"
+);
 const SCHEDULES: &str = concat!(
     "SELECT s.name, s.interval_ms, s.cron, ",
     epoch_micros!("s.due_at"),
@@ -2380,29 +2425,69 @@ impl Queue {
     /// Recover jobs abandoned by a worker that died, returning how many were queued
     /// again. A job queued as [`NewJob::safe_to_repeat`] is queued again if it has
     /// attempts left, and fails otherwise. Any other is marked `needs_review`.
+    /// Each transition is read back after triggers finish; an unapplied write rolls
+    /// back to its savepoint so the job stays stale for a later pass.
     ///
     /// # Errors
     ///
     /// Fails on a database error.
     pub async fn requeue_stale(&self) -> Result<u64> {
-        let lost = self
-            .sweep(sqlx::query(REVIEW_STALE).bind(self.options.stale_minutes))
+        let mut transaction = self.begin().await?;
+        let stale: Vec<(Uuid, i32, Option<i32>, bool)> = sqlx::query_as(STALE_JOBS)
+            .bind(self.options.stale_minutes)
+            .fetch_all(&mut *transaction)
             .await?;
+        if stale.is_empty() {
+            transaction.commit().await?;
+            return Ok(0);
+        }
+        let stamp: i64 = sqlx::query_scalar(concat!("SELECT ", epoch_micros!("UTC_TIMESTAMP(6)")))
+            .fetch_one(&mut *transaction)
+            .await?;
+        let mut lost: u64 = 0;
+        let mut requeued: u64 = 0;
+        for (id, attempts, max_attempts, safe_to_repeat) in stale {
+            let limit = max_attempts.unwrap_or(self.options.max_attempts);
+            let (update, check) = if !safe_to_repeat {
+                (REVIEW_STALE, REVIEW_STALE_CHECK)
+            } else if attempts >= limit {
+                (FAIL_STALE, FAIL_STALE_CHECK)
+            } else {
+                (REQUEUE_STALE, REQUEUE_STALE_CHECK)
+            };
+            let mut point = sqlx::Acquire::begin(&mut *transaction).await?;
+            sqlx::query(update)
+                .bind(stamp)
+                .bind(id)
+                .bind(attempts)
+                .execute(&mut *point)
+                .await?;
+            let saved = sqlx::query(check)
+                .bind(id)
+                .bind(attempts)
+                .bind(stamp)
+                .fetch_optional(&mut *point)
+                .await?
+                .is_some();
+            if saved {
+                point.commit().await?;
+                if !safe_to_repeat {
+                    lost = lost.checked_add(1).ok_or(Error::Overflow("stale jobs"))?;
+                } else if attempts < limit {
+                    requeued = requeued
+                        .checked_add(1)
+                        .ok_or(Error::Overflow("stale jobs"))?;
+                }
+            } else {
+                point.rollback().await?;
+                tracing::warn!(%id, "stale job recovery was not saved");
+            }
+        }
+        transaction.commit().await?;
         if lost > 0 {
             tracing::warn!(jobs = lost, "jobs lost with their workers wait for review");
         }
-        self.sweep(
-            sqlx::query(FAIL_STALE)
-                .bind(self.options.stale_minutes)
-                .bind(self.options.max_attempts),
-        )
-        .await?;
-        self.sweep(
-            sqlx::query(REQUEUE_STALE)
-                .bind(self.options.stale_minutes)
-                .bind(self.options.max_attempts),
-        )
-        .await
+        Ok(requeued)
     }
 
     /// Delete finished and cancelled rows older than the retention period,
@@ -2628,12 +2713,49 @@ impl Queue {
             format!(" AND name NOT IN ({})", placeholders(self.schedules.len()))
         };
         // Only placeholders are added to the statement, never a value.
-        let statement = SCHEDULE_ARCHIVE.replace("{kept}", &kept);
-        let mut query = sqlx::query(AssertSqlSafe(statement)).bind(self.options.stale_minutes);
+        let statement = SCHEDULE_ARCHIVE_CANDIDATES.replace("{kept}", &kept);
+        let mut transaction = self.begin().await?;
+        let mut query = sqlx::query_scalar::<_, String>(AssertSqlSafe(statement))
+            .bind(self.options.stale_minutes);
         for schedule in &self.schedules {
             query = query.bind(&schedule.name);
         }
-        self.sweep(query).await
+        let candidates = query.fetch_all(&mut *transaction).await?;
+        if candidates.is_empty() {
+            transaction.commit().await?;
+            return Ok(0);
+        }
+        let stamp: i64 = sqlx::query_scalar(concat!("SELECT ", epoch_micros!("UTC_TIMESTAMP(6)")))
+            .fetch_one(&mut *transaction)
+            .await?;
+        let mut archived: u64 = 0;
+        for name in candidates {
+            let mut point = sqlx::Acquire::begin(&mut *transaction).await?;
+            sqlx::query(SCHEDULE_ARCHIVE)
+                .bind(stamp)
+                .bind(stamp)
+                .bind(&name)
+                .execute(&mut *point)
+                .await?;
+            let saved = sqlx::query(SCHEDULE_ARCHIVE_CHECK)
+                .bind(&name)
+                .bind(stamp)
+                .bind(stamp)
+                .fetch_optional(&mut *point)
+                .await?
+                .is_some();
+            if saved {
+                point.commit().await?;
+                archived = archived
+                    .checked_add(1)
+                    .ok_or(Error::Overflow("schedules archived"))?;
+            } else {
+                point.rollback().await?;
+                tracing::warn!(schedule = %name, "schedule archive was not saved");
+            }
+        }
+        transaction.commit().await?;
+        Ok(archived)
     }
 
     /// Every schedule the table holds, archived or not, with its last job's state.
@@ -2904,20 +3026,24 @@ impl Queue {
         // Only placeholders are added to the statement, never a value.
         let pick = CLAIM_PICK.replace("{names}", &placeholders(names.len()));
         let mut transaction = self.begin().await?;
-        let mut query = sqlx::query_scalar::<_, Uuid>(AssertSqlSafe(pick));
+        let mut query = sqlx::query_as::<_, (Uuid, i32)>(AssertSqlSafe(pick));
         for name in names {
             query = query.bind(name);
         }
-        let Some(id) = query.fetch_optional(&mut *transaction).await? else {
+        let Some((id, previous_attempts)) = query.fetch_optional(&mut *transaction).await? else {
             transaction.commit().await?;
             return Ok(None);
         };
+        let expected_attempts = previous_attempts
+            .checked_add(1)
+            .ok_or(Error::Overflow("attempts"))?;
         sqlx::query(CLAIM_MARK)
             .bind(id)
             .execute(&mut *transaction)
             .await?;
         let row = sqlx::query(CLAIMED)
             .bind(id)
+            .bind(expected_attempts)
             .fetch_one(&mut *transaction)
             .await?;
         transaction.commit().await?;

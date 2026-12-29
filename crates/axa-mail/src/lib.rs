@@ -110,10 +110,19 @@ fn quotes_the_server(error: &lettre::transport::smtp::Error) -> bool {
 /// without setting its TLS error kind.
 fn invalid_data(error: &lettre::transport::smtp::Error) -> bool {
     use std::error::Error as _;
-    let mut source = error.source();
+    source_has_invalid_data(error.source())
+}
+
+fn source_has_invalid_data(mut source: Option<&(dyn std::error::Error + 'static)>) -> bool {
     while let Some(cause) = source {
         if let Some(io) = cause.downcast_ref::<std::io::Error>() {
-            return io.kind() == std::io::ErrorKind::InvalidData;
+            if io.kind() == std::io::ErrorKind::InvalidData {
+                return true;
+            }
+            if let Some(inner) = io.get_ref() {
+                source = Some(inner);
+                continue;
+            }
         }
         source = cause.source();
     }
@@ -589,6 +598,54 @@ mod tests {
         ] {
             assert!(matches!(kind(url), Err(Error::Url)), "{url}");
         }
+    }
+
+    #[test]
+    fn error_display_debug_and_query_decoding() {
+        assert!(Error::Url.to_string().contains("smtp://"));
+        assert_eq!(format!("{:?}", Error::Url), "Url");
+        assert!(
+            format!("{:?}", Error::Refused("clear")).contains("clear"),
+            "refused debug names reason"
+        );
+        assert!(
+            format!("{:?}", Error::Message("bad".into())).contains("bad"),
+            "message debug names text"
+        );
+        assert_eq!(format!("{:?}", Error::Noop), "Noop");
+        assert!(Error::Stopped.to_string().contains("stopped"));
+        assert_eq!(format!("{:?}", Error::Stopped), "Stopped");
+
+        assert_eq!(decode_query_part("a+b").unwrap(), "a b");
+        assert_eq!(decode_query_part("%41%4F").unwrap(), "AO");
+        for bad in ["%", "%7", "%ZZ", "%7G", "%FF"] {
+            assert!(matches!(decode_query_part(bad), Err(Error::Url)), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn to_the_end_propagates_panics() {
+        let joined = tokio::spawn(async {
+            let _ = to_the_end::<()>(async { panic!("smtp task panicked") }).await;
+        })
+        .await;
+        assert!(joined.unwrap_err().is_panic());
+    }
+
+    #[test]
+    fn nested_io_errors_still_find_invalid_data() {
+        let wrapped = std::io::Error::other(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid peer certificate",
+        ));
+        assert!(source_has_invalid_data(Some(&wrapped)));
+
+        let transient = std::io::Error::other(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection reset",
+        ));
+        assert!(!source_has_invalid_data(Some(&transient)));
+        assert!(!source_has_invalid_data(None));
     }
 
     #[test]

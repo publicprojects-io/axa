@@ -303,7 +303,9 @@ If a job goes unheard for `stale_minutes`, recovery assumes its worker is lost.
 The job may have done part of its work, or all of it, or still be running,
 cut off from the database. Recovery marks it `needs_review` with
 `abandoned by its worker`. This covers a crash or a process stopped before
-its jobs finished.
+its jobs finished. Recovery verifies each stored transition after triggers
+run, rolling back an unapplied write to a savepoint so the job stays stale
+for a later pass and returning only the count of jobs actually queued again.
 
 Where doing a job's work again is safe, its worker says so, and a lost job is then
 queued again while it has attempts left, and fails after:

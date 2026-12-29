@@ -53,7 +53,7 @@ async fn fresh(options: QueueOptions) -> Queue {
     let admin = MySqlPool::connect(&uri()).await.expect("connect");
     // The queue's table goes too, as a test that failed part way may have left it with
     // an index or a column that `connect` refuses.
-    sqlx::query("DROP TABLE IF EXISTS axa_job_acts, axa_queue")
+    sqlx::query("DROP TABLE IF EXISTS axa_job_acts, axa_queue, axa_schedule")
         .execute(&admin)
         .await
         .unwrap();
@@ -2001,6 +2001,137 @@ async fn a_stale_job_with_tries_left_is_queued_again_and_one_without_fails() {
     assert_eq!(state(&queue, left).await, JobState::Queued);
     assert_eq!(state(&queue, spent).await, JobState::Failed);
     assert_eq!(queue.requeue_stale().await.unwrap(), 0);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn a_skipped_stale_recovery_reports_zero_and_recovers_on_a_later_pass() {
+    for changed_rows in [false, true] {
+        for revert_timestamp in [true, false] {
+            let mut queue = fresh(quick()).await;
+            if changed_rows {
+                queue = changed_rows_replica(queue.options().clone()).await;
+            }
+            let left = queue
+                .enqueue_job(
+                    &NewJob::new("Held", serde_json::Value::Null)
+                        .max_attempts(Some(3_i32))
+                        .safe_to_repeat(),
+                )
+                .await
+                .unwrap();
+            let spent = queue
+                .enqueue_job(
+                    &NewJob::new("Held", serde_json::Value::Null)
+                        .max_attempts(Some(1_i32))
+                        .safe_to_repeat(),
+                )
+                .await
+                .unwrap();
+            let review = queue
+                .enqueue_job(
+                    &NewJob::new("Held", serde_json::Value::Null).max_attempts(Some(3_i32)),
+                )
+                .await
+                .unwrap();
+            let healthy = queue
+                .enqueue_job(
+                    &NewJob::new("Free", serde_json::Value::Null)
+                        .max_attempts(Some(3_i32))
+                        .safe_to_repeat(),
+                )
+                .await
+                .unwrap();
+            for id in [left, spent, review, healthy] {
+                abandon(&queue, id, 1).await;
+            }
+            let trigger = if revert_timestamp {
+                "CREATE TRIGGER keep_stale BEFORE UPDATE ON axa_queue FOR EACH ROW
+                 BEGIN
+                     IF OLD.status = 'running' AND OLD.name = 'Held' THEN
+                         SET NEW.status = OLD.status, NEW.started_at = OLD.started_at,
+                             NEW.updated_at = OLD.updated_at, NEW.error = OLD.error;
+                     END IF;
+                 END"
+            } else {
+                "CREATE TRIGGER keep_stale BEFORE UPDATE ON axa_queue FOR EACH ROW
+                 BEGIN
+                     IF OLD.status = 'running' AND OLD.name = 'Held' THEN
+                         SET NEW.status = OLD.status, NEW.started_at = OLD.started_at,
+                             NEW.error = OLD.error;
+                     END IF;
+                 END"
+            };
+            sqlx::raw_sql(trigger).execute(queue.pool()).await.unwrap();
+            assert_eq!(queue.requeue_stale().await.unwrap(), 1);
+            assert_eq!(state(&queue, healthy).await, JobState::Queued);
+            for id in [left, spent, review] {
+                let job = queue.job(id).await.unwrap().unwrap();
+                assert_eq!(job.state, JobState::Running);
+                assert!(job.error.is_none());
+            }
+            assert_eq!(queue.requeue_stale().await.unwrap(), 0);
+            sqlx::raw_sql("DROP TRIGGER keep_stale")
+                .execute(queue.pool())
+                .await
+                .unwrap();
+            assert_eq!(queue.requeue_stale().await.unwrap(), 1);
+            let requeued = queue.job(left).await.unwrap().unwrap();
+            assert_eq!(requeued.state, JobState::Queued);
+            assert!(requeued.started_at.is_none());
+            let failed = queue.job(spent).await.unwrap().unwrap();
+            assert_eq!(failed.state, JobState::Failed);
+            assert_eq!(failed.error.as_deref(), Some("abandoned by its worker"));
+            let needs_review = queue.job(review).await.unwrap().unwrap();
+            assert_eq!(needs_review.state, JobState::NeedsReview);
+            assert_eq!(
+                needs_review.error.as_deref(),
+                Some("abandoned by its worker")
+            );
+            assert_eq!(queue.requeue_stale().await.unwrap(), 0);
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn a_skipped_schedule_archive_reports_zero_and_archives_on_a_later_pass() {
+    for changed_rows in [false, true] {
+        let mut first = fresh(quick()).await;
+        every(&mut first, "retired", Duration::from_hours(1));
+        assert_eq!(first.tick_schedules().await.unwrap(), 1);
+        sqlx::query(
+            "UPDATE axa_schedule SET seen_at = UTC_TIMESTAMP(6) - INTERVAL 2 HOUR WHERE name = 'retired'",
+        )
+        .execute(first.pool())
+        .await
+        .unwrap();
+        let second = if changed_rows {
+            changed_rows_replica(quick()).await
+        } else {
+            replica(quick()).await
+        };
+        sqlx::raw_sql(
+            "CREATE TRIGGER keep_unarchived BEFORE UPDATE ON axa_schedule FOR EACH ROW
+             BEGIN
+                 IF NEW.archived_at IS NOT NULL THEN
+                     SET NEW.archived_at = NULL;
+                 END IF;
+             END",
+        )
+        .execute(second.pool())
+        .await
+        .unwrap();
+        assert_eq!(second.archive_schedules().await.unwrap(), 0);
+        assert!(second.schedules().await.unwrap()[0].archived_at.is_none());
+        sqlx::raw_sql("DROP TRIGGER keep_unarchived")
+            .execute(second.pool())
+            .await
+            .unwrap();
+        assert_eq!(second.archive_schedules().await.unwrap(), 1);
+        assert!(second.schedules().await.unwrap()[0].archived_at.is_some());
+        assert_eq!(second.archive_schedules().await.unwrap(), 0);
+    }
 }
 
 #[tokio::test]

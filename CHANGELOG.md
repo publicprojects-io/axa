@@ -7,6 +7,15 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Postgres, MySQL and SQLite queues verify each stale recovery and schedule
+  archive transition after triggers run. An unapplied or partial write rolls
+  back to its savepoint so the row keeps its stale timestamp for a later
+  pass, and the returned count matches the stored state under both MySQL
+  row-count settings. Claim and result writes on Postgres and SQLite also
+  read back stored state after `AFTER UPDATE` triggers finish.
+- `axa-mail` walks nested `std::io::Error` causes when checking for
+  `InvalidData` so wrapped TLS handshake and certificate failures stay
+  permanent.
 - Postgres, MySQL and SQLite workers check the heartbeat time stored on
   the running attempt. A skipped heartbeat now gets another try. Repeated
   skips stop the handler before stale recovery can take the job.
