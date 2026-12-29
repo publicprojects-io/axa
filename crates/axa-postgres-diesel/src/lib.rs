@@ -44,8 +44,7 @@ use diesel::{
 };
 pub use diesel_async;
 use diesel_async::{
-    AsyncConnection, AsyncMigrationHarness, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection,
-    TransactionManager,
+    AsyncConnection, AsyncMigrationHarness, AsyncPgConnection, RunQueryDsl, TransactionManager,
     pooled_connection::{
         AsyncDieselConnectionManager, ManagerConfig,
         deadpool::{BuildError, Hook, HookError, Object, Pool as DeadPool, PoolError},
@@ -489,43 +488,36 @@ fn quote_all<S: AsRef<str>>(names: &[S]) -> Result<Vec<String>, Error> {
         .collect()
 }
 
-/// Run `work` on a migration harness. The harness blocks, so it gets a blocking
-/// thread rather than stalling the runtime.
-async fn with_harness<T, F>(pool: &Pool, work: F) -> Result<T, Error>
-where
-    T: Send + 'static,
-    F: FnOnce(&mut AsyncMigrationHarness<Connection>) -> Result<T, String> + Send + 'static,
-{
-    let connection = pool.get().await?;
-    tokio::task::spawn_blocking(move || work(&mut AsyncMigrationHarness::new(connection)))
-        .await
-        .map_err(|error| Error::Migration(error.to_string()))?
-        .map_err(Error::Migration)
-}
-
 /// Held while migrations are applied or reverted, so that processes booting together take
 /// turns. It spells `axa_migr`.
 const MIGRATION_LOCK: i64 = 0x6178_615f_6d69_6772;
 
-/// Waits for [`MIGRATION_LOCK`] for as long as another process holds it. The lock is the
-/// session's, so it goes when the connection closes, and the wait is not cut short by the
-/// session's own timeouts.
-fn lock_statement() -> String {
-    format!(
-        "BEGIN; SET LOCAL statement_timeout = 0; SET LOCAL lock_timeout = 0;
-         SELECT pg_advisory_lock({MIGRATION_LOCK}); COMMIT"
-    )
-}
-
-/// [`with_harness`] on a connection of its own that holds [`MIGRATION_LOCK`]. It is taken
+/// Run the migration harness on a connection that holds [`MIGRATION_LOCK`]. It is taken
 /// out of the pool, so it closes, and lets the lock go, however this ends.
 async fn with_locked_harness<T, F>(pool: &Pool, work: F) -> Result<T, Error>
 where
     T: Send + 'static,
     F: FnOnce(&mut AsyncMigrationHarness<AsyncPgConnection>) -> Result<T, String> + Send + 'static,
 {
+    // A blocking SELECT would hold a snapshot needed by the concurrent
+    // index builder. Wait between attempts outside the database.
+    #[derive(QueryableByName)]
+    struct Attempt {
+        #[diesel(sql_type = Bool)]
+        held: bool,
+    }
     let mut connection = Object::take(pool.get().await?);
-    connection.batch_execute(&lock_statement()).await?;
+    loop {
+        let attempt: Attempt = diesel::sql_query(format!(
+            "SELECT pg_try_advisory_lock({MIGRATION_LOCK}) AS held"
+        ))
+        .get_result(&mut connection)
+        .await?;
+        if attempt.held {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     tokio::task::spawn_blocking(move || work(&mut AsyncMigrationHarness::new(connection)))
         .await
         .map_err(|error| Error::Migration(error.to_string()))?
@@ -578,7 +570,7 @@ where
     .await
 }
 
-/// The names of migrations that have not run.
+/// The names of migrations that have not run. This leaves a missing history table absent.
 ///
 /// # Errors
 ///
@@ -587,16 +579,41 @@ pub async fn pending<M>(pool: &Pool, migrations: M) -> Result<Vec<String>, Error
 where
     M: MigrationSource<Pg> + Send + 'static,
 {
-    with_harness(pool, move |harness| {
-        let pending = harness
-            .pending_migrations(migrations)
-            .map_err(|error| error.to_string())?;
-        Ok(pending
-            .iter()
-            .map(|migration| migration.name().to_string())
-            .collect())
+    // Diesel's harness installs its history table even for a pending check.
+    // Read versions directly so readiness works before the first migration.
+    let mut connection = pool.get().await?;
+    let history = diesel::sql_query(
+        "SELECT 'history'::text AS name
+         WHERE to_regclass('__diesel_schema_migrations') IS NOT NULL",
+    )
+    .load::<Name>(&mut connection)
+    .await?;
+    let applied = if history.is_empty() {
+        Vec::new()
+    } else {
+        diesel::sql_query("SELECT version AS name FROM __diesel_schema_migrations")
+            .load::<Name>(&mut connection)
+            .await?
+    };
+    drop(connection);
+
+    // A file-based source can do blocking I/O.
+    tokio::task::spawn_blocking(move || {
+        let files = migrations
+            .migrations()
+            .map_err(|error| Error::Migration(error.to_string()))?;
+        // Match the harness's version ordering and its last-file-wins rule.
+        let mut pending = std::collections::BTreeMap::new();
+        for file in files {
+            pending.insert(file.name().version().to_string(), file.name().to_string());
+        }
+        for version in applied {
+            pending.remove(&version.name);
+        }
+        Ok(pending.into_values().collect())
     })
     .await
+    .map_err(|error| Error::Migration(error.to_string()))?
 }
 
 /// Empty `tables`, restarting their sequences. Each name goes through

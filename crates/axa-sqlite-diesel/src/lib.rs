@@ -34,7 +34,9 @@
 //!   an error.
 //! - **In memory**, `sqlite::memory:` gives each pool its own database, shared by
 //!   all of that pool's connections, as `sqlx` does. It lasts while the pool holds
-//!   at least one connection, and is gone when the last one closes.
+//!   at least one connection, and is gone when the last one closes. Named
+//!   `mode=memory` URLs default to `cache=shared` across connections to the same
+//!   name in this process. An explicit cache setting takes precedence.
 //! - **Every connection** is opened with `PRAGMA foreign_keys = ON`, `PRAGMA
 //!   busy_timeout` set to [`PoolConfig::busy_timeout`], and, for a file, `PRAGMA
 //!   journal_mode = WAL`. SQLite allows one writer at a time: a second waits up to
@@ -178,12 +180,20 @@ fn target(uri: &str) -> Option<Target> {
     if path.is_empty() || path.starts_with(':') {
         return None;
     }
-    let query = rest.split_once('?').map_or("", |(_, query)| query);
+    let (location, fragment) = rest
+        .split_once('#')
+        .map_or((rest, None), |(location, tail)| (location, Some(tail)));
+    let query = location.split_once('?').map_or("", |(_, query)| query);
     let memory = query.split('&').any(|pair| pair == "mode=memory");
-    Some(Target {
-        uri: format!("file:{rest}"),
-        file: !memory,
-    })
+    let mut uri = format!("file:{location}");
+    if memory && !query.split('&').any(|pair| pair.starts_with("cache=")) {
+        uri.push_str("&cache=shared");
+    }
+    if let Some(tail) = fragment {
+        uri.push('#');
+        uri.push_str(tail);
+    }
+    Some(Target { uri, file: !memory })
 }
 
 /// The statements every new connection runs.
@@ -366,15 +376,35 @@ where
     M: MigrationSource<Sqlite> + Send + 'static,
 {
     blocking(pool, move |connection| {
-        let pending = connection
-            .pending_migrations(migrations)
-            .map_err(migration_error)?;
-        Ok(pending
-            .iter()
-            .map(|migration| migration.name().to_string())
-            .collect())
+        // The harness creates the history table on a read. Probe for it instead.
+        let history: Count = diesel::sql_query(
+            "SELECT count(*) AS n FROM sqlite_schema WHERE name = '__diesel_schema_migrations'",
+        )
+        .get_result(connection)?;
+        let applied = if history.n == 0 {
+            Vec::new()
+        } else {
+            diesel::sql_query("SELECT version AS name FROM __diesel_schema_migrations")
+                .load::<Version>(connection)?
+        };
+        let files = migrations.migrations().map_err(migration_error)?;
+        // Match the harness's version ordering and its last-file-wins rule.
+        let mut pending = std::collections::BTreeMap::new();
+        for file in files {
+            pending.insert(file.name().version().to_string(), file.name().to_string());
+        }
+        for version in applied {
+            pending.remove(&version.name);
+        }
+        Ok(pending.into_values().collect())
     })
     .await
+}
+
+#[derive(QueryableByName)]
+struct Version {
+    #[diesel(sql_type = Text)]
+    name: String,
 }
 
 /// One count from a catalog query.
@@ -562,6 +592,16 @@ mod tests {
         assert_eq!(
             target("sqlite://shared?mode=memory&cache=shared").map(|t| t.file),
             Some(false)
+        );
+        assert_eq!(
+            target("sqlite:shared?mode=memory#details").unwrap().uri,
+            "file:shared?mode=memory&cache=shared#details"
+        );
+        assert_eq!(
+            target("sqlite:shared?mode=memory&cache=private")
+                .unwrap()
+                .uri,
+            "file:shared?mode=memory&cache=private"
         );
     }
 

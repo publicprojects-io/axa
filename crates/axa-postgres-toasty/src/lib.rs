@@ -510,27 +510,38 @@ const MIGRATION_LOCK: i64 = 0x6178_615f_6d69_6772;
 /// Fails on a database error, and then no later migration is tried.
 pub async fn migrate(pool: &Pool, migrations: &MigrationSet) -> Result<usize, Error> {
     let mut lock = pool.driver().connect(&ConnectContext::default()).await?;
-    let statement = |sql: String| {
-        Operation::from(RawSql {
-            sql,
+    // Release the snapshot before sleeping so a concurrent index in
+    // the first replica can finish while this one waits.
+    loop {
+        let attempt = RawSql {
+            sql: format!("SELECT pg_try_advisory_lock({MIGRATION_LOCK})::int::bigint"),
             params: Vec::new(),
-            ret: RawSqlRet::None,
-        })
-    };
-    // The wait is not cut short by the session's own timeouts.
-    for sql in [
-        "SET statement_timeout = 0".to_string(),
-        "SET lock_timeout = 0".to_string(),
-        format!("SELECT pg_advisory_lock({MIGRATION_LOCK})"),
-    ] {
-        lock.exec(pool.schema(), statement(sql)).await?;
+            ret: RawSqlRet::Types(vec![Type::I64]),
+        };
+        let rows = lock
+            .exec(pool.schema(), attempt.into())
+            .await?
+            .values
+            .into_value_stream()
+            .collect()
+            .await?;
+        match first_i64(&rows) {
+            Some(1) => break,
+            Some(0) => tokio::time::sleep(Duration::from_millis(50)).await,
+            _ => return Err(Error::invalid_result("no migration lock result")),
+        }
     }
     let applied = migrations.apply(pool).await;
     // Closing the connection lets the lock go too, but not before the server notices.
     let _ = lock
         .exec(
             pool.schema(),
-            statement(format!("SELECT pg_advisory_unlock({MIGRATION_LOCK})")),
+            RawSql {
+                sql: format!("SELECT pg_advisory_unlock({MIGRATION_LOCK})"),
+                params: Vec::new(),
+                ret: RawSqlRet::None,
+            }
+            .into(),
         )
         .await;
     Ok(applied?.applied())

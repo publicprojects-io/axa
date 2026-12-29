@@ -19,7 +19,6 @@ use axum::{
     extract::{ConnectInfo, FromRequestParts},
     http::{Request, request::Parts},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
 };
 use hyper::{
     body::{Body as HttpBody, Bytes, Frame, Incoming, SizeHint},
@@ -688,12 +687,21 @@ pub fn is_internal_path(path: &str) -> bool {
 }
 
 /// The `404` the main port gives an internal path, and the internal port any other.
-async fn only(internal: bool, request: Request<Body>, next: Next) -> Response {
-    if is_internal_path(request.uri().path()) == internal {
-        next.run(request).await
-    } else {
-        crate::Error::NotFound.into_response()
-    }
+fn only(router: Router, internal: bool) -> Router {
+    let refused = crate::middleware::wrong_port();
+    router.layer(middleware::from_fn(
+        move |request: Request<Body>, next: Next| {
+            let mut refused = refused.clone();
+            async move {
+                if is_internal_path(request.uri().path()) == internal {
+                    next.run(request).await
+                } else {
+                    let Ok(response) = tower_service::Service::call(&mut refused, request).await;
+                    response
+                }
+            }
+        },
+    ))
 }
 
 /// A task aborted when dropped, so a server that ends does not leave its stop waiting.
@@ -744,13 +752,8 @@ async fn bind_and_serve(
         match internal {
             None => accept_with(router, listener, limits, proxy_from, told(stop_told)).await,
             Some(internal) => {
-                let main = router.clone().layer(middleware::from_fn(
-                    |request: Request<Body>, next: Next| only(false, request, next),
-                ));
-                let health =
-                    router.layer(middleware::from_fn(|request: Request<Body>, next: Next| {
-                        only(true, request, next)
-                    }));
+                let main = only(router.clone(), false);
+                let health = only(router, true);
                 tokio::try_join!(
                     accept_with(
                         main,

@@ -332,7 +332,34 @@ async fn without_foreign_key_checks(
 /// Fails when a migration fails, an applied one no longer matches, or one was
 /// left dirty.
 pub async fn migrate(pool: &MySqlPool, migrator: &Migrator) -> Result<(), MigrateError> {
-    migrator.run(pool).await
+    migrator.run(MigrationPool(pool)).await
+}
+
+// DB-11: sqlx can return before unlocking on error. Give it an owned
+// connection that closes even on cancellation. A borrowed connection
+// ties Acquire to one lifetime and makes a spawned migration non-Send.
+struct MigrationPool<'a>(&'a MySqlPool);
+
+type MigrationFuture<'a, T> =
+    std::pin::Pin<Box<dyn Future<Output = Result<T, sqlx::Error>> + Send + 'a>>;
+
+impl<'a> sqlx::Acquire<'a> for MigrationPool<'_> {
+    type Database = sqlx::MySql;
+    type Connection = sqlx::pool::PoolConnection<Self::Database>;
+
+    fn acquire(self) -> MigrationFuture<'a, Self::Connection> {
+        let connection = self.0.acquire();
+        Box::pin(async move {
+            let mut connection = connection.await?;
+            connection.close_on_drop();
+            Ok(connection)
+        })
+    }
+
+    fn begin(self) -> MigrationFuture<'a, sqlx::Transaction<'a, Self::Database>> {
+        let connection = self.acquire();
+        Box::pin(async move { sqlx::Transaction::begin(connection.await?, None).await })
+    }
 }
 
 /// The newest applied versions, newest first. Empty on a database that has
@@ -366,7 +393,7 @@ pub async fn revert(pool: &MySqlPool, migrator: &Migrator, steps: u32) -> Result
     // `undo` reverts everything newer than its target, so the target is the
     // version just past the last one to revert, or 0 to revert them all.
     let target = applied.get(steps).copied().unwrap_or(0);
-    migrator.undo(pool, target).await
+    migrator.undo(MigrationPool(pool), target).await
 }
 
 /// One migration and whether it has run.

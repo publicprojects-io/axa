@@ -8,9 +8,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use axa_transactional_outbox::{Event, Failure, Outbox, OutboxOptions, decide, record, write};
+use axa_transactional_outbox::{
+    Attempt, Claimed, Decision, Event, Failure, Outbox, OutboxOptions, decide, record, write,
+};
 use serde_json::json;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::{PgConnection, PgPool, postgres::PgPoolOptions};
 use tokio::sync::watch;
 
 fn outbox_options() -> OutboxOptions {
@@ -18,6 +20,7 @@ fn outbox_options() -> OutboxOptions {
         max_attempts: 2,
         poll_interval: Duration::from_millis(10),
         retry_backoff: Duration::ZERO,
+        hold_interval: Duration::from_millis(25),
         ..OutboxOptions::default()
     }
 }
@@ -86,10 +89,68 @@ async fn no_log_line_holds_a_payload_a_key_or_a_failure_text() {
     stop.send(true).unwrap();
     relay.await.unwrap();
 
+    callback_errors(&outbox, &pool).await;
+
     let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     assert!(log.contains("failed for good"), "{log}");
     assert!(log.contains("will be retried"), "{log}");
+    assert!(log.contains("decision or record failed"), "{log}");
+    assert!(log.contains("22P02"), "{log}");
+    assert!(log.contains("outbox relay error"), "{log}");
+    assert!(log.contains("recovery or its record failed"), "{log}");
     assert!(!log.contains("Ada"), "{log}");
     assert!(!log.contains("ada@example.com"), "{log}");
     assert!(!log.contains("quoted"), "{log}");
+}
+
+/// A database error can quote a bound key. A service's record error can
+/// include the publisher's reason or details from the attempt.
+async fn callback_errors(outbox: &Outbox, pool: &PgPool) {
+    let event = Event::new(
+        "person",
+        "updated",
+        "ada@example.com",
+        json!({"name": "Ada"}),
+    );
+    let mut tx = pool.begin().await.unwrap();
+    write(&mut tx, &event).await.unwrap();
+    tx.commit().await.unwrap();
+    let decide = async |event: &Claimed, conn: &mut PgConnection| {
+        sqlx::query("SELECT $1::text::integer")
+            .bind(&event.key)
+            .execute(conn)
+            .await?;
+        Ok(Decision::Deliver)
+    };
+    assert_eq!(
+        outbox.claim(decide, record::nothing).await.unwrap().len(),
+        0
+    );
+
+    let (stop, stopped) = watch::channel(false);
+    let broken = async |attempt: &Attempt, _: &mut PgConnection| {
+        stop.send(true).unwrap();
+        Err(sqlx::Error::Protocol(format!(
+            "quoted {:?}",
+            attempt.reason
+        )))
+    };
+    let run = outbox.clone().run(
+        decide::deliver_all,
+        |event| async move { Err(Failure::rejected(format!("quoted {}", event.payload))) },
+        broken,
+        stopped,
+    );
+    tokio::time::timeout(Duration::from_secs(20), run)
+        .await
+        .unwrap();
+
+    sqlx::query("UPDATE axa_outbox_leases SET heard_at = now() - interval '1 hour'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let broken = async |attempt: &Attempt, _: &mut PgConnection| {
+        Err(sqlx::Error::Protocol(format!("quoted {}", attempt.key)))
+    };
+    assert_eq!(outbox.recover(broken).await.unwrap(), 0);
 }

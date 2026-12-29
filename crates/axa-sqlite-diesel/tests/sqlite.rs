@@ -382,3 +382,44 @@ async fn a_url_that_is_not_sqlite_is_refused() {
         );
     }
 }
+
+#[tokio::test]
+async fn pending_is_read_only_with_and_without_history() {
+    let reader = connect(&PoolConfig {
+        max_connections: 1,
+        ..PoolConfig::new(url("read_only"))
+    })
+    .await
+    .unwrap();
+    diesel::sql_query("PRAGMA query_only = ON")
+        .execute(&mut reader.get().await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(pending(&reader, migrations()).await.unwrap().len(), 2);
+    assert!(!exists(&reader, "__diesel_schema_migrations").await);
+    run(&reader, "PRAGMA query_only = OFF").await.unwrap();
+    migrate(&reader, migrations()).await.unwrap();
+    run(&reader, "PRAGMA query_only = ON").await.unwrap();
+    assert_eq!(
+        pending(&reader, migrations()).await.unwrap(),
+        Vec::<String>::new()
+    );
+}
+
+#[tokio::test]
+async fn a_named_memory_url_shares_tables_unless_private() {
+    for (uri, expected) in [
+        ("sqlite://shared_test?mode=memory", 1),
+        ("sqlite://private_test?mode=memory&cache=private", 0),
+    ] {
+        let pool = connect(&PoolConfig::new(uri)).await.unwrap();
+        let mut held = pool.get().await.unwrap();
+        migrate(&pool, migrations()).await.unwrap();
+        let tables: Count =
+            diesel::sql_query("SELECT count(*) AS n FROM sqlite_schema WHERE name = 'items'")
+                .get_result(&mut held)
+                .await
+                .unwrap();
+        assert_eq!(tables.n, expected, "{uri}");
+    }
+}

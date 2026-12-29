@@ -156,15 +156,13 @@ impl FormContext {
     #[cfg(feature = "model")]
     #[must_use]
     pub fn validation(mut self, errors: &validator::ValidationErrors) -> Self {
-        for (field, failures) in errors.field_errors() {
-            for failure in failures {
-                let message = failure
-                    .message
-                    .as_ref()
-                    .map_or_else(|| failure.code.to_string(), ToString::to_string);
-                self = self.error(&field, message);
-            }
-        }
+        crate::validation::visit_failures(errors, "", &mut |field, failure| {
+            let message = failure.message.as_ref().unwrap_or(&failure.code);
+            self.errors
+                .entry(field.to_string())
+                .or_default()
+                .push(message.to_string());
+        });
         self
     }
 

@@ -344,9 +344,10 @@ mod tests {
         .unwrap()
     }
 
-    /// A pool that connects only when first used, for tests that never reach it.
+    /// Keep accidental acquisitions in offline tests well below the rate limit window.
     fn unused_pool() -> Pool {
         sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(100))
             .connect_lazy("postgres://localhost/unused")
             .unwrap()
     }
@@ -411,20 +412,22 @@ mod tests {
 
     #[tokio::test]
     async fn one_tenant_using_up_its_limit_leaves_the_others_theirs() {
-        // The database is never reached, so each request the limit lets through fails
-        // there. Only whether it was refused for the limit matters here.
-        let app = limited_app(unused_pool(), NonZeroU32::new(2).unwrap());
+        // An admitted request reaches the closed pool and gets 503 immediately,
+        // even on a machine with Postgres listening on the default port.
+        let pool = unused_pool();
+        pool.close().await;
+        let app = limited_app(pool, NonZeroU32::new(2).unwrap());
         let acme = token(&json!({ "tenant": ["acme"] }));
         let globex = token(&json!({ "tenant": ["globex"] }));
         for _ in 0..2 {
             let (status, _) = send(&app, "GET", "/api/todos", Some(&acme), None).await;
-            assert_ne!(status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         }
         let (status, body) = send(&app, "GET", "/api/todos", Some(&acme), None).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
 
         let (status, _) = send(&app, "GET", "/api/todos", Some(&globex), None).await;
-        assert_ne!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         // A caller with no tenant is not counted, and is refused as before.
         let none = token(&json!({}));
         for _ in 0..3 {

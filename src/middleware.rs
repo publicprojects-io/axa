@@ -140,8 +140,10 @@ fn request_span(request: &Request, log_tenant: bool) -> tracing::Span {
         .extensions()
         .get::<MatchedPath>()
         .map_or(UNMATCHED, MatchedPath::as_str);
+    // Even an error-only filter needs the span's request fields. Creating
+    // the span emits no event and leaves the request completion level alone.
     if log_tenant {
-        tracing::info_span!(
+        tracing::error_span!(
             "http-request",
             method = %method,
             path = %path,
@@ -149,7 +151,7 @@ fn request_span(request: &Request, log_tenant: bool) -> tracing::Span {
             tenant = tracing::field::Empty,
         )
     } else {
-        tracing::info_span!(
+        tracing::error_span!(
             "http-request",
             method = %method,
             path = %path,
@@ -553,7 +555,6 @@ async fn drop_unmeetable_encodings(mut request: Request, next: Next) -> Response
 ///
 /// Fails when a CORS origin is invalid.
 pub fn apply(router: Router, config: &Http) -> Result<Router> {
-    let log_tenant = config.log_tenant;
     // Innermost, so that a panic's answer passes through everything below.
     let mut router = router
         .layer(CatchPanicLayer::custom(panicked))
@@ -613,7 +614,23 @@ pub fn apply(router: Router, config: &Http) -> Result<Router> {
             })?,
         ));
     }
-    Ok(router
+    Ok(outer_layers(
+        router,
+        config.log_tenant,
+        config.trusted_proxies.clone(),
+    ))
+}
+
+/// The listener has no service HTTP configuration. Answer on a separate router
+/// so even a raw Axum handler or service fallback cannot run on the wrong port.
+pub(crate) fn wrong_port() -> Router {
+    let refused = Router::new().fallback(|| async { Error::NotFound });
+    outer_layers(refused, false, Vec::new())
+}
+
+/// The request id, trace and security defaults also cover listener refusals.
+fn outer_layers(router: Router, log_tenant: bool, trusted: Vec<crate::client::ProxyNet>) -> Router {
+    router
         .layer(set_default_header(
             header::X_CONTENT_TYPE_OPTIONS,
             "nosniff",
@@ -633,10 +650,7 @@ pub fn apply(router: Router, config: &Http) -> Result<Router> {
                 .make_span_with(move |request: &Request| request_span(request, log_tenant))
                 .on_response(DefaultOnResponse::new().level(Level::INFO)),
         )
-        .layer(from_fn_with_state(
-            Arc::new(config.trusted_proxies.clone()),
-            crate::client::record,
-        ))
+        .layer(from_fn_with_state(Arc::new(trusted), crate::client::record))
         .layer(from_fn(request_id))
         // Outermost, so that no layer, the trace above all, records a credential.
         .layer(SetSensitiveHeadersLayer::new([
@@ -644,7 +658,7 @@ pub fn apply(router: Router, config: &Http) -> Result<Router> {
             header::PROXY_AUTHORIZATION,
             header::COOKIE,
             header::SET_COOKIE,
-        ])))
+        ]))
 }
 
 /// `permissions-policy`, which `http` does not name.

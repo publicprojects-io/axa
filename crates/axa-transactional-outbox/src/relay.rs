@@ -61,8 +61,14 @@ const MISSING_TRIGGERS: &str = "SELECT want.name
     WHERE NOT EXISTS (
         SELECT 1 FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid
         WHERE t.tgrelid = to_regclass(want.tbl) AND t.tgname = want.name
-          AND (want.name <> 'axa_outbox_leases_guard' OR p.prosrc LIKE '%clock_timestamp()%')
-          AND (want.name <> 'axa_outbox_owed_guard' OR p.prosrc LIKE '%24 hours%')
+          AND (want.name NOT IN ('axa_outbox_events_owe', 'axa_outbox_attempts_follow')
+               OR p.prosrc LIKE '%GET DIAGNOSTICS changed = ROW_COUNT;%')
+          AND (want.name <> 'axa_outbox_attempts_follow'
+               OR p.prosrc LIKE '%OR applied IS NOT TRUE THEN%')
+          AND (want.name <> 'axa_outbox_leases_guard'
+               OR (p.proname = 'axa_outbox_leases_guard_v2' AND p.prosrc LIKE '%clock_timestamp()%'))
+          AND (want.name NOT IN ('axa_outbox_owed_guard', 'axa_outbox_owed_refuse_truncate')
+               OR (p.proname = 'axa_outbox_owed_guard_v2' AND p.prosrc LIKE '%24 hours%'))
           AND (t.tgenabled::text = 'A' OR (NOT want.always AND t.tgenabled::text = 'O'))
     )";
 const MISSING_INDEXES: &str =
@@ -100,37 +106,59 @@ const CLAIMED: &str = "INSERT INTO axa_outbox_attempts (event_id, outcome, relay
     FROM unnest($1::uuid[]) WITH ORDINALITY AS taken(event_id, place)
     ORDER BY place";
 const LEASE: &str =
-    "INSERT INTO axa_outbox_leases (claim, relay, heard_at) VALUES ($1, $2, clock_timestamp())";
+    "INSERT INTO axa_outbox_leases (claim, relay, heard_at) VALUES ($1, $2, clock_timestamp())
+    RETURNING 1";
 /// An outcome reached in the claim itself, on a row the claim has locked.
 const DECIDED: &str = "INSERT INTO axa_outbox_attempts (event_id, outcome, relay, claim, reason)
     VALUES ($1, $2, $3, $4, $5)
     RETURNING id";
-const HOLD: &str = "UPDATE axa_outbox_owed
-    SET held_since = coalesce(held_since, now()), recheck_at = now() + make_interval(secs => $2)
-    WHERE event_id = $1";
-const DEFER: &str = "UPDATE axa_outbox_owed
-    SET recheck_at = now() + make_interval(secs => $2)
-    WHERE event_id = $1";
+/// Only a hold or delay with its deadline actually stored may commit.
+/// A BEFORE trigger can return OLD and still report a successful update.
+const HOLD: &str = "WITH held AS (
+        UPDATE axa_outbox_owed
+        SET held_since = coalesce(held_since, now()), recheck_at = now() + make_interval(secs => $2)
+        WHERE event_id = $1 RETURNING held_since, recheck_at
+    )
+    SELECT 1 FROM held WHERE held_since IS NOT NULL AND recheck_at = now() + make_interval(secs => $2)";
+const DEFER: &str = "WITH delayed AS (
+        UPDATE axa_outbox_owed
+        SET recheck_at = now() + make_interval(secs => $2)
+        WHERE event_id = $1 RETURNING recheck_at
+    )
+    SELECT 1 FROM delayed WHERE recheck_at = now() + make_interval(secs => $2)";
 /// Ends a live claim, only if it is still the event's latest: a refusal by the service,
 /// or a failure charged an attempt, which is final once none are left.
 const ENDED: &str = "WITH current AS (
         SELECT event_id, charges FROM axa_outbox_owed
         WHERE event_id = $1 AND state = 'claimed' AND claim = $3
+          AND EXISTS (SELECT 1 FROM axa_outbox_attempts
+                      WHERE event_id = $1 AND claim = $3 AND relay = $2 AND outcome = 'claimed')
         FOR UPDATE
+    ), kept AS (
+        INSERT INTO axa_outbox_attempts (event_id, outcome, relay, claim, reason, retry_at)
+        SELECT event_id,
+            CASE WHEN $4 THEN 'refused' WHEN charges + 1 >= $5 THEN 'failed' ELSE 'rejected' END,
+            $2, $3, $6,
+            CASE WHEN NOT $4 AND charges + 1 < $5 THEN now() + make_interval(secs => $7) END
+        FROM current
+        RETURNING id, outcome
     )
-    INSERT INTO axa_outbox_attempts (event_id, outcome, relay, claim, reason, retry_at)
-    SELECT event_id,
-        CASE WHEN $4 THEN 'refused' WHEN charges + 1 >= $5 THEN 'failed' ELSE 'rejected' END,
-        $2, $3, $6,
-        CASE WHEN NOT $4 AND charges + 1 < $5 THEN now() + make_interval(secs => $7) END
-    FROM current
-    RETURNING id, outcome";
+    SELECT kept.id, kept.outcome FROM current LEFT JOIN kept ON true";
 const LOCK_OWED: &str = "SELECT 1 FROM axa_outbox_owed WHERE event_id = $1 FOR UPDATE";
 /// Marks a claimed event as being sent, which finds nothing once the claim has ended or
 /// the event is erased.
-const SENDING: &str = "UPDATE axa_outbox_owed
-    SET sending_since = coalesce(sending_since, now())
-    WHERE event_id = $1 AND state = 'claimed' AND claim = $2";
+const SENDING: &str = "WITH current AS (
+        SELECT event_id FROM axa_outbox_owed
+        WHERE event_id = $1 AND state = 'claimed' AND claim = $2
+          AND EXISTS (SELECT 1 FROM axa_outbox_attempts
+                      WHERE event_id = $1 AND claim = $2 AND relay = $3 AND outcome = 'claimed')
+        FOR UPDATE
+    ), marked AS (
+        UPDATE axa_outbox_owed o SET sending_since = coalesce(sending_since, now())
+        FROM current WHERE o.event_id = current.event_id
+        RETURNING o.sending_since
+    )
+    SELECT EXISTS (SELECT FROM marked WHERE sending_since IS NOT NULL) FROM current";
 /// Serializes concurrent late `delivered()` calls for one event even after its row in
 /// `axa_outbox_owed` has been deleted, preventing duplicate `'delivered'` attempts for
 /// the same `(event_id, claim)`. It also puts a publish's start and an erasure in one
@@ -140,33 +168,49 @@ pub(crate) const LOCK_EVENT: &str =
 /// A success from a claim of this relay's that has not ended. The claim need not be
 /// the latest: a late success is kept as its own attempt, as the broker has the event
 /// whoever says so, and believing it spares a duplicate.
-const DELIVERED: &str = "INSERT INTO axa_outbox_attempts (event_id, outcome, relay, claim)
-    SELECT $1, 'delivered', $2, $3
-    WHERE EXISTS (
-        SELECT 1 FROM axa_outbox_attempts took
-        WHERE took.event_id = $1 AND took.claim = $3 AND took.relay = $2
-          AND took.outcome = 'claimed'
+const DELIVERED: &str = "WITH eligible AS (
+        SELECT 1 WHERE EXISTS (
+            SELECT 1 FROM axa_outbox_attempts took
+            WHERE took.event_id = $1 AND took.claim = $3 AND took.relay = $2
+              AND took.outcome = 'claimed'
+        )
+        AND NOT EXISTS (
+            SELECT 1 FROM axa_outbox_attempts ended
+            WHERE ended.event_id = $1 AND ended.claim = $3
+              AND ended.outcome NOT IN ('claimed', 'lost', 'abandoned')
+        )
+    ), kept AS (
+        INSERT INTO axa_outbox_attempts (event_id, outcome, relay, claim)
+        SELECT $1, 'delivered', $2, $3 FROM eligible
+        RETURNING id
     )
-    AND NOT EXISTS (
-        SELECT 1 FROM axa_outbox_attempts ended
-        WHERE ended.event_id = $1 AND ended.claim = $3
-          AND ended.outcome NOT IN ('claimed', 'lost', 'abandoned')
-    )
-    RETURNING id";
-/// Gives back events a live claim holds, charging nothing.
+    SELECT (SELECT id FROM kept) FROM eligible";
+/// Match each live pair once even when the caller repeats it. A missing
+/// attempt for a matched pair means the database skipped a write.
 const RETURNED: &str = "WITH given AS (
-        SELECT * FROM unnest($1::uuid[], $2::uuid[]) AS given(event_id, claim)
+        SELECT DISTINCT * FROM unnest($1::uuid[], $2::uuid[]) AS given(event_id, claim)
     ), current AS (
         SELECT o.event_id, o.claim FROM axa_outbox_owed o
         JOIN given ON given.event_id = o.event_id AND given.claim = o.claim
-        WHERE o.state = 'claimed'
+        WHERE o.state = 'claimed' AND EXISTS (
+            SELECT 1 FROM axa_outbox_attempts a
+            WHERE a.event_id = o.event_id AND a.claim = o.claim
+              AND a.relay = $3 AND a.outcome = 'claimed'
+        )
         FOR UPDATE OF o
+    ), kept AS (
+        INSERT INTO axa_outbox_attempts (event_id, outcome, relay, claim, reason, retry_at)
+        SELECT event_id, 'returned', $3, claim, $4, now() + make_interval(secs => $5)
+        FROM current RETURNING 1
     )
-    INSERT INTO axa_outbox_attempts (event_id, outcome, relay, claim, reason, retry_at)
-    SELECT event_id, 'returned', $3, claim, $4, now() + make_interval(secs => $5)
-    FROM current";
-const HEARTBEAT: &str =
-    "UPDATE axa_outbox_leases SET heard_at = clock_timestamp() WHERE claim = ANY($1)";
+    SELECT (SELECT count(*) FROM current), (SELECT count(*) FROM kept)";
+/// Count leases that took the new time, including each matching claim just once.
+const HEARTBEAT: &str = "WITH stamp AS (SELECT clock_timestamp() AS at), renewed AS (
+        UPDATE axa_outbox_leases SET heard_at = stamp.at
+        FROM stamp WHERE claim = ANY($1) AND relay = $2
+        RETURNING heard_at = stamp.at AS saved
+    )
+    SELECT count(*) FROM renewed WHERE saved";
 const END_LEASE: &str = "DELETE FROM axa_outbox_leases WHERE claim = $1";
 /// Ends every claim not heard from: `lost` with attempts left, and `abandoned` without.
 const STALE: &str = "SELECT o.event_id, o.id FROM axa_outbox_owed o
@@ -257,6 +301,22 @@ fn count(figure: &mut usize, name: &str) -> Result<(), sqlx::Error> {
 /// A figure counted from the database that does not fit, as an error naming it.
 fn overflow(figure: &str) -> sqlx::Error {
     sqlx::Error::Protocol(format!("the outbox figure `{figure}` does not fit"))
+}
+
+/// Postgres can quote a bound value and callbacks can include the event in
+/// an error. Keep the SQLSTATE or a fixed category in relay logs (OBX-14).
+fn error_label(error: &sqlx::Error) -> &str {
+    match error {
+        sqlx::Error::Database(cause) => cause
+            .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+            .map_or("database", sqlx::postgres::PgDatabaseError::code),
+        sqlx::Error::RowNotFound => "row_not_found",
+        sqlx::Error::PoolClosed => "pool_closed",
+        sqlx::Error::PoolTimedOut => "pool_timeout",
+        sqlx::Error::Io(_) => "io",
+        sqlx::Error::Protocol(_) => "protocol",
+        _ => "other",
+    }
 }
 
 /// How one round of a relay ended.
@@ -358,7 +418,8 @@ impl Outbox {
     ///
     /// Fails on options that cannot work, when the database cannot be reached, or when
     /// a table, index or trigger is missing, a trigger is disabled, or the time
-    /// guards need updating. Run [`SETUP_STATEMENTS`] before upgrading the relay.
+    /// guards or working table triggers need updating. Run [`SETUP_STATEMENTS`]
+    /// before upgrading the relay.
     pub async fn connect_existing(uri: &str, options: OutboxOptions) -> Result<Self, sqlx::Error> {
         let outbox = Self::open(uri, options).await?;
         outbox.check_schema().await?;
@@ -468,7 +529,8 @@ impl Outbox {
     ///
     /// Fails on a database error. A decision or record that fails for one event, one
     /// being recovered included, leaves that event as it was, to be tried again after
-    /// [`OutboxOptions::hold_interval`], and is logged.
+    /// [`OutboxOptions::hold_interval`], and is logged. The whole claim fails if
+    /// the database skips a claimed attempt, the lease or a required retry delay.
     pub async fn claim<D, R>(&self, decide: D, record: R) -> Result<Vec<Claimed>, sqlx::Error>
     where
         D: AsyncFn(&Claimed, &mut PgConnection) -> Result<Decision, sqlx::Error>,
@@ -531,18 +593,23 @@ impl Outbox {
         }
         if !taken.batch.is_empty() {
             let event_ids: Vec<Uuid> = taken.batch.iter().map(|event| event.event_id).collect();
-            sqlx::query(CLAIMED)
+            // A BEFORE trigger can skip individual inserts without an error.
+            // No part of a batch may escape without its claim and lease.
+            let claimed = sqlx::query(CLAIMED)
                 .bind(event_ids)
                 .bind(self.relay)
                 .bind(claim)
                 .execute(&mut *transaction)
                 .await?;
+            if usize::try_from(claimed.rows_affected()).ok() != Some(taken.batch.len()) {
+                return Err(sqlx::Error::RowNotFound);
+            }
             // Date the lease after decisions and attempts, while the batch is
             // still invisible. A post-commit refresh races another relay.
             sqlx::query(LEASE)
                 .bind(claim)
                 .bind(self.relay)
-                .execute(&mut *transaction)
+                .fetch_one(&mut *transaction)
                 .await?;
         }
         transaction.commit().await?;
@@ -710,7 +777,7 @@ impl Outbox {
                 sqlx::query(HOLD)
                     .bind(event.event_id)
                     .bind(self.options.hold_interval.as_secs_f64())
-                    .execute(&mut **point)
+                    .fetch_one(&mut **point)
                     .await?;
                 Ok(Decided::Held)
             }
@@ -748,20 +815,20 @@ impl Outbox {
             id = event.id,
             topic = event.topic,
             kind = event.kind,
-            %error,
+            error = error_label(error),
             "outbox decision or record failed, and the event waits"
         );
         sqlx::query(DEFER)
             .bind(event.event_id)
             .bind(self.options.hold_interval.as_secs_f64())
-            .execute(&mut **transaction)
+            .fetch_one(&mut **transaction)
             .await?;
         Ok(())
     }
 
     /// Say that publishing `event` is about to start, and answer whether to publish it:
-    /// `false` once it is erased or its claim has ended. This commits on the outbox's
-    /// own connection, so that from then until the event's next attempt
+    /// `false` once it is erased, its claim has ended or another relay owns it.
+    /// This commits on the outbox's own connection. Until the next attempt,
     /// [`erase()`](crate::erase) answers [`Refused::InFlight`](crate::Refused::InFlight).
     /// [`Outbox::run`] does this by itself. A service's own loop calls it right before
     /// each publish, or an erasure may report success while the publisher still holds
@@ -771,19 +838,23 @@ impl Outbox {
     ///
     /// Fails on a database error, and then the event must not be published.
     pub async fn publishing(&self, event: &Claimed) -> Result<bool, sqlx::Error> {
+        if event.relay != self.relay {
+            return Ok(false);
+        }
         let mut transaction = self.pool.begin().await?;
         sqlx::query(LOCK_EVENT)
             .bind(event.event_id)
             .execute(&mut *transaction)
             .await?;
-        let marked = sqlx::query(SENDING)
+        let marked = sqlx::query_scalar(SENDING)
             .bind(event.event_id)
             .bind(event.claim)
-            .execute(&mut *transaction)
-            .await?
-            .rows_affected();
+            .bind(self.relay)
+            .fetch_optional(&mut *transaction)
+            .await?;
+        let publish = crate::applied(marked)?;
         transaction.commit().await?;
-        Ok(marked > 0)
+        Ok(publish)
     }
 
     /// Say, in the caller's `transaction`, that the broker has `events`, returning the
@@ -794,15 +865,15 @@ impl Outbox {
     ///
     /// # Errors
     ///
-    /// Fails on a database error. The events then count as lost, and are published
-    /// again.
+    /// Fails on a database error, including a skipped delivery record. Roll back
+    /// the transaction on error. Lost claims can lead to another delivery.
     pub async fn delivered(
         &self,
         transaction: &mut Transaction<'_, Postgres>,
         events: &[Claimed],
     ) -> Result<Vec<Attempt>, sqlx::Error> {
         let mut written = Vec::new();
-        for event in events {
+        for event in events.iter().filter(|e| e.relay == self.relay) {
             sqlx::query(LOCK_EVENT)
                 .bind(event.event_id)
                 .execute(&mut **transaction)
@@ -811,13 +882,14 @@ impl Outbox {
                 .bind(event.event_id)
                 .execute(&mut **transaction)
                 .await?;
-            let id: Option<i64> = sqlx::query_scalar(DELIVERED)
+            let id = sqlx::query_scalar::<_, Option<i64>>(DELIVERED)
                 .bind(event.event_id)
                 .bind(event.relay)
                 .bind(event.claim)
                 .fetch_optional(&mut **transaction)
                 .await?;
             if let Some(id) = id {
+                let id = id.ok_or(sqlx::Error::RowNotFound)?;
                 written.push(attempt_of(event, id, Outcome::Delivered, None));
             }
         }
@@ -827,7 +899,7 @@ impl Outbox {
     /// Charge `event` an attempt, for the broker's `reason`, in the caller's
     /// `transaction`. It is tried again after a wait, as `rejected`, or with no
     /// attempts left is `failed`. Answers the attempt written, or `None` when the claim
-    /// was given up on or already ended, which changes nothing.
+    /// was given up on, already ended or belongs to another relay.
     ///
     /// # Errors
     ///
@@ -846,7 +918,8 @@ impl Outbox {
 
     /// Refuse `event` for good, for `reason`, in the caller's `transaction`, as a
     /// decision made after the claim. Nothing puts it back. Answers the attempt
-    /// written, or `None` when the claim was given up on or already ended.
+    /// written, or `None` when the claim was given up on, already ended or
+    /// belongs to another relay.
     ///
     /// # Errors
     ///
@@ -869,6 +942,9 @@ impl Outbox {
         reason: &str,
         wait: Duration,
     ) -> Result<Option<Attempt>, sqlx::Error> {
+        if event.relay != self.relay {
+            return Ok(None);
+        }
         let row = sqlx::query(ENDED)
             .bind(event.event_id)
             .bind(self.relay)
@@ -882,23 +958,27 @@ impl Outbox {
         let Some(row) = row else {
             return Ok(None);
         };
+        let id = row
+            .try_get::<Option<i64>, _>("id")?
+            .ok_or(sqlx::Error::RowNotFound)?;
         let outcome: String = row.try_get("outcome")?;
         let outcome = Outcome::parse(&outcome).unwrap_or(Outcome::Failed);
         Ok(Some(attempt_of(
             event,
-            row.try_get("id")?,
+            id,
             outcome,
             Some(reason.to_string()),
         )))
     }
 
     /// Give `events` back untouched, in the caller's `transaction`, charging nothing,
-    /// for events not published. Answers how many went back: a claim given up on gives
-    /// back nothing.
+    /// for events not published. Counts each live event and claim pair once.
+    /// Ignores expired claims and claims belonging to another relay.
     ///
     /// # Errors
     ///
-    /// Fails on a database error. The events then wait to be recovered as lost.
+    /// Fails on a database error, including a skipped return. Roll back the
+    /// transaction on error so a partial batch cannot commit.
     pub async fn returned(
         &self,
         transaction: &mut Transaction<'_, Postgres>,
@@ -915,38 +995,57 @@ impl Outbox {
         reason: Option<&str>,
         wait: Duration,
     ) -> Result<u64, sqlx::Error> {
-        if events.is_empty() {
+        let (event_ids, claims): (Vec<_>, Vec<_>) = events
+            .iter()
+            .filter(|event| event.relay == self.relay)
+            .map(|event| (event.event_id, event.claim))
+            .unzip();
+        if event_ids.is_empty() {
             return Ok(0);
         }
-        let event_ids: Vec<Uuid> = events.iter().map(|event| event.event_id).collect();
-        let claims: Vec<Uuid> = events.iter().map(|event| event.claim).collect();
-        let result = sqlx::query(RETURNED)
+        let (current, kept): (i64, i64) = sqlx::query_as(RETURNED)
             .bind(event_ids)
             .bind(claims)
             .bind(self.relay)
             .bind(reason.map(code))
             .bind(wait.as_secs_f64())
-            .execute(&mut **transaction)
+            .fetch_one(&mut **transaction)
             .await?;
-        Ok(result.rows_affected())
+        if kept != current {
+            return Err(sqlx::Error::RowNotFound);
+        }
+        u64::try_from(kept).map_err(|_| overflow("returned"))
     }
 
     /// Report in for the claims of `events`, so a batch can take longer than
     /// [`OutboxOptions::stale_minutes`]. [`Outbox::run`] does this by itself. Answers
-    /// how many claims were heard from.
+    /// how many distinct claims of this relay received the new time. An empty
+    /// batch, or one with no claims of this relay, sends no statement.
     ///
     /// # Errors
     ///
     /// Fails on a database error.
     pub async fn heartbeat(&self, events: &[Claimed]) -> Result<u64, sqlx::Error> {
-        let mut claims: Vec<Uuid> = events.iter().map(|event| event.claim).collect();
+        let mut claims: Vec<Uuid> = events
+            .iter()
+            .filter(|e| e.relay == self.relay)
+            .map(|event| event.claim)
+            .collect();
         claims.sort_unstable();
         claims.dedup();
-        let result = sqlx::query(HEARTBEAT)
+        if claims.is_empty() {
+            return Ok(0);
+        }
+        self.renew(&self.pool, &claims).await
+    }
+
+    async fn renew(&self, pool: &PgPool, claims: &[Uuid]) -> Result<u64, sqlx::Error> {
+        let renewed: i64 = sqlx::query_scalar(HEARTBEAT)
             .bind(claims)
-            .execute(&self.pool)
+            .bind(self.relay)
+            .fetch_one(pool)
             .await?;
-        Ok(result.rows_affected())
+        u64::try_from(renewed).map_err(|_| overflow("leases renewed"))
     }
 
     /// End every claim not heard from for [`OutboxOptions::stale_minutes`], with a
@@ -996,13 +1095,13 @@ impl Outbox {
                     point.rollback().await?;
                     tracing::error!(
                         id = row.try_get::<i64, _>("id")?,
-                        %error,
+                        error = error_label(&error),
                         "outbox recovery or its record failed, and the event waits"
                     );
                     sqlx::query(DEFER)
                         .bind(event_id)
                         .bind(self.options.hold_interval.as_secs_f64())
-                        .execute(&mut *transaction)
+                        .fetch_one(&mut *transaction)
                         .await?;
                 }
             }
@@ -1098,8 +1197,9 @@ impl Outbox {
     /// On shutdown a publish in progress finishes, within
     /// [`OutboxOptions::publish_timeout`], and the rest of the batch goes back. Dropping
     /// every sender of `shutdown` counts as shutdown, before each event as well as
-    /// between rounds. Run
-    /// more than one by connecting more than once, or from more than one process.
+    /// between rounds. If shutdown arrives while the relay waits to mark
+    /// a publish, that event goes back too. Run more than one relay by
+    /// connecting more than once, or from more than one process.
     ///
     /// The decision and the record are required, as there is no form of `run` without
     /// them. A service with no rule and no audit says so with [`decide::deliver_all`] and
@@ -1141,7 +1241,7 @@ impl Outbox {
                 }
                 Ok(Round::Stalled) => pause(self.options.poll_interval, &mut pauses),
                 Err(error) => {
-                    tracing::error!(%error, "outbox relay error");
+                    tracing::error!(error = error_label(&error), "outbox relay error");
                     pause(self.options.poll_interval, &mut pauses)
                 }
             };
@@ -1208,12 +1308,12 @@ impl Outbox {
         beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let work = self.publish_batch(&batch, publish, record, shutdown);
         let round = with_heartbeat(work, beat, || async {
-            if let Err(error) = sqlx::query(HEARTBEAT)
-                .bind(vec![claim])
-                .execute(&self.heartbeat_pool)
-                .await
-            {
-                tracing::warn!(%error, "outbox heartbeat failed");
+            match self.renew(&self.heartbeat_pool, &[claim]).await {
+                Ok(0) => tracing::warn!("outbox heartbeat did not renew the lease"),
+                Ok(_) => (),
+                Err(error) => {
+                    tracing::warn!(error = error_label(&error), "outbox heartbeat failed");
+                }
             }
         })
         .await?;
@@ -1254,7 +1354,10 @@ impl Outbox {
                     // None of these was published, so all go back, charged nothing.
                     // This one waits, so that it holds up no other key if it fails again.
                     if let Err(also) = self.hold_back(held, "not_started").await {
-                        tracing::error!(error = %also, "outbox could not give back a batch");
+                        tracing::error!(
+                            error = error_label(&also),
+                            "outbox could not give back a batch"
+                        );
                     }
                     return Err(error);
                 }
@@ -1265,6 +1368,12 @@ impl Outbox {
                     "outbox event was erased or its claim ended; skipping publish"
                 );
                 continue;
+            }
+            // The mark can wait behind an erasure. If shutdown arrived
+            // meanwhile, return this event too and clear its sending mark.
+            if stopping(shutdown) {
+                self.hand_back(held, None, Duration::ZERO).await?;
+                break;
             }
             let publish = Arc::clone(publish);
             let event_for_work = event.clone();
@@ -1289,7 +1398,10 @@ impl Outbox {
             if let Err(error) = outcome {
                 // The event stays claimed, to be recovered. The rest go back now.
                 if let Err(also) = self.hand_back(rest, None, Duration::ZERO).await {
-                    tracing::error!(error = %also, "outbox could not give back a batch");
+                    tracing::error!(
+                        error = error_label(&also),
+                        "outbox could not give back a batch"
+                    );
                 }
                 return Err(error);
             }
@@ -1440,6 +1552,28 @@ fn attempt_of(event: &Claimed, id: i64, outcome: Outcome, reason: Option<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_error_labels_never_include_the_message() {
+        use sqlx::Error;
+
+        for (error, label) in [
+            (Error::RowNotFound, "row_not_found"),
+            (Error::PoolClosed, "pool_closed"),
+            (Error::PoolTimedOut, "pool_timeout"),
+            (Error::Io(std::io::Error::other("private key value")), "io"),
+            (
+                Error::Protocol("private callback detail".into()),
+                "protocol",
+            ),
+            (
+                Error::Configuration("private connection detail".into()),
+                "other",
+            ),
+        ] {
+            assert_eq!(error_label(&error), label);
+        }
+    }
 
     #[test]
     fn each_retry_waits_twice_as_long_up_to_a_limit() {

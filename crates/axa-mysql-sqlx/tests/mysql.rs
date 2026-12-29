@@ -376,3 +376,33 @@ async fn every_connection_starts_with_the_session_settings() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn failed_migrations_and_reverts_release_the_lock_for_other_pools() {
+    let first = pool().await;
+    let second = pool().await;
+    let migrations = migrator().await;
+    dangerously_recreate(&first, &migrations).await.unwrap();
+    // Both paths take the lock before checking for a dirty migration.
+    sqlx::query("UPDATE _sqlx_migrations SET success = FALSE WHERE version = 1")
+        .execute(&first)
+        .await
+        .unwrap();
+    let dirty = |result| assert!(matches!(result, Err(sqlx::migrate::MigrateError::Dirty(1))));
+    let limit = std::time::Duration::from_secs(10);
+    dirty(migrate(&first, &migrations).await);
+    dirty(
+        tokio::time::timeout(limit, revert(&second, &migrations, 1))
+            .await
+            .unwrap(),
+    );
+    sqlx::query("UPDATE _sqlx_migrations SET success = TRUE WHERE version = 1")
+        .execute(&first)
+        .await
+        .unwrap();
+    tokio::time::timeout(limit, migrate(&first, &migrations))
+        .await
+        .unwrap()
+        .unwrap();
+}

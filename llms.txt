@@ -124,7 +124,7 @@
 ## Modules
 
 - [boot](src/boot.rs): Test boot helpers, including `TestApp`
-- [cli](src/cli.rs): The shared command line, pool diagnostics and HTTP health probes
+- [cli](src/cli.rs): The shared command line, pool diagnostics and bounded HTTP/1 health probes
 - [client](src/client.rs): Client IP resolution, PROXY protocol v2, and trusted proxies
 - [conditional](src/conditional.rs): `ETag`, `304`, and `If-Match`, as RFC 9110 has them
 - [config](src/config.rs): Configuration from the process environment, and `Settings` for a service's own variables, with `_FILE` secrets
@@ -132,22 +132,22 @@
 - [db](src/db.rs): Database helpers for the context
 - [error](src/error.rs): The error type and its HTTP mapping
 - [operator](src/operator.rs): A guard for operator routes, with a static bearer token or Basic credential compared in constant time
-- [extract](src/extract.rs): Extractors that reject with a problem saying what was wrong, `Form` and `FormContext` for HTML forms, and `Patch<T>` for a field left out, `null`, or set
-- [upload](src/upload.rs) (feature `upload`): Bounded multipart uploads, files spooled to temporary files
-- [format](src/format.rs): Response helpers and downloads with cleaned UTF-8 filenames and an ASCII fallback
+- [extract](src/extract.rs): Extractors that reject with a problem saying what was wrong, `Form` and `FormContext` for HTML forms with nested validation errors, and `Patch<T>` for a field left out, `null`, or set
+- [upload](src/upload.rs) (feature `upload`): Bounded multipart uploads that skip unselected file controls and spool files to disk
+- [format](src/format.rs): Fallible JSON responses and downloads with cleaned UTF-8 filenames and an ASCII fallback
 - [health](src/health.rs): Health routes and shutdown-aware readiness
 - [logger](src/logger.rs): Logging setup, `init` and `init_with`
-- [middleware](src/middleware.rs): The standard HTTP middleware stack, with security headers, CORS, and a cross-site write guard
+- [middleware](src/middleware.rs): The standard HTTP middleware stack, with request spans at every enabled level, security headers, CORS, and a cross-site write guard
 - [model](src/model.rs): Model errors and validation
 - [prelude](src/prelude.rs): Common imports
-- [queue](src/queue.rs): The supervised Postgres job queue, over `axa-postgres-job-queue` (feature `queue`)
+- [queue](src/queue.rs): The supervised Postgres job queue with transactional batches, over `axa-postgres-job-queue` (feature `queue`)
 - [routes](src/routes.rs): Route tables that become an ordinary `Router`
-- [server](src/server.rs): Serving, connection limits, and graceful shutdown of HTTP requests and jobs
+- [server](src/server.rs): Serving, wrong-port request logging, connection limits and graceful shutdown of HTTP requests and jobs
 - [store](src/store.rs): Shared in-process store
 - [task](src/task.rs): Command-line tasks
 - [tls](src/tls.rs): The one rustls crypto provider, aws-lc-rs, installed before a connection
-- [validation](src/validation.rs): Validation helpers
-- [worker](src/worker.rs): Background jobs
+- [validation](src/validation.rs): Model and form validation with nested field paths
+- [worker](src/worker.rs): Background jobs with deadlines and panic reporting in BackgroundAsync
 
 ## Crates
 
@@ -158,7 +158,9 @@
 
 ### Data
 
-Each of these gives the same things for its library:
+Diesel and SeaORM list pending migrations without writing to the database.
+All four Postgres adapters release snapshots between migration lock attempts.
+SQLite Diesel shares named in-memory databases unless the URL requests a private cache.
 
 | | sqlx | SeaORM | Diesel | Toasty |
 |---|---|---|---|---|
@@ -166,7 +168,7 @@ Each of these gives the same things for its library:
 | MySQL | [axa-mysql-sqlx](crates/axa-mysql-sqlx/README.md) | [axa-mysql-seaorm](crates/axa-mysql-seaorm/README.md) | [axa-mysql-diesel](crates/axa-mysql-diesel/README.md) | [axa-mysql-toasty](crates/axa-mysql-toasty/README.md) |
 | SQLite | [axa-sqlite-sqlx](crates/axa-sqlite-sqlx/README.md) | [axa-sqlite-seaorm](crates/axa-sqlite-seaorm/README.md) | [axa-sqlite-diesel](crates/axa-sqlite-diesel/README.md) | |
 
-- **sqlx** has no ORM: a service writes its own SQL. `AppContext::db` is the pool.
+- **sqlx** lets a service write its own SQL. `AppContext::db` is the pool. Postgres and MySQL migrations close their connection after each run, including after an error.
 - **SeaORM** adds models, schema helpers, and an easy path from Loco. `AppContext::db` is a `DatabaseConnection`.
 - **Diesel** needs no C database client library: no `libpq` or `libmysqlclient`. `AppContext::db` is a Diesel pool.
 - **Toasty** is before 1.0, and its migrations go forward only. `AppContext::db` is a `toasty::Db`. There is no SQLite Toasty crate.
@@ -186,27 +188,27 @@ Each of these gives the same things for its library:
 
 ### Other optional features
 
-- [axa-postgres-job-queue](crates/axa-postgres-job-queue/README.md) (feature `queue`): A Postgres job queue, worker pool, and recurring schedules for Axum services
-- [axa-mysql-job-queue](crates/axa-mysql-job-queue/README.md) (a crate on its own): A MySQL job queue, worker pool, and recurring schedules for Axum services
-- [axa-sqlite-job-queue](crates/axa-sqlite-job-queue/README.md) (a crate on its own): A SQLite job queue, worker pool, and recurring schedules for Axum services
-- [axa-transactional-outbox](crates/axa-transactional-outbox/README.md) (feature `outbox`, and `outbox-encryption` to seal payloads at rest): A transactional outbox and relay on Postgres for Axum services
-- [axa-cursor-pagination](crates/axa-cursor-pagination/README.md) (feature `cursor-pagination`): Signed cursor pagination with Link rel=next and no total, and LIKE escaping, for Axum services
+- [axa-postgres-job-queue](crates/axa-postgres-job-queue/README.md) (feature `queue`): A Postgres job queue with atomic batches, recorded operator actions, retries for skipped result writes and recurring schedules that advance atomically and recover stale definitions
+- [axa-mysql-job-queue](crates/axa-mysql-job-queue/README.md) (a crate on its own): A MySQL job queue with atomic batches, recorded operator actions, retries for skipped result writes and recurring schedules that advance atomically and recover stale definitions
+- [axa-sqlite-job-queue](crates/axa-sqlite-job-queue/README.md) (a crate on its own): A SQLite job queue with atomic batches, recorded operator actions, retries for skipped result writes and recurring schedules that advance atomically and recover stale definitions
+- [axa-transactional-outbox](crates/axa-transactional-outbox/README.md) (feature `outbox`, and `outbox-encryption` to seal payloads at rest): A Postgres outbox with per-relay claims, verified publishing marks, recorded outcomes, atomic payload erasure and a consumer inbox that verifies duplicates
+- [axa-cursor-pagination](crates/axa-cursor-pagination/README.md) (feature `cursor-pagination`): Signed cursor pagination with ASCII next links, no total, and LIKE escaping for Axum services
 - [axa-http-client](crates/axa-http-client/README.md) (feature `http-client`): An outbound HTTP client that refuses private, loopback, link-local, and metadata addresses, after DNS and on every redirect
 - [axa-api-tokens](crates/axa-api-tokens/README.md) (feature `api-tokens`): Opaque API tokens with a prefix, kept only as a SHA-256 hash, with scopes, expiry, and last use.
-- [axa-mail](crates/axa-mail/README.md) (feature `mail`): Mail for Axum services over lettre: SMTP, file, and memory transports, with production refusing SMTP without TLS
+- [axa-mail](crates/axa-mail/README.md) (feature `mail`): Mail over SMTP, file or memory transports. Production requires TLS. Failed NOOP checks can be retried. Rejected certificates and invalid TLS handshakes require attention
 - [axa-storage-with-apache-arrow-and-aws](crates/axa-storage-with-apache-arrow-and-aws/README.md) (feature `storage`): Object storage for Axum services over Apache Arrow's object_store: local disk, memory, and S3, refusing keys that climb out, with presigned URLs
 - [axa-webhooks](crates/axa-webhooks/README.md) (feature `webhooks`): Standard Webhooks signing and verifying, with HMAC-SHA256 and Ed25519 keys, for Axum services
 - [axa-prometheus-metrics](crates/axa-prometheus-metrics/README.md) (feature `prometheus`, and `prometheus-tokio` for Tokio runtime and task metrics): Prometheus text exposition, and request durations by route template for Axum services
-- [axa-request-rate-limit](crates/axa-request-rate-limit/README.md) (feature `ratelimit`): In-process request limits, per client or per key, and failed-login lockout for Axum services, and limits shared across replicas in Postgres or Redis (features `ratelimit-postgres`, `ratelimit-redis`)
+- [axa-request-rate-limit](crates/axa-request-rate-limit/README.md) (feature `ratelimit`): Failed-login lockout and per-client or per-key request limits with portable client address keys, and limits shared across replicas in Postgres or Redis (features `ratelimit-postgres`, `ratelimit-redis`)
 - [axa-idempotency-key](crates/axa-idempotency-key/README.md) (feature `idempotency`): Idempotency-Key handling over Postgres for Axum services
 - [axa-accepts-version-negotiation](crates/axa-accepts-version-negotiation/README.md) (feature `versioning`): Header-based API version negotiation for Axum services
-- [axa-tracing](crates/axa-tracing/README.md) (feature `tracing`): Redaction, request tracking, and asynchronous diagnostics over tracing for Axum services
+- [axa-tracing](crates/axa-tracing/README.md) (feature `tracing`): Redaction, request tracking, slow span timing and asynchronous diagnostics over tracing for Axum services
 - [axa-opentelemetry](crates/axa-opentelemetry/README.md) (feature `opentelemetry`): OTLP export of traces and request metrics for Axum services, off until an endpoint is set
-- [axa-redis-cache](crates/axa-redis-cache/README.md) (feature `redis`): A Redis cache with mandatory expiry for Axum services
+- [axa-redis-cache](crates/axa-redis-cache/README.md) (feature `redis`): A Redis cache with mandatory expiry and a bounded in-process alternative
 - [axa-openapi-docs](crates/axa-openapi-docs/README.md) (feature `openapi`): OpenAPI documents, a pinned Swagger UI, route listing, and drift checks for Axum services
 - [tls](help/post-quantum-cryptography/index.md) (feature `post-quantum-cryptography`): TLS key exchange that prefers the hybrid X25519MLKEM768; SQL Server below Encrypt=strict stays classical
 - `zstd` (feature `zstd`): Zstd response compression and request decompression beside gzip, Brotli, and deflate
-- [upload](src/upload.rs) (feature `upload`): Bounded multipart uploads, files spooled to temporary files
+- [upload](src/upload.rs) (feature `upload`): Bounded multipart uploads that skip unselected file controls and spool files to disk
 - [model](src/model.rs) (feature `model`): Model errors and validation, enabled automatically by every database feature
-- [axa-web-session](crates/axa-web-session/README.md) (feature `session`): Web sessions for Axum services over axum_session, with safe defaults
+- [axa-web-session](crates/axa-web-session/README.md) (feature `session`): Web sessions over axum_session with cookie rotation at sign-in and concurrent request handling
 - [axa-test](crates/axa-test/README.md) (a dev-dependency, not a feature): Request-level test helpers for Axa services, built on axum-test, with a check that one tenant cannot reach another's resources, boots from given settings, one test in a process of its own, and a Postgres database per test (feature `postgres-sqlx`)

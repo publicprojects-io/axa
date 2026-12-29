@@ -32,7 +32,7 @@ failed = False
 for backend in ("mysql", "sqlite"):
     path = engine(backend)
     before = source = path.read_text()
-    for name in ("check_job", "scheduled_job", "is_on", "record", "round", "supervise_loops"):
+    for name in ("check_job", "scheduled_job", "is_on", "mark_lost", "record", "round", "supervise_loops"):
         reference = shared(original, name).group()
         copy = shared(source, name)
         if copy.group() != reference:

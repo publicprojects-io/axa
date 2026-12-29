@@ -36,7 +36,7 @@ run_suite() {
       emit cargo test --features queue -- --ignored
       emit cargo test --all-features --test main -- --ignored --test-threads=1 constraint_errors::
       emit cargo test --features postgres-sqlx --test main -- --ignored row_security::
-      emit cargo test --all-features --test main -- --ignored --test-threads=1 stale_plan::
+      emit cargo test --all-features --test main -- --ignored --test-threads=1 stale_plan:: migration_lock::
       emit cargo test -p axa-test --features postgres-sqlx -- --ignored
       emit cargo test -p axa-postgres-sqlx -- --ignored --test-threads=1
       emit cargo test -p axa-postgres-seaorm -- --ignored --test-threads=1

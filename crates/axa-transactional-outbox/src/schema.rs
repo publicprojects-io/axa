@@ -190,6 +190,8 @@ $$";
 /// non-`public` schemas.
 const OWE: &str = "CREATE OR REPLACE FUNCTION axa_outbox_owe() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+DECLARE
+    changed bigint;
 BEGIN
     IF TG_TABLE_SCHEMA LIKE 'pg_temp%' OR TG_TABLE_NAME <> 'axa_outbox_events' THEN
         RAISE EXCEPTION 'axa_outbox_owe only runs on axa_outbox_events';
@@ -198,6 +200,10 @@ BEGIN
         'INSERT INTO %I.axa_outbox_owed (event_id, id, topic, key, tenant) VALUES ($1, $2, $3, $4, $5)',
         TG_TABLE_SCHEMA
     ) USING NEW.event_id, NEW.id, NEW.topic, NEW.key, NEW.tenant;
+    GET DIAGNOSTICS changed = ROW_COUNT;
+    IF changed <> 1 THEN
+        RAISE EXCEPTION 'outbox event did not create its pending row';
+    END IF;
     RETURN NULL;
 END
 $$";
@@ -210,43 +216,71 @@ const FOLLOW: &str = "CREATE OR REPLACE FUNCTION axa_outbox_follow() RETURNS tri
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
 DECLARE
     owed CONSTANT text := pg_catalog.format('%I.axa_outbox_owed', TG_TABLE_SCHEMA);
+    changed bigint;
+    applied boolean := true;
+    settled boolean;
 BEGIN
     IF TG_TABLE_SCHEMA LIKE 'pg_temp%' OR TG_TABLE_NAME <> 'axa_outbox_attempts' THEN
         RAISE EXCEPTION 'axa_outbox_follow only runs on axa_outbox_attempts';
     END IF;
+    -- A trigger may return the previous row and still count as a write.
+    -- Check what each UPDATE returned as well as how many rows it found.
     IF NEW.outcome = 'claimed' THEN
         EXECUTE 'UPDATE ' || owed || '
             SET state = ''claimed'', claim = $1, reason = NULL, sending_since = NULL,
                 held_since = NULL, recheck_at = NULL
-            WHERE event_id = $2'
-            USING NEW.claim, NEW.event_id;
+            WHERE event_id = $2
+            RETURNING state = ''claimed'' AND claim = $1 AND reason IS NULL
+                AND held_since IS NULL AND recheck_at IS NULL AND sending_since IS NULL'
+            INTO applied USING NEW.claim, NEW.event_id;
     ELSIF NEW.outcome IN ('returned', 'imported') THEN
         EXECUTE 'UPDATE ' || owed || '
             SET state = ''pending'', claim = NULL, sending_since = NULL, reason = $1,
                 retry_at = coalesce($2, $3)
-            WHERE event_id = $4'
-            USING NEW.reason, NEW.retry_at, NEW.at, NEW.event_id;
+            WHERE event_id = $4
+            RETURNING state = ''pending'' AND claim IS NULL AND reason IS NOT DISTINCT FROM $1
+                AND retry_at = coalesce($2, $3) AND sending_since IS NULL'
+            INTO applied USING NEW.reason, NEW.retry_at, NEW.at, NEW.event_id;
     ELSIF NEW.outcome IN ('rejected', 'lost') THEN
         EXECUTE 'UPDATE ' || owed || '
             SET state = ''pending'', claim = NULL, sending_since = NULL, reason = $1, charges = charges + 1,
                 retry_at = coalesce($2, $3)
-            WHERE event_id = $4'
-            USING NEW.reason, NEW.retry_at, NEW.at, NEW.event_id;
+            WHERE event_id = $4
+            RETURNING state = ''pending'' AND claim IS NULL AND reason IS NOT DISTINCT FROM $1
+                AND retry_at = coalesce($2, $3) AND sending_since IS NULL'
+            INTO applied USING NEW.reason, NEW.retry_at, NEW.at, NEW.event_id;
     ELSIF NEW.outcome IN ('failed', 'abandoned') THEN
         EXECUTE 'UPDATE ' || owed || '
             SET state = ''failed'', claim = NULL, sending_since = NULL, reason = $1, charges = charges + 1,
                 held_since = NULL, recheck_at = NULL
-            WHERE event_id = $2'
-            USING NEW.reason, NEW.event_id;
+            WHERE event_id = $2
+            RETURNING state = ''failed'' AND claim IS NULL AND reason IS NOT DISTINCT FROM $1
+                AND held_since IS NULL AND recheck_at IS NULL AND sending_since IS NULL'
+            INTO applied USING NEW.reason, NEW.event_id;
     ELSIF NEW.outcome = 'released' THEN
         EXECUTE 'UPDATE ' || owed || '
             SET state = ''pending'', claim = NULL, sending_since = NULL, reason = NULL, charges = 0, retry_at = $1
-            WHERE event_id = $2'
-            USING NEW.at, NEW.event_id;
+            WHERE event_id = $2
+            RETURNING state = ''pending'' AND claim IS NULL AND reason IS NULL
+                AND charges = 0 AND retry_at = $1 AND sending_since IS NULL'
+            INTO applied USING NEW.at, NEW.event_id;
     ELSE
         -- delivered, refused, and erased: nothing more is owed.
         EXECUTE 'DELETE FROM ' || owed || ' WHERE event_id = $1'
             USING NEW.event_id;
+    END IF;
+    GET DIAGNOSTICS changed = ROW_COUNT;
+    IF changed <> 1 OR applied IS NOT TRUE THEN
+        -- Another delivery can already have settled the event. Its payload
+        -- may also be erased after delivery, when nothing remains to delete.
+        IF NEW.outcome IN ('delivered', 'erased') THEN
+            EXECUTE 'SELECT NOT EXISTS (SELECT FROM ' || owed || ' WHERE event_id = $1)'
+                INTO settled USING NEW.event_id;
+            IF settled THEN
+                RETURN NULL;
+            END IF;
+        END IF;
+        RAISE EXCEPTION 'outbox attempt did not update its working row';
     END IF;
     RETURN NULL;
 END
@@ -259,7 +293,7 @@ $$";
 /// claimed event as being sent. Only a new attempt takes that mark away.
 /// `pg_trigger_depth()` is 1 for a statement sent directly, and 2 for one sent by
 /// `axa_outbox_owe` or `axa_outbox_follow`.
-const OWED_GUARD: &str = "CREATE OR REPLACE FUNCTION axa_outbox_owed_guard() RETURNS trigger
+const OWED_GUARD: &str = "CREATE OR REPLACE FUNCTION axa_outbox_owed_guard_v2() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
     IF TG_OP = 'TRUNCATE' THEN
@@ -287,7 +321,7 @@ $$";
 /// Keeps a lease from being dated ahead, which would keep a dead relay's claim alive
 /// for good, or moved to another claim or relay. Deleting a lease is allowed: its claim
 /// is then recovered, and the recovery is recorded.
-const LEASES_GUARD: &str = "CREATE OR REPLACE FUNCTION axa_outbox_leases_guard() RETURNS trigger
+const LEASES_GUARD: &str = "CREATE OR REPLACE FUNCTION axa_outbox_leases_guard_v2() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
     IF NEW.heard_at > clock_timestamp() THEN
@@ -329,13 +363,13 @@ const PAYLOADS_REFUSE_TRUNCATE: &str =
 
 const OWED_GUARD_ROWS: &str = "CREATE OR REPLACE TRIGGER axa_outbox_owed_guard
     BEFORE INSERT OR UPDATE OR DELETE ON axa_outbox_owed
-    FOR EACH ROW EXECUTE FUNCTION axa_outbox_owed_guard()";
+    FOR EACH ROW EXECUTE FUNCTION axa_outbox_owed_guard_v2()";
 const OWED_GUARD_TRUNCATE: &str = "CREATE OR REPLACE TRIGGER axa_outbox_owed_refuse_truncate
     BEFORE TRUNCATE ON axa_outbox_owed
-    FOR EACH STATEMENT EXECUTE FUNCTION axa_outbox_owed_guard()";
+    FOR EACH STATEMENT EXECUTE FUNCTION axa_outbox_owed_guard_v2()";
 const LEASES_GUARD_ROWS: &str = "CREATE OR REPLACE TRIGGER axa_outbox_leases_guard
     BEFORE INSERT OR UPDATE ON axa_outbox_leases
-    FOR EACH ROW EXECUTE FUNCTION axa_outbox_leases_guard()";
+    FOR EACH ROW EXECUTE FUNCTION axa_outbox_leases_guard_v2()";
 
 // `ENABLE ALWAYS` keeps the refusals on when `session_replication_role` is `replica`,
 // which otherwise turns triggers off.
@@ -350,16 +384,40 @@ const ALWAYS_ATTEMPTS: &str = "ALTER TABLE axa_outbox_attempts
 const ALWAYS_PAYLOADS: &str = "ALTER TABLE axa_outbox_payloads
     ENABLE ALWAYS TRIGGER axa_outbox_payloads_guard,
     ENABLE ALWAYS TRIGGER axa_outbox_payloads_refuse_truncate";
-const ALWAYS_OWED: &str = "ALTER TABLE axa_outbox_owed
-    ENABLE ALWAYS TRIGGER axa_outbox_owed_guard,
-    ENABLE ALWAYS TRIGGER axa_outbox_owed_refuse_truncate";
-const ALWAYS_LEASES: &str =
-    "ALTER TABLE axa_outbox_leases ENABLE ALWAYS TRIGGER axa_outbox_leases_guard";
+const ALWAYS_TIME_GUARDS: &str = "DO $$
+BEGIN
+    ALTER TABLE axa_outbox_owed
+        ENABLE ALWAYS TRIGGER axa_outbox_owed_guard,
+        ENABLE ALWAYS TRIGGER axa_outbox_owed_refuse_truncate;
+    ALTER TABLE axa_outbox_leases ENABLE ALWAYS TRIGGER axa_outbox_leases_guard;
+END
+$$";
+
+// Old setup also replaces the triggers, so a new function name alone would not
+// protect them. Once all three triggers use v2, reserve the old signatures as
+// version numbers. Postgres refuses CREATE OR REPLACE with a different return
+// type. Never drop a function from another schema or cascade to other objects.
+const RETIRE_TIME_GUARDS: &str = "DO $retire$
+DECLARE
+    guard text;
+BEGIN
+    FOREACH guard IN ARRAY ARRAY['axa_outbox_owed_guard', 'axa_outbox_leases_guard'] LOOP
+        IF EXISTS (SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+                   WHERE n.nspname = current_schema() AND p.proname = guard
+                     AND p.pronargs = 0 AND p.prorettype = 'trigger'::regtype) THEN
+            EXECUTE format('DROP FUNCTION %I.%I()', current_schema(), guard);
+        END IF;
+        EXECUTE format('CREATE OR REPLACE FUNCTION %I.%I() RETURNS integer
+                        LANGUAGE sql IMMUTABLE RETURN 2', current_schema(), guard);
+    END LOOP;
+END
+$retire$";
 
 /// The statements that make the outbox's tables, indexes, functions, and triggers, in
 /// order, each safe to repeat. A service whose role may not change the schema runs these
 /// in a migration, and calls [`Outbox::connect_existing`](crate::Outbox::connect_existing).
-/// They need Postgres 14 or later.
+/// Run all statements in one transaction on Postgres 14 or later. Older relays
+/// that try to reinstall the retired time guards will fail at setup.
 pub const SETUP_STATEMENTS: [&str; 37] = [
     EVENTS,
     PAYLOADS,
@@ -396,8 +454,8 @@ pub const SETUP_STATEMENTS: [&str; 37] = [
     ALWAYS_EVENTS,
     ALWAYS_ATTEMPTS,
     ALWAYS_PAYLOADS,
-    ALWAYS_OWED,
-    ALWAYS_LEASES,
+    ALWAYS_TIME_GUARDS,
+    RETIRE_TIME_GUARDS,
 ];
 
 /// Triggers [`Outbox::connect_existing`](crate::Outbox::connect_existing) requires,

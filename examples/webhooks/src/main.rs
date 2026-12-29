@@ -76,8 +76,8 @@ async fn billing(Verified { delivery, body }: Verified) -> Result<Response> {
     let Ok(event) = serde_json::from_slice::<Event>(&body) else {
         return bad_request("the delivery is not a billing event");
     };
-    // A real service records `delivery.id` for the five-minute window, and does
-    // nothing for an id it has seen, as a delivery may come twice.
+    // A real service records `delivery.id` with the change and ignores duplicates
+    // throughout the sender's retry period plus the timestamp tolerance.
     tracing::info!(id = %delivery.id, kind = %event.kind, "webhook_received");
     format::json(serde_json::json!({ "received": delivery.id }))
 }

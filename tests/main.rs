@@ -11,6 +11,13 @@ mod field_budget;
 mod idempotency;
 mod maud_policy;
 mod metadata_sync;
+#[cfg(all(
+    feature = "postgres-sqlx",
+    feature = "postgres-diesel",
+    feature = "postgres-seaorm",
+    feature = "postgres-toasty"
+))]
+mod migration_lock;
 mod minijinja_policy;
 mod other_databases;
 #[cfg(all(

@@ -12,11 +12,33 @@ does this at boot. Allow time for rebuilding `axa_outbox_owed_line` on large
 backlogs. The migration changes the index and guard functions and leaves
 the event and attempt records intact. A second run keeps the new index.
 
+Stop older relays before migration. With the original 0.6.0 setup, a
+pre-0.6.0 relay restarting with `Outbox::connect` can put the old lease
+guard back and block new claims. Stop that relay and repeat setup to recover.
+
+When deploying the versioned guards, rerun setup even on a 0.6.0 database.
+Setup also updates the triggers that maintain `axa_outbox_owed`. They check
+each required change to the working table. A relay now refuses an attempt
+trigger that only checks a row count, as a trigger that returns the old row
+can report success without changing the state. Run setup again if
+`connect_existing` reports `axa_outbox_events_owe` or `axa_outbox_attempts_follow`.
+The migration moves the triggers to the new functions and reserves the old
+function signatures. An older binary running its own setup now fails with
+Postgres error `42P13` and leaves the new guards intact. Upgrade that binary
+before restarting it. For a rollback, check that the older binary can use
+`Outbox::connect_existing` against the migrated schema before switching traffic.
+
 The lease guard now accepts the time the relay actually inserts the lease.
 The hold guard counts 24 elapsed hours across daylight saving changes.
 The new relay refuses the older guards at boot. The built-in loop keeps
 reporting in while it marks a publish, records the outcome and returns
-untried events. A custom loop must still call `heartbeat` throughout a batch.
+untried events. In a custom loop, keep the claiming `Outbox` or a clone for
+`publishing`, `heartbeat` and outcomes. Call `heartbeat` throughout the batch.
+A separately opened relay cannot report on those claims. Roll back the
+transaction if any outcome fails.
+
+Check that the consumer can read `axa_inbox.event_id` to verify duplicates.
+If `inbox::seen` fails, roll back and leave the event unacknowledged.
 
 ## Job queues
 
@@ -40,7 +62,10 @@ On all three engines, the first successful sync of a schedule by a new
 queue instance may change its interval or cron pattern. Subsequent ticks
 skip a definition that has since changed. Stop old binaries before changing
 the cadence, and avoid restarting a superseded version during deployment.
-A newly started instance has no way to know the release order.
+A newly started instance has no way to know the release order. On 0.31 and
+0.32.0, if the replacement stops, restart a worker with the intended definition
+to resume its schedule. See [Changing a schedule](../background-jobs/index.md#changing-a-schedule)
+for recovery in later versions.
 
 A job claimed during shutdown keeps its attempt number so that a late
 write cannot change the next run. Its limit increases by one up to

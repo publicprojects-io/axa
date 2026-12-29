@@ -470,9 +470,13 @@ pub async fn health(
     ready: bool,
     port: Option<u16>,
 ) -> Result<()> {
-    health_from(environment, defaults, ready, port, |name| {
-        std::env::var(name).ok()
-    })
+    health_from(
+        environment,
+        defaults,
+        ready,
+        port,
+        crate::config::process_var,
+    )
     .await
 }
 
@@ -554,7 +558,13 @@ pub async fn probe(binding: &str, port: u16, path: &str, timeout: Duration) -> R
             line.strip_prefix(b"HTTP/1.1 ")
                 .or_else(|| line.strip_prefix(b"HTTP/1.0 "))
         })
-        .filter(|rest| rest.get(3) == Some(&b' '))
+        // The reason phrase permits horizontal tabs, visible text and obs-text.
+        .filter(|rest| {
+            rest.get(3) == Some(&b' ')
+                && rest
+                    .iter()
+                    .all(|byte| *byte == b'\t' || !byte.is_ascii_control())
+        })
         .and_then(|rest| rest.get(..3))
         .and_then(|code| axum::http::StatusCode::from_bytes(code).ok())
         .map(|code| code.as_u16());
@@ -893,6 +903,10 @@ mod tests {
             (b"HTTP/1.1 503 Down\r\n\r\n", false),
             (b"HTTP/1.1 200", false),
             (b"HTTP/1.1 2000 wrong\r\n\r\n", false),
+            (b"HTTP/1.1 200 OK\rbroken\r\n", false),
+            (b"HTTP/1.1 200 \0\r\n", false),
+            (b"HTTP/1.1 200 \x7f\r\n", false),
+            (b"HTTP/1.1 200 \t\xff\r\n", true),
             (b"HTTP/1.0 200 OK\r\nContent-Length: 1\r\n\r\n\xff", true),
         ] {
             for split in [0, 11] {

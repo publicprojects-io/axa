@@ -3,7 +3,6 @@
 use std::fmt::Write as _;
 
 use axum::{
-    Json,
     body::Body,
     http::{HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
@@ -16,9 +15,10 @@ use crate::Result;
 ///
 /// # Errors
 ///
-/// Infallible in practice; fallible to match how handlers compose it.
+/// Returns the serialization error so the normal error handler can log it.
 pub fn json<T: Serialize>(value: T) -> Result<Response> {
-    Ok(Json(value).into_response())
+    let body = serde_json::to_vec(&value)?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
 /// A `200` with an empty JSON object.
@@ -255,6 +255,24 @@ mod tests {
         let response = json(serde_json::json!({ "a": 1_i32 })).unwrap();
         assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
         assert_eq!(body_text(response).await, r#"{"a":1}"#);
+    }
+
+    #[tokio::test]
+    async fn a_json_encoder_failure_is_an_internal_error_without_the_stack() {
+        struct Broken;
+        impl Serialize for Broken {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                _: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("private encoder detail"))
+            }
+        }
+        let error = json(Broken).unwrap_err();
+        assert!(matches!(error, crate::Error::JSON(_)));
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!body_text(response).await.contains("private encoder detail"));
     }
 
     #[tokio::test]

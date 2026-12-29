@@ -129,12 +129,14 @@ pub async fn enqueue_job_on<'e, E: PgExecutor<'e>>(executor: E, job: &NewJob) ->
         .to_string())
 }
 
-/// Add every job in `jobs` on `connection`, returning their ids in order. On a
-/// transaction they commit or roll back together.
+/// Add every job in `jobs` on `connection`, returning their ids in order.
+/// Pass a sqlx transaction for an atomic batch. The queue uses a savepoint so
+/// an insert failure leaves the caller's other writes intact.
 ///
 /// # Errors
 ///
-/// Fails on a database error.
+/// Fails on invalid job data or a database error. A bare connection can retain
+/// earlier inserts on a database error.
 pub async fn enqueue_all_on(connection: &mut PgConnection, jobs: &[NewJob]) -> Result<Vec<String>> {
     let ids = axa_postgres_job_queue::enqueue_all_on(connection, jobs).await?;
     Ok(ids.iter().map(Uuid::to_string).collect())

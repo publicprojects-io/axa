@@ -243,6 +243,33 @@ mod shared {
     }
 
     #[tokio::test]
+    #[ignore = "needs AXA_TEST_DB_URL and resets the test schema"]
+    async fn pending_is_read_only_with_and_without_history() {
+        let writer = fresh().await;
+        let reader = super::connect(&super::PoolConfig {
+            read_only: true,
+            ..super::PoolConfig::new(std::env::var("AXA_TEST_DB_URL").unwrap())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            pending::<Migrator>(&reader).await.unwrap(),
+            ["m0001_people", "m0002_notes"]
+        );
+        assert!(
+            !SchemaManager::new(&reader)
+                .has_table("seaql_migrations")
+                .await
+                .unwrap()
+        );
+        migrate::<Migrator>(&writer).await.unwrap();
+        assert_eq!(
+            pending::<Migrator>(&reader).await.unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[tokio::test]
     #[ignore = "needs AXA_TEST_DB_URL"]
     async fn migrations_apply_revert_and_list_what_is_pending() {
         let db = fresh().await;

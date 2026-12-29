@@ -18,6 +18,12 @@ secret. `shared::Store::connect_redis` installs `aws-lc-rs` for `rediss://` URLs
 prefers the hybrid group with `post-quantum-cryptography`). `WhenDown` makes the service
 say what an outage of the store does: let requests through, or refuse them with a `503`.
 
+Concurrent login failures keep an allowed verdict. The first 429 carries
+`first_refusal`. Across replicas, `by_client_shared` uses the address octets
+in network order. This preserves little-endian counts. Upgrade older
+big-endian replicas together at a window boundary, as their old counts
+use different keys. Custom keys must supply the same `Hash` input everywhere.
+
 ## License
 
 See [LICENSE.md](https://github.com/publicprojects-io/axa/blob/main/LICENSE.md).

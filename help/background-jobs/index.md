@@ -165,8 +165,23 @@ fn timeout() -> Option<Duration> {
 # }
 ```
 
-A timed-out job follows the same rule as any failure: it is tried again only if it has
-attempts left. There is no default limit, and none is taken from a schedule's interval.
+The queue retries a timed-out job only if it has attempts left. There is no
+default limit, and none is taken from a schedule's interval.
+
+In `BackgroundAsync` the timer starts after the delay. A zero timeout allows
+only work ready on the first poll. A timeout drops the future at a yield point,
+so keep blocking work off the runtime. Look up failures, timeouts and panics
+by the returned job id in the log. This mode has no retries and loses queued
+work on restart. `ForegroundBlocking` runs directly without the timer.
+
+## Queue a batch
+
+Use `queue.enqueue_all(&jobs)` for an atomic batch. To include a batch in a
+larger change, pass a transaction opened through sqlx to
+`queue::enqueue_all_on(&mut tx, &jobs)`. A savepoint keeps a failed batch
+from leaving some jobs queued or losing earlier writes in the transaction.
+A bare connection checks the whole batch before starting, but each successful
+insert can commit before a later one fails at the database.
 
 ## A job for a tenant
 
@@ -242,6 +257,10 @@ transaction.commit().await?;
 # }
 ```
 
+A savepoint protects the job change. If the database refuses the act, the
+operation returns an error and the job keeps its previous state. A transaction
+that the database itself aborted, as in a deadlock, must be retried in full.
+
 There is no form that takes a pool. An act that does not apply, such as cancelling a
 job already running, answers `false`, changes nothing, and keeps no act. A `retry` of a
 failed job is kept as `retried`, and of one in review as `released`.
@@ -255,6 +274,14 @@ not a sentence about the customer.
 `TRUNCATE` from any role, even with `session_replication_role` set to `replica`. An act
 names its job by id, with no foreign key, and keeps the job's name and attempts, so it
 outlives the job's row. `queue.acts(&id)` reads them for your own review screens.
+
+## When the database skips a write
+
+A handler starts only after the claim puts the job in `running`. If the
+database skips a completion, failure or retry while the worker still owns
+the claim, the worker retries the write without calling the handler again.
+It also retries a skipped review mark while the job still needs one.
+An operator's release or retry takes precedence.
 
 ## Lost jobs
 
@@ -322,6 +349,9 @@ Two jobs that every service with these crates should schedule:
 Each due time becomes one job, so its retries, status, time limit, and recovery are the
 queue's. Across any number of worker processes, each due time is queued once: the
 schedule's row is locked while its job is queued, in the same transaction.
+Before commit the queue checks the job id and the next due time or end of
+the schedule. If that update was skipped, the job rolls back. The schedule
+stays due and the other schedules still get their turn.
 
 - **No drift.** The next time is counted from when the last was due.
 - **Missed times run once.** After every process was down for a day, one job is queued,
@@ -390,8 +420,14 @@ boot: `Schedule::every`, `Schedule::cron` and `Queue::schedule` return it.
 
 ### Changing a schedule
 
-The first sync by a new queue can replace the stored pattern or interval.
+The first successful sync by a new queue can replace the stored pattern or
+interval. If the database skips that change, the next tick can try again
+immediately.
 A running queue checks the definition under lock and skips a mismatch.
+Only a matching replica refreshes `seen_at`. If a deployment changes a schedule
+and then stops, a surviving replica can restore its own definition on the first
+sync after `stale_minutes` has elapsed on the database clock. Keep the polling
+interval below that threshold on all replicas and use the same threshold on each.
 The database cannot identify which binary is newer. Stop old binaries
 before changing cadence and keep them from restarting. See
 [Upgrading to 0.31](../upgrading-to-0.31/index.md) for index checks.

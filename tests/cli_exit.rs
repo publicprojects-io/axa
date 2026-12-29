@@ -36,7 +36,19 @@ fn main() -> ExitCode {
                 });
             return cli::exit_code(refused.map(|_| ()));
         }
-        // A `main` that runs `check`, on settings from the process.
+        // Both commands take settings from the process.
+        Ok("health") => {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            return cli::exit_code(runtime.block_on(cli::health(
+                &Environment::Production,
+                &Defaults::default(),
+                false,
+                Some(1),
+            )));
+        }
         Ok("check") => {
             return cli::exit_code(cli::check(&Environment::from_env(), &Defaults::default()));
         }
@@ -156,6 +168,9 @@ fn parent() {
         assert_eq!(text(&output.stdout).is_empty(), refused, "{app_env}");
     }
 
+    #[cfg(unix)]
+    health_rejects_non_utf8_settings();
+
     // A refused start, handed to `cli::exit_code`, exits 1 with the message alone on
     // stderr: one line, and none of Rust's debug form. An accepted one exits 0, silent.
     let output = child("exit_code", &[], "production");
@@ -170,4 +185,19 @@ fn parent() {
     assert_eq!(text(&output.stderr), "");
 
     println!("cli_exit: ok");
+}
+
+#[cfg(unix)]
+fn health_rejects_non_utf8_settings() {
+    use std::os::unix::ffi::OsStringExt as _;
+    let output = Command::new(std::env::current_exe().unwrap())
+        .env_clear()
+        .env(ROLE, "health")
+        .env("DB_URL", "postgres://localhost/service")
+        .env("PORT", std::ffi::OsString::from_vec(vec![0xff]))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1_i32));
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("PORT"), "{stderr}");
 }

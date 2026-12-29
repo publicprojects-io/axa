@@ -4,7 +4,7 @@
 
 use axa_mail::{Mailer, Message};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
 };
 
@@ -64,6 +64,10 @@ async fn the_file_transport_writes_one_file_per_message() {
 
 /// A server that takes one message, and hands back what it was sent.
 async fn smtp_server() -> (u16, tokio::task::JoinHandle<String>) {
+    smtp_with_noop(b"250 ok\r\n").await
+}
+
+async fn smtp_with_noop(noop: &'static [u8]) -> (u16, tokio::task::JoinHandle<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move {
@@ -87,6 +91,7 @@ async fn smtp_server() -> (u16, tokio::task::JoinHandle<String>) {
             let verb = line.get(..4).unwrap_or("").to_ascii_uppercase();
             let reply: &[u8] = match verb.as_str() {
                 "EHLO" => b"250-test\r\n250 8BITMIME\r\n",
+                "NOOP" => noop,
                 "DATA" => {
                     in_data = true;
                     b"354 go on\r\n"
@@ -119,6 +124,23 @@ async fn the_smtp_transport_sends_to_the_server() {
     assert!(seen.contains("MAIL FROM:<accounts@example.com>"), "{seen}");
     assert!(seen.contains("RCPT TO:<someone@example.org>"), "{seen}");
     assert!(seen.contains("Subject: Over SMTP"), "{seen}");
+}
+
+#[tokio::test]
+async fn a_421_on_noop_is_retryable() {
+    let (port, server) = smtp_with_noop(b"421 private diagnostic\r\n").await;
+    let mailer = Mailer::from_url(&format!("smtp://127.0.0.1:{port}"), false).unwrap();
+    let error = mailer.ping().await.unwrap_err();
+    assert!(matches!(error, axa_mail::Error::Noop), "{error:?}");
+    assert!(error.is_transient());
+    assert!(!format!("{error} {error:?}").contains("private"));
+    assert!(std::error::Error::source(&error).is_none());
+    drop(mailer);
+    let seen = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(seen.contains("NOOP"), "{seen}");
 }
 
 #[tokio::test]
@@ -363,6 +385,51 @@ fn only_one_plain_address_is_safe() {
         long.as_str(),
     ] {
         assert!(!axa_mail::address_is_safe(unsafe_), "{unsafe_:?}");
+    }
+}
+
+/// A relay that speaks cleartext even after the client starts TLS.
+async fn invalid_tls_server(starttls: bool) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut read = BufReader::new(read);
+        if starttls {
+            let mut command = String::new();
+            write.write_all(b"220 test ESMTP\r\n").await.unwrap();
+            read.read_line(&mut command).await.unwrap();
+            assert!(command.starts_with("EHLO"));
+            write
+                .write_all(b"250-test\r\n250 STARTTLS\r\n")
+                .await
+                .unwrap();
+            command.clear();
+            read.read_line(&mut command).await.unwrap();
+            assert_eq!(command, "STARTTLS\r\n");
+            write.write_all(b"220 ready\r\n").await.unwrap();
+        }
+        // Wait for the client hello so the SMTP reader cannot buffer the reply.
+        read.read_u8().await.unwrap();
+        write.write_all(b"500 expected SMTP\r\n").await.unwrap();
+        let _ = tokio::io::copy(&mut read, &mut tokio::io::sink()).await;
+    });
+    port
+}
+
+#[tokio::test]
+async fn invalid_tls_is_not_a_temporary_connection_failure() {
+    for url in [
+        format!("smtps://127.0.0.1:{}", invalid_tls_server(false).await),
+        format!(
+            "smtp://127.0.0.1:{}?tls=required",
+            invalid_tls_server(true).await
+        ),
+    ] {
+        let mailer = Mailer::from_url(&url, true).unwrap();
+        let error = mailer.ping().await.unwrap_err();
+        assert!(!error.is_transient(), "{url} {error:?}");
     }
 }
 

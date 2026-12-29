@@ -466,3 +466,27 @@ async fn recreating_drops_views_and_types_and_keeps_what_an_extension_owns() {
     }
     run("DROP EXTENSION pg_stat_statements").await;
 }
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL and resets the test schema"]
+async fn pending_is_read_only_with_and_without_history() {
+    let writer = pool().await;
+    dangerously_recreate(&writer, migrations()).await.unwrap();
+    diesel::sql_query("DROP TABLE __diesel_schema_migrations")
+        .execute(&mut writer.get().await.unwrap())
+        .await
+        .unwrap();
+    let reader = connect(&PoolConfig {
+        read_only: true,
+        ..PoolConfig::new(std::env::var("AXA_TEST_DB_URL").unwrap())
+    })
+    .await
+    .unwrap();
+    assert_eq!(pending(&reader, migrations()).await.unwrap().len(), 2);
+    assert!(!table_exists(&reader, "__diesel_schema_migrations").await);
+    dangerously_recreate(&writer, migrations()).await.unwrap();
+    assert_eq!(
+        pending(&reader, migrations()).await.unwrap(),
+        Vec::<String>::new()
+    );
+}

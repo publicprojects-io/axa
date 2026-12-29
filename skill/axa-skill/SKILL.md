@@ -73,7 +73,7 @@ read. It needs Rust 1.99 or newer, on edition 2024.
 | PASETO bearer tokens and ABAC | `paseto` |
 | Browser sessions | `session` |
 | HTML templates | `maud`, checked by the compiler, with `maud = "0.28"` beside it, or `minijinja` (Jinja2) or `tera`, loaded from files |
-| Redis cache with mandatory expiry | `redis` |
+| Redis cache with mandatory expiry and a 32 MiB in-process option | `redis` |
 | Signed cursor pages, no total, and `LIKE` escaping | `cursor-pagination` |
 | OpenAPI documents and Swagger UI | `openapi` |
 | Redaction, request tracking, async diagnostics | `tracing` |
@@ -156,6 +156,18 @@ In production, where Axa does not migrate at boot, name the migrations with
 `ctx.health_checks = ctx.health_checks.migrations(...)`, passing a closure that calls
 your database crate's `pending`. Readiness and startup then fail, naming `migrations`,
 until they have run, and `server::run_once_migrated` holds the workers back too.
+For Diesel and SeaORM give the readiness role read access to the migration
+history table. It needs no schema creation rights. With no table yet, every
+migration is pending. The SeaORM adapters require `sea-orm-migration` 2.0.4 or later.
+
+Axa Postgres replicas wait 50 ms in Tokio between lock attempts, with no database
+snapshot held. Enable the time driver on a manually built Tokio runtime. Upgrade
+all replicas before relying on this during concurrent index builds.
+An older waiter can still hold up the build.
+
+SQLite Diesel shares a named database such as `sqlite://orders?mode=memory`
+between connections in the process. Use `sqlite::memory:` to isolate each pool
+or `cache=private` to isolate individual connections.
 
 Put `CREATE INDEX CONCURRENTLY` and other SQL that cannot run in a transaction in an
 `axa_postgres_sqlx::Background` migration, starting with `DROP INDEX CONCURRENTLY IF
@@ -203,9 +215,16 @@ with `cli.config(&environment, &defaults)`, which uses `Config::for_task` for a 
 answer `Command::Task` with `tasks.run_or_list(name.as_deref(), &ctx, &params)`. `service health` is the container's
 health check in an image with no `curl`, including the rootless Podman `FROM scratch`
 recipe in `templates/service-template/Containerfile` (see
-`help/containerization-with-podman/index.md`).
+`help/containerization-with-podman/index.md`). It requires a complete HTTP/1.0 or
+HTTP/1.1 status line within 8192 bytes. A control character other than a tab in
+the reason phrase fails the probe. The body can contain arbitrary bytes.
 
 ## Writing handlers
+
+Use `format::json(value)?` to propagate serialization failures. Model validation
+and `FormContext::validation` report nested fields as `address.postcode` or
+`contacts[1].email`. An unselected browser file input counts toward the part
+limit only. Cursor links percent-encode raw UTF-8 in paths and filters.
 
 - Return `axa::Result<T>`. A failed database call then answers a generic `500`, and the
   real error goes only to the log. Do not build your own error text from a database
@@ -304,7 +323,8 @@ Production fails closed, and these are the usual first-deploy surprises:
   `server::MAX_CONNECTIONS`. The internal port has a limit of its own.
 - `INTERNAL_PORT` serves the health routes and `/metrics.prom` on a port of their own,
   which the main port then answers `404`. Point the probes and the scraper at it. It
-  takes no PROXY header, as nothing reaches it through the balancer.
+  takes no PROXY header, as nothing reaches it through the balancer. Wrong-port
+  404s have request ids, default security headers and request logs.
 - `PROXY_PROTOCOL_FROM` lists a layer-4 load balancer's ranges. Their connections must
   start with a PROXY header, version 1 or 2, and the client it names is the address a
   handler sees. Anyone else's connection is served without reading one.
@@ -357,6 +377,10 @@ a `down` does not protect `db reset`.
 
 ## Connections
 
+Postgres and MySQL sqlx migrations take a connection out of the pool and close
+it when the operation ends, including after errors. Allow room for that connection.
+Request errors keep their request id and route even at warning and error levels.
+
 The server speaks HTTP/1 alone, and expects TLS to end in front of it. Keep
 `KEEP_ALIVE_TIMEOUT_SECONDS`, 75 by default, above any load balancer's idle timeout, and
 `MAX_CONNECTIONS`, 10,000 by default, twice over with `INTERNAL_PORT`, under the process's
@@ -391,10 +415,14 @@ stops reading a response is dropped after `SEND_STALL_TIMEOUT_SECONDS`, 60 by de
 - `Queue::connect` runs DDL at boot. Where a service's role may not, run
   `queue::SETUP_STATEMENTS` in a migration and call `Queue::connect_existing`.
 - From 0.31, check migrated Postgres and SQLite queues for
-  extra unique indexes that retain completed keys. Only a queue's first sync
-  can replace a schedule definition. Stop old versions before changing it.
+  extra unique indexes that retain completed keys. A queue can replace a schedule
+  on first sync or once the stored definition has gone unseen for `stale_minutes`.
+  Stop old versions before changing the cadence. If the database skips a
+  replacement, the next tick can try again immediately.
 - `QueueOptions::workers` is how many jobs a process runs at once. `queue.limit::<_, W>(n)`
   holds one job type below that, per process, not across replicas.
+- With `BackgroundAsync`, a timeout starts after the delay. Errors and panics
+  appear under the job id in the log. Use the queue if work must survive a restart.
 - A job has **no time limit unless its worker sets `timeout`**. Delay with `perform_in`,
   or build a job with `queue::job::<W, _>(&args)?` and `run_at`, `priority`, `timeout`.
   Every time the queue takes or gives, in `run_at`, `first_at`, `JobInfo`, `ScheduleInfo`,
@@ -404,11 +432,18 @@ stops reading a response is dropped after `SEND_STALL_TIMEOUT_SECONDS`, 60 by de
 - Keep the id `perform_later` returns to call `queue.job`, `queue::cancel`, or
   `queue::retry`. Expose them only behind the service's own authorisation, and never
   send a job's error text to a client.
+- For atomic batches use `queue.enqueue_all(&jobs)`, or pass a transaction
+  opened through sqlx to `queue::enqueue_all_on`. An insert on a bare
+  connection can commit before another fails.
 - **A person's act is a record.** `queue::cancel(&mut tx, &id, by, reason)` and
   `queue::retry(&mut tx, &id, by, reason)` take the caller's transaction, and append the
   act to the insert-only `axa_job_acts`. Write the service's audit row on the same
   transaction. `by` and `reason` are codes of at most 200 characters with no line
   breaks. `queue.acts(&id)` reads them, after the job's row is gone too.
+  A failed act rolls back the job change. An occupied job key returns
+  `false` on retry. A failure to record the retry returns an error.
+- A handler runs only for a job that entered `running`. The worker retries
+  skipped result and review writes without repeating the handler.
 - A job lost with its worker, by a crash or a forced stop, waits in `needs_review`.
   Return `true` from `BackgroundWorker::safe_to_repeat`, or call
   `NewJob::safe_to_repeat`, only for work that may be done again, even while the lost
@@ -420,7 +455,8 @@ stops reading a response is dropped after `SEND_STALL_TIMEOUT_SECONDS`, 60 by de
 - **Schedules** are `queue.every::<_, W>("name", interval, &args)?`, or
   `queue.cron::<_, W>("name", "0 2 * * *", &args)?` in UTC, in code, never config.
   Each due time is queued once across replicas, missed times come to one job, and a time
-  is skipped while the last job runs. Schedule the `axa-idempotency-key` sweep this way. A
+  is skipped while the last job runs. A tick rolls its job back if the schedule
+  fails to advance. Schedule the `axa-idempotency-key` sweep this way. A
   schedule removed from code is archived, and returns if put back. A bounded cron pattern
   whose final time has run commits that job and sets `ScheduleInfo::ended_at`, reactivating
   if its pattern or interval changes.
@@ -518,16 +554,33 @@ every change.
   as `Claimed::tenant`, to route by, and order is kept per tenant, topic, and key.
 - Delivery is at least once, so a consumer must dedupe on `event_id`:
   `outbox::inbox::seen(&mut transaction, event_id)` in the consumer's transaction.
+  Allow the consumer to read `axa_inbox.event_id`. On error roll back and retry
+  without acknowledging the event.
+- For a custom relay loop keep the claiming `Outbox` or a clone for publishing,
+  heartbeats and outcomes. A new `Outbox::connect` or `connect_existing`
+  call creates a different relay. Roll back
+  the transaction if any outcome fails, including a skipped write.
+  `heartbeat` counts distinct leases that took the new time. Shutdown while
+  waiting for the publishing mark returns that event without sending it.
+- Relay logs use SQLSTATE or a fixed category for errors. Read `attempt.reason`
+  in the audit callback when needed. Debug output omits it because it can
+  quote the event.
 - Watch `Outbox::stats`: `failed` and `tampered` need a person, and `held` with
   `oldest_held` shows a forgotten hold. Put a failed event back with
   `outbox::release(&mut transaction, event_id, by, reason)`.
 - Nothing is swept. Erase a payload with `outbox::erase(&mut transaction, event_id, by,
-  reason)`, which keeps who and why. It fails with `Refused::InFlight` while the event
-  is being published: try again later. A relay loop of your own calls
+  reason)`, which keeps who and why. Dropping the operation between writes
+  rolls the erasure back. On `Refused::InFlight`, retry that event later.
+  On Postgres `40001`, restart the transaction with a fresh snapshot.
+  A relay loop of your own calls
   `Outbox::publishing` before each publish, and publishes only on `true`. Prefer an id
   to a snapshot, and never put a secret in a payload.
-- When upgrading from 0.30, rerun the outbox setup statements for the
-  lease and hold guards and the tenant index. The built-in relay reports
+- Setup checks the triggers that update `axa_outbox_owed` after each event
+  or attempt. A skipped change to the working row aborts the write.
+  `connect_existing` refuses an attempt trigger that checks only a row count.
+- Stop old relays and rerun the outbox setup in one transaction, including
+  on a database set up by 0.6.0. Older setup then fails with `42P13` before it
+  can replace the versioned lease and hold guards. The built-in relay reports
   in throughout settlement. A custom relay must keep doing this itself.
 - `Outbox::connect` runs DDL at boot. Where a service's role may not, run
   `outbox::SETUP_STATEMENTS` in a migration and call `Outbox::connect_existing`, which
@@ -535,6 +588,13 @@ every change.
   never edit it, and if it is ever wrong, run `outbox::REBUILD_OWED_STATEMENTS`.
 
 ## Authentication
+
+For browser sessions, use `axa::session::layer` and call `sign_in` when the user
+signs in. If a second handler is still using the previous session when sign-in
+replaces it, the layer leaves the new cookies alone. Keep session cookie handling
+in the layer. Finish the request after `sign_out` and use a separate request to sign
+in again. Schedule `store.cleanup().await` for each database store and retry failures
+if expired rows must be removed on a schedule.
 
 `axa-keycloak-auth` and `axa-paseto-auth` both give a `Guard`, a `middleware`, and an `AuthUser`
 extractor over ABAC policy. Every path is protected unless it is listed as public, and
@@ -650,11 +710,21 @@ path)`, without booting anything.
   plain `reqwest::Client`, which goes wherever it is pointed.
 - Sign a webhook with `axa::webhooks::Signer` and send its headers, with the same id on
   every retry. Verify one by taking `Verified` in the handler, with the `Verifier`
-  put in `ctx.shared_store` (or in a state of the service's own); the body it gives is exactly what was signed. Record each delivery id for
-  the five-minute window, as a delivery may be sent twice within it.
+  put in `ctx.shared_store` or the service's own state. Record each delivery id with
+  the change and keep it for the sender's retry period plus the timestamp tolerance.
+  A retry can carry a new timestamp.
 
 ## Observability
 
+- Several `SlowSpans` layers can set independent thresholds. Nested entries
+  count as busy once until the last exit.
+- A failed SMTP readiness probe can return `axa_mail::Error::Noop` when the
+  transport gives no reply code. Retry the probe. An invalid TLS handshake
+  or certificate makes `Error::is_transient()` return `false` even if the
+  transport reports a connection error.
+- For login lockout, audit `first_refusal` on the first 429. Concurrent 401s
+  remain allowed. Shared client keys retain little-endian counts on upgrade.
+  Schedule upgrades from older big-endian builds at a window boundary.
 - `logger::init` writes logs. `logger::init_with` adds layers beside them, which is how
   `axa-opentelemetry` joins in.
 - `axa-opentelemetry` exports nothing until `OTLP_ENDPOINT` is set, and refuses plain

@@ -23,8 +23,8 @@
 //!   off on one connection, and turns them back on. MySQL has no `CASCADE` for
 //!   `TRUNCATE`, so rows in other tables that point at the emptied ones stay:
 //!   name every table that should be emptied.
-//! - [`dangerously_recreate`] drops every base table in `DATABASE()`, with
-//!   foreign key checks off. Views, routines, and events are left alone. MySQL
+//! - [`dangerously_recreate`] drops views and base tables in `DATABASE()`, with
+//!   foreign key checks off. Routines and events are left alone. MySQL
 //!   has no enum types apart from columns, so there are none to drop.
 //! - MySQL commits each DDL statement as it runs, so a migration that fails part
 //!   way leaves the statements before the failure applied, even though Diesel
@@ -437,27 +437,13 @@ fn quote_all<S: AsRef<str>>(names: &[S]) -> Result<Vec<String>, Error> {
         .collect()
 }
 
-/// Run `work` on a migration harness. The harness blocks, so it gets a blocking
-/// thread rather than stalling the runtime.
-async fn with_harness<T, F>(pool: &Pool, work: F) -> Result<T, Error>
-where
-    T: Send + 'static,
-    F: FnOnce(&mut AsyncMigrationHarness<Connection>) -> Result<T, String> + Send + 'static,
-{
-    let connection = pool.get().await?;
-    tokio::task::spawn_blocking(move || work(&mut AsyncMigrationHarness::new(connection)))
-        .await
-        .map_err(|error| Error::Migration(error.to_string()))?
-        .map_err(Error::Migration)
-}
-
 /// The lock held while migrations are applied or reverted, so that processes booting
 /// together take turns. MySQL's named locks are the server's, so the name holds a hash of
 /// the database's.
 const MIGRATION_LOCK: &str =
     "CONCAT('axa_migrate_', LEFT(SHA2(COALESCE(DATABASE(), ''), 256), 40))";
 
-/// [`with_harness`] on a connection of its own that holds [`MIGRATION_LOCK`]. It is taken
+/// Run the migration harness on a connection that holds [`MIGRATION_LOCK`]. It is taken
 /// out of the pool, so it closes, and lets the lock go, however this ends.
 async fn with_locked_harness<T, F>(pool: &Pool, work: F) -> Result<T, Error>
 where
@@ -550,16 +536,41 @@ pub async fn pending<M>(pool: &Pool, migrations: M) -> Result<Vec<String>, Error
 where
     M: MigrationSource<Mysql> + Send + 'static,
 {
-    with_harness(pool, move |harness| {
-        let pending = harness
-            .pending_migrations(migrations)
-            .map_err(|error| error.to_string())?;
-        Ok(pending
-            .iter()
-            .map(|migration| migration.name().to_string())
-            .collect())
+    // Diesel's harness installs its history table even for a pending check.
+    // Read versions directly so readiness works before the first migration.
+    let mut connection = pool.get().await?;
+    let history = diesel::sql_query(
+        "SELECT table_name AS name FROM information_schema.tables
+         WHERE table_schema = DATABASE() AND table_name = '__diesel_schema_migrations'",
+    )
+    .load::<Name>(&mut connection)
+    .await?;
+    let applied = if history.is_empty() {
+        Vec::new()
+    } else {
+        diesel::sql_query("SELECT version AS name FROM __diesel_schema_migrations")
+            .load::<Name>(&mut connection)
+            .await?
+    };
+    drop(connection);
+
+    // A file-based source can do blocking I/O.
+    tokio::task::spawn_blocking(move || {
+        let files = migrations
+            .migrations()
+            .map_err(|error| Error::Migration(error.to_string()))?;
+        // Match the harness's version ordering and its last-file-wins rule.
+        let mut pending = std::collections::BTreeMap::new();
+        for file in files {
+            pending.insert(file.name().version().to_string(), file.name().to_string());
+        }
+        for version in applied {
+            pending.remove(&version.name);
+        }
+        Ok(pending.into_values().collect())
     })
     .await
+    .map_err(|error| Error::Migration(error.to_string()))?
 }
 
 /// Run `statements` on a detached connection with foreign key checks off.

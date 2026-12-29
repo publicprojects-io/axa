@@ -267,13 +267,14 @@ pub async fn revert<M: MigratorTrait>(pool: &Pool, steps: u32) -> Result<(), DbE
     outcome
 }
 
-/// The names of the migrations of `M` not yet applied, in order.
+/// The names of the migrations of `M` not yet applied, in order. This only reads
+/// the database, even before the history table exists.
 ///
 /// # Errors
 ///
 /// Fails on a database error.
 pub async fn pending<M: MigratorTrait>(pool: &Pool) -> Result<Vec<String>, DbErr> {
-    Ok(M::get_pending_migrations(pool)
+    Ok(M::get_pending_migrations_read_only(pool)
         .await?
         .iter()
         .map(|migration| migration.name().to_string())

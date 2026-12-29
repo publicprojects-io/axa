@@ -293,7 +293,7 @@
     },
     {
       "name": "cli",
-      "purpose": "The shared command line, pool diagnostics and HTTP health probes"
+      "purpose": "The shared command line, pool diagnostics and bounded HTTP/1 health probes"
     },
     {
       "name": "client",
@@ -321,7 +321,7 @@
     },
     {
       "name": "upload",
-      "purpose": "Bounded multipart uploads, files spooled to temporary files (feature `upload`)"
+      "purpose": "Bounded multipart uploads that skip unselected file controls and spool files to disk (feature `upload`)"
     },
     {
       "name": "operator",
@@ -329,11 +329,11 @@
     },
     {
       "name": "extract",
-      "purpose": "Extractors that reject with a problem saying what was wrong, Form and FormContext for HTML forms, and Patch<T> for a field left out, null, or set"
+      "purpose": "Extractors that reject with a problem saying what was wrong, Form and FormContext for HTML forms with nested validation errors, and Patch<T> for a field left out, null, or set"
     },
     {
       "name": "format",
-      "purpose": "Response helpers and downloads with cleaned UTF-8 filenames and an ASCII fallback"
+      "purpose": "Fallible JSON responses and downloads with cleaned UTF-8 filenames and an ASCII fallback"
     },
     {
       "name": "health",
@@ -345,7 +345,7 @@
     },
     {
       "name": "middleware",
-      "purpose": "The standard HTTP middleware stack, with security headers, CORS, and a cross-site write guard"
+      "purpose": "The standard HTTP middleware stack, with request spans at every enabled level, security headers, CORS, and a cross-site write guard"
     },
     {
       "name": "model",
@@ -357,7 +357,7 @@
     },
     {
       "name": "queue",
-      "purpose": "The supervised Postgres job queue (feature `queue`)"
+      "purpose": "The supervised Postgres job queue with transactional batches (feature `queue`)"
     },
     {
       "name": "routes",
@@ -365,7 +365,7 @@
     },
     {
       "name": "server",
-      "purpose": "Serving, connection limits, and graceful shutdown of HTTP requests and jobs"
+      "purpose": "Serving, wrong-port request logging, connection limits and graceful shutdown of HTTP requests and jobs"
     },
     {
       "name": "store",
@@ -381,25 +381,25 @@
     },
     {
       "name": "validation",
-      "purpose": "Validation helpers"
+      "purpose": "Model and form validation with nested field paths"
     },
     {
       "name": "worker",
-      "purpose": "Background jobs"
+      "purpose": "Background jobs with deadlines and panic reporting in BackgroundAsync"
     }
   ],
   "crates": [
     {
       "name": "axa-postgres-diesel",
       "version": "0.4.5",
-      "description": "Diesel on PostgreSQL: pooling, migrations, and test resets for Axum services, with no C client library.",
+      "description": "Diesel on PostgreSQL: pooling, migrations with read-only readiness checks, and test resets for Axum services, with no C client library.",
       "feature": "postgres-diesel",
       "readme": "crates/axa-postgres-diesel/README.md"
     },
     {
       "name": "axa-postgres-toasty",
       "version": "0.4.2",
-      "description": "Toasty on PostgreSQL: connections, migrations, and test resets for Axum services.",
+      "description": "Toasty on PostgreSQL: connections, migrations with short lock attempts, and test resets for Axum services.",
       "feature": "postgres-toasty",
       "readme": "crates/axa-postgres-toasty/README.md"
     },
@@ -434,35 +434,35 @@
     {
       "name": "axa-transactional-outbox",
       "version": "0.6.0",
-      "description": "A transactional outbox and relay on Postgres for Axum services, that keeps a record of what it delivered and refused.",
+      "description": "A Postgres outbox with per-relay claims, verified publishing marks, recorded outcomes, atomic payload erasure and a consumer inbox that verifies duplicates.",
       "feature": "outbox",
       "readme": "crates/axa-transactional-outbox/README.md"
     },
     {
       "name": "axa-postgres-job-queue",
       "version": "0.8.2",
-      "description": "A Postgres job queue, worker pool, and recurring schedules for Axum services.",
+      "description": "A Postgres job queue with atomic batches, recorded operator actions, retries for skipped result writes and recurring schedules that advance atomically and recover stale definitions.",
       "feature": "queue",
       "readme": "crates/axa-postgres-job-queue/README.md"
     },
     {
       "name": "axa-mysql-job-queue",
       "version": "0.6.5",
-      "description": "A MySQL job queue, worker pool, and recurring schedules for Axum services.",
+      "description": "A MySQL job queue with atomic batches, recorded operator actions, retries for skipped result writes and recurring schedules that advance atomically and recover stale definitions.",
       "feature": null,
       "readme": "crates/axa-mysql-job-queue/README.md"
     },
     {
       "name": "axa-sqlite-job-queue",
       "version": "0.4.3",
-      "description": "A SQLite job queue, worker pool, and recurring schedules for Axum services.",
+      "description": "A SQLite job queue with atomic batches, recorded operator actions, retries for skipped result writes and recurring schedules that advance atomically and recover stale definitions.",
       "feature": null,
       "readme": "crates/axa-sqlite-job-queue/README.md"
     },
     {
       "name": "axa-cursor-pagination",
       "version": "0.1.7",
-      "description": "Signed cursor pagination with Link rel=next and no total, and LIKE escaping, for Axum services.",
+      "description": "Signed cursor pagination with ASCII next links, no total, and LIKE escaping for Axum services.",
       "feature": "cursor-pagination",
       "readme": "crates/axa-cursor-pagination/README.md"
     },
@@ -483,7 +483,7 @@
     {
       "name": "axa-mail",
       "version": "0.1.8",
-      "description": "Mail for Axum services over lettre: SMTP, file, and memory transports, with production refusing SMTP without TLS.",
+      "description": "Mail over SMTP, file or memory transports. Production requires TLS. Failed NOOP checks can be retried. Rejected certificates and invalid TLS handshakes require attention.",
       "feature": "mail",
       "readme": "crates/axa-mail/README.md"
     },
@@ -525,28 +525,28 @@
     {
       "name": "axa-redis-cache",
       "version": "0.3.6",
-      "description": "A Redis cache with mandatory expiry for Axum services.",
+      "description": "A Redis cache with mandatory expiry and a bounded in-process alternative.",
       "feature": "redis",
       "readme": "crates/axa-redis-cache/README.md"
     },
     {
       "name": "axa-postgres-seaorm",
       "version": "0.5.0",
-      "description": "SeaORM on PostgreSQL: connections, migrations, schema helpers, and test resets for Axum services, with an easy path from Loco.",
+      "description": "SeaORM on PostgreSQL: connections, migrations with read-only readiness checks, schema helpers, and test resets for Axum services, with an easy path from Loco.",
       "feature": "postgres-seaorm",
       "readme": "crates/axa-postgres-seaorm/README.md"
     },
     {
       "name": "axa-web-session",
       "version": "0.4.1",
-      "description": "Web sessions for Axum services over axum_session, with safe defaults.",
+      "description": "Web sessions over axum_session with cookie rotation at sign-in and concurrent request handling.",
       "feature": "session",
       "readme": "crates/axa-web-session/README.md"
     },
     {
       "name": "axa-postgres-sqlx",
       "version": "0.2.5",
-      "description": "PostgreSQL pooling, migrations, and test resets over sqlx for Axum services.",
+      "description": "PostgreSQL pooling, migrations with short lock attempts, and test resets over sqlx for Axum services.",
       "feature": "postgres-sqlx",
       "readme": "crates/axa-postgres-sqlx/README.md"
     },
@@ -574,7 +574,7 @@
     {
       "name": "axa-tracing",
       "version": "0.1.3",
-      "description": "Redaction, request tracking, and asynchronous diagnostics over tracing for Axum services.",
+      "description": "Redaction, request tracking, slow span timing and asynchronous diagnostics over tracing for Axum services.",
       "feature": "tracing",
       "readme": "crates/axa-tracing/README.md"
     },
@@ -588,7 +588,7 @@
     {
       "name": "axa-request-rate-limit",
       "version": "0.3.9",
-      "description": "In-process request limits, per client or per key, and failed-login lockout for Axum services.",
+      "description": "Failed-login lockout and per-client or per-key request limits with portable client address keys.",
       "feature": "ratelimit",
       "readme": "crates/axa-request-rate-limit/README.md"
     },
@@ -602,21 +602,21 @@
     {
       "name": "axa-mysql-sqlx",
       "version": "0.2.2",
-      "description": "MySQL pooling, migrations, and test resets over sqlx for Axum services.",
+      "description": "MySQL pooling, migrations on dedicated connections, and test resets over sqlx for Axum services.",
       "feature": "mysql-sqlx",
       "readme": "crates/axa-mysql-sqlx/README.md"
     },
     {
       "name": "axa-mysql-seaorm",
       "version": "0.3.0",
-      "description": "SeaORM connections, migrations, schema helpers, and test resets for Axum services on MySQL.",
+      "description": "SeaORM connections, migrations with read-only readiness checks, schema helpers, and test resets for Axum services on MySQL.",
       "feature": "mysql-seaorm",
       "readme": "crates/axa-mysql-seaorm/README.md"
     },
     {
       "name": "axa-mysql-diesel",
       "version": "0.3.4",
-      "description": "Diesel pooling, migrations, and test resets for Axum services on MySQL, with no C client library.",
+      "description": "Diesel pooling, migrations with read-only readiness checks, and test resets for Axum services on MySQL, with no C client library.",
       "feature": "mysql-diesel",
       "readme": "crates/axa-mysql-diesel/README.md"
     },
@@ -644,14 +644,14 @@
     {
       "name": "axa-sqlite-seaorm",
       "version": "0.2.0",
-      "description": "SeaORM connections, migrations, schema helpers, and test resets on SQLite for Axum services, with an easy path from Loco.",
+      "description": "SeaORM connections, migrations with read-only readiness checks, schema helpers, and test resets on SQLite for Axum services, with an easy path from Loco.",
       "feature": "sqlite-seaorm",
       "readme": "crates/axa-sqlite-seaorm/README.md"
     },
     {
       "name": "axa-sqlite-diesel",
       "version": "0.1.1",
-      "description": "Diesel pooling, migrations, and test resets for Axum services on SQLite.",
+      "description": "Diesel pooling with shared named memory databases, migrations with read-only readiness checks, and test resets for Axum services on SQLite.",
       "feature": "sqlite-diesel",
       "readme": "crates/axa-sqlite-diesel/README.md"
     },

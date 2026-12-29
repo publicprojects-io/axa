@@ -33,30 +33,52 @@ pub struct ModelValidationErrors {
     pub errors: BTreeMap<String, Vec<ValidationError>>,
 }
 
+/// Visit every failure using the same field paths for forms and model errors.
+pub(crate) fn visit_failures(
+    errors: &ValidationErrors,
+    prefix: &str,
+    visit: &mut impl FnMut(&str, &validator::ValidationError),
+) {
+    use validator::ValidationErrorsKind;
+    for (name, kind) in errors.errors() {
+        let path = format!("{prefix}{name}");
+        match kind {
+            ValidationErrorsKind::Field(failures) => {
+                for failure in failures {
+                    visit(&path, failure);
+                }
+            }
+            ValidationErrorsKind::Struct(child) => {
+                visit_failures(child, &format!("{path}."), visit);
+            }
+            ValidationErrorsKind::List(children) => {
+                for (index, child) in children {
+                    visit_failures(child, &format!("{path}[{index}]."), visit);
+                }
+            }
+        }
+    }
+}
+
 impl From<ValidationErrors> for ModelValidationErrors {
     fn from(value: ValidationErrors) -> Self {
-        let errors = value
-            .field_errors()
-            .iter()
-            .map(|(field, failures)| {
-                let failures = failures
-                    .iter()
-                    .map(|failure| ValidationError {
-                        code: failure.code.to_string(),
-                        message: failure.message.as_ref().map(ToString::to_string),
-                        params: failure
-                            .params
-                            .iter()
-                            // Never reflect caller input (`value` or `must_match`'s `other`),
-                            // which can hold passwords, card numbers, or other personal data.
-                            .filter(|(name, _)| !matches!(name.as_ref(), "value" | "other"))
-                            .map(|(name, value)| (name.to_string(), value.clone()))
-                            .collect(),
-                    })
-                    .collect();
-                ((*field).to_string(), failures)
-            })
-            .collect();
+        let mut errors = BTreeMap::new();
+        visit_failures(&value, "", &mut |field, failure| {
+            errors
+                .entry(field.to_string())
+                .or_insert_with(Vec::new)
+                .push(ValidationError {
+                    code: failure.code.to_string(),
+                    message: failure.message.as_ref().map(ToString::to_string),
+                    params: failure
+                        .params
+                        .iter()
+                        // Both parameters can hold caller input, including passwords.
+                        .filter(|(name, _)| !matches!(name.as_ref(), "value" | "other"))
+                        .map(|(name, value)| (name.to_string(), value.clone()))
+                        .collect(),
+                });
+        });
         Self { errors }
     }
 }
@@ -134,6 +156,41 @@ mod tests {
             name: name.to_string(),
             email: email.to_string(),
         }
+    }
+
+    #[test]
+    fn nested_validation_failures_reach_models_and_forms_without_values() {
+        #[derive(Validate)]
+        struct Order {
+            #[validate(nested)]
+            address: Fields,
+            #[validate(nested)]
+            contacts: Vec<Fields>,
+        }
+        let invalid = || Fields {
+            name: "x".into(),
+            email: "private".into(),
+        };
+        let order = Order {
+            address: invalid(),
+            contacts: vec![
+                Fields {
+                    name: "Ada".into(),
+                    email: "ada@example.org".into(),
+                },
+                invalid(),
+            ],
+        };
+        let failures = order.validate().unwrap_err();
+        let form = crate::extract::FormContext::new(&()).validation(&failures);
+        assert!(!form.is_valid());
+        let model = ModelValidationErrors::from(failures);
+        for field in ["address.email", "contacts[1].email"] {
+            assert_eq!(form.errors(field), ["invalid email"]);
+            assert_eq!(model.errors[field][0].code, "email");
+        }
+        assert_eq!(model.errors["contacts[1].name"][0].params["min"], 2_u64);
+        assert!(!serde_json::to_string(&model).unwrap().contains("private"));
     }
 
     #[test]

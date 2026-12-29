@@ -384,16 +384,6 @@ pub async fn ping(pool: &Pool) -> Result<(), DbErr> {
 /// turns. It spells `axa_migr`.
 const MIGRATION_LOCK: i64 = 0x6178_615f_6d69_6772;
 
-/// Waits for [`MIGRATION_LOCK`] for as long as another process holds it. The lock is the
-/// session's, so it goes when the connection closes, and the wait is not cut short by the
-/// session's own timeouts.
-fn lock_statement() -> String {
-    format!(
-        "BEGIN; SET LOCAL statement_timeout = 0; SET LOCAL lock_timeout = 0;
-         SELECT pg_advisory_lock({MIGRATION_LOCK}); COMMIT"
-    )
-}
-
 /// A connection of its own that holds [`MIGRATION_LOCK`] until it is dropped.
 async fn migration_lock(pool: &Pool) -> Result<sqlx::PgConnection, DbErr> {
     let error = |error| DbErr::Conn(sea_orm::RuntimeErr::SqlxError(std::sync::Arc::new(error)));
@@ -408,11 +398,19 @@ async fn migration_lock(pool: &Pool) -> Result<sqlx::PgConnection, DbErr> {
         .await
         .map_err(error)?
         .detach();
-    sqlx::raw_sql(sqlx::AssertSqlSafe(lock_statement()))
-        .execute(&mut connection)
-        .await
-        .map_err(error)?;
-    Ok(connection)
+    // Only the lock lives on this connection. Each failed try ends its
+    // snapshot so a concurrent index in the first replica can finish.
+    loop {
+        let held: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(MIGRATION_LOCK)
+            .fetch_one(&mut connection)
+            .await
+            .map_err(error)?;
+        if held {
+            return Ok(connection);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// Apply every pending migration of `M`. Processes that call this together take turns,
@@ -440,13 +438,14 @@ pub async fn revert<M: MigratorTrait>(pool: &Pool, steps: u32) -> Result<(), DbE
     outcome
 }
 
-/// The names of the migrations of `M` not yet applied, in order.
+/// The names of the migrations of `M` not yet applied, in order. This only reads
+/// the database, even before the history table exists.
 ///
 /// # Errors
 ///
 /// Fails on a database error.
 pub async fn pending<M: MigratorTrait>(pool: &Pool) -> Result<Vec<String>, DbErr> {
-    Ok(M::get_pending_migrations(pool)
+    Ok(M::get_pending_migrations_read_only(pool)
         .await?
         .iter()
         .map(|migration| migration.name().to_string())

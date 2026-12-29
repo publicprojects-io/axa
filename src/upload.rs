@@ -257,13 +257,9 @@ pub async fn read(mut multipart: Multipart, limits: &Limits) -> Result<Upload> {
             }
         };
         if field.file_name().is_some() {
-            if upload.files.len() >= limits.files {
-                return Err(too_large(format!(
-                    "The upload has more than {} files",
-                    limits.files
-                )));
+            if let Some(file) = read_file(field, name, &mut tally, upload.files.len()).await? {
+                upload.files.push(file);
             }
-            upload.files.push(read_file(field, name, &mut tally).await?);
         } else {
             upload
                 .fields
@@ -310,8 +306,33 @@ async fn read_text(mut field: Field<'_>, name: String, tally: &mut Tally<'_>) ->
     Ok(Text { name, value })
 }
 
-async fn read_file(mut field: Field<'_>, name: String, tally: &mut Tally<'_>) -> Result<File> {
+async fn read_file(
+    mut field: Field<'_>,
+    name: String,
+    tally: &mut Tally<'_>,
+    files: usize,
+) -> Result<Option<File>> {
     let limits = tally.limits;
+    // Browsers send an untouched file control as filename="" with no data.
+    // It still counts as a part. Keep the first bytes of a real unnamed file.
+    let mut first = None;
+    if field.file_name() == Some("") {
+        loop {
+            let Some(chunk) = field.chunk().await.map_err(|e| unreadable(&e))? else {
+                return Ok(None);
+            };
+            if !chunk.is_empty() {
+                first = Some(chunk);
+                break;
+            }
+        }
+    }
+    if files >= limits.files {
+        return Err(too_large(format!(
+            "The upload has more than {} files",
+            limits.files
+        )));
+    }
     let content_type = media_type(&field);
     if let Some(accept) = &limits.accept
         && !accept
@@ -337,7 +358,14 @@ async fn read_file(mut field: Field<'_>, name: String, tally: &mut Tally<'_>) ->
     .map_err(Error::IO)?;
     let mut writer = tokio::fs::File::from_std(std_file);
     let mut size: u64 = 0;
-    while let Some(chunk) = field.chunk().await.map_err(|e| unreadable(&e))? {
+    loop {
+        let chunk = match first.take() {
+            Some(bytes) => bytes,
+            None => match field.chunk().await.map_err(|e| unreadable(&e))? {
+                Some(bytes) => bytes,
+                None => break,
+            },
+        };
         tally.add(chunk.len())?;
         size = u64::try_from(chunk.len())
             .ok()
@@ -349,13 +377,13 @@ async fn read_file(mut field: Field<'_>, name: String, tally: &mut Tally<'_>) ->
         writer.write_all(&chunk).await.map_err(Error::IO)?;
     }
     writer.flush().await.map_err(Error::IO)?;
-    Ok(File {
+    Ok(Some(File {
         name,
         file_name,
         content_type,
         size,
         temp,
-    })
+    }))
 }
 
 #[expect(clippy::as_conversions, reason = "RCA-SCOPE-4: tests may use `as`")]
@@ -597,6 +625,32 @@ mod tests {
         let (status, body) = send(limits, &[("note", None, None, b"0123456789")]).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["fields"], json!([["note", "0123456789"]]));
+    }
+
+    #[tokio::test]
+    async fn an_unselected_file_counts_only_as_a_part() {
+        let empty: Part<'_> = ("upload", Some(""), None, b"");
+        let limits = Limits {
+            files: 0,
+            accept: Some(vec!["image/png"]),
+            ..Limits::default()
+        };
+        let (status, body) = send(limits.clone(), &[empty]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["files"], json!([]));
+        let (status, _) = send(Limits { parts: 0, ..limits }, &[empty]).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        let (_, body) = send(
+            Limits::default(),
+            &[
+                empty,
+                ("upload", Some(""), None, b"data"),
+                ("upload", Some("zero"), None, b""),
+            ],
+        )
+        .await;
+        assert_eq!(body["files"][0]["contents"], "data");
+        assert_eq!(body["files"][1]["file_name"], "zero");
     }
 
     #[tokio::test]

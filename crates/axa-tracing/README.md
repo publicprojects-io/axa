@@ -7,7 +7,8 @@ services.
 that span cannot reach by itself:
 
 - **Structured logging:** `Redacted` keeps a value out of a log field, and `SlowSpans`
-  reports spans that took too long, split into busy and idle time.
+  reports spans that took too long, split into busy and idle time. Each layer
+  applies its own threshold. Nested entries stay busy until the last exit.
 - **Request tracking:** `track` and `current_request_id` give the request id to any
   code serving the request, `propagate` sends it to a peer service, and `spawn` keeps
   it, and the span, in a spawned task.

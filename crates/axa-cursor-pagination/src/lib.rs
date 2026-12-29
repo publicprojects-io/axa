@@ -331,6 +331,24 @@ fn value(part: &str) -> &str {
     part.split_once('=').map_or("", |(_, value)| value)
 }
 
+/// A raw UTF-8 request target needs an ASCII spelling in a Link header.
+/// Leave already escaped bytes alone so following the link hashes the same query.
+fn ascii_uri(text: &str) -> std::borrow::Cow<'_, str> {
+    use std::fmt::Write as _;
+    if text.is_ascii() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii() {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    std::borrow::Cow::Owned(encoded)
+}
+
 impl CursorPage {
     /// Read `limit` and `cursor` from `uri`, the request's URI.
     ///
@@ -375,12 +393,9 @@ impl CursorPage {
         uri: &Uri,
         context: &str,
     ) -> Result<Self, PageError> {
-        let parts: Vec<&str> = uri
-            .query()
-            .unwrap_or("")
-            .split('&')
-            .filter(|part| !part.is_empty())
-            .collect();
+        let path = ascii_uri(uri.path());
+        let filters = ascii_uri(uri.query().unwrap_or(""));
+        let parts: Vec<&str> = filters.split('&').filter(|part| !part.is_empty()).collect();
         let named = |wanted: &str| -> Vec<&str> {
             parts
                 .iter()
@@ -408,7 +423,7 @@ impl CursorPage {
             .copied()
             .filter(|part| !matches!(name(part), "cursor" | "limit"))
             .collect();
-        let query = query_hash(uri.path(), &kept, context);
+        let query = query_hash(&path, &kept, context);
         let offset = match named("cursor").as_slice() {
             [] => 0,
             [cursor] => key.decode(cursor, &query).ok_or(PageError::BadCursor)?,
@@ -432,7 +447,7 @@ impl CursorPage {
             next_offset,
             key: key.clone(),
             query,
-            path: uri.path().to_string(),
+            path: path.into_owned(),
             parts: parts
                 .iter()
                 .filter(|part| name(part) != "cursor")
@@ -763,6 +778,21 @@ mod tests {
         );
         let last = page.respond(vec![1_i32, 2_i32]);
         assert!(last.headers().get(LINK).is_none());
+    }
+
+    #[test]
+    fn raw_utf8_paths_and_filters_round_trip_through_ascii_links() {
+        for (raw, expected) in [
+            ("/things?name=josé", "/things?name=jos%C3%A9"),
+            ("/東京?name=%C3%A9", "/%E6%9D%B1%E4%BA%AC?name=%C3%A9"),
+        ] {
+            let first = page(raw).unwrap();
+            let header = first.next_link().unwrap();
+            let link = header.to_str().unwrap();
+            let next = link.strip_prefix('<').unwrap().split_once('>').unwrap().0;
+            assert!(next.starts_with(&format!("{expected}&cursor=")), "{link}");
+            assert_eq!(page(next).unwrap().offset(), first.limit());
+        }
     }
 
     #[test]

@@ -518,6 +518,8 @@ ctx.health_checks = Checks::new().add("search", || async { search::ping().await 
 
 Set `INTERNAL_PORT` to serve the health routes and `/metrics.prom` on a port of their
 own, and point the probes and the scraper at it. The main port then answers them `404`.
+A wrong-port response on either listener has a request id, the default security
+headers and a request log entry. It never reaches the service's handlers.
 With the `prometheus-tokio` feature, `axa::prometheus::runtime::TokioMetrics` adds the
 Tokio runtime's workers, queue depth, and busy time to the scrape, and the polls and
 scheduling delay of each task you name.
@@ -651,7 +653,7 @@ impl BackgroundWorker<Args> for ReportWorker {
 | Mode | Behaviour |
 |---|---|
 | `BackgroundQueue` | Saved to Postgres for a worker process |
-| `BackgroundAsync` | Spawned on the current runtime |
+| `BackgroundAsync` | Spawned on the current runtime. The worker timeout starts after any delay. Errors and panics are logged with the job id |
 | `ForegroundBlocking` | Run before returning. Tests use this |
 
 ### The job queue
@@ -681,7 +683,9 @@ lost with its worker may have done its work, so it waits for a person, in
 attempts left, then fail, so a crash cannot loop forever. Finished rows are deleted after `retention_days`.
 
 `queue::enqueue_on` queues a job on the caller's sqlx transaction, so the job and
-the record it is about commit together. `Queue::enqueue` uses its own connection.
+the record it is about commit together. For an atomic batch, use
+`queue::enqueue_all_on` with a sqlx transaction or `Queue::enqueue_all` on its own.
+`Queue::enqueue` uses its own connection.
 
 A process runs `workers` jobs at once, 2 by default, and `Queue::limit` holds one job
 type below that. A job may be delayed, given a priority, or given a time limit, and has
@@ -689,8 +693,12 @@ none unless it is given one. `NewJob::unique` queues a job only if none of its t
 tenant, and key is queued or running. `Queue::job` and `counts` say where a job is.
 `queue::cancel` and `queue::retry` change it, as an act of a named person for a
 reason, kept in the insert-only `axa_job_acts` in the caller's transaction, and
-`Queue::acts` reads them back. A run that lost its claim is stopped, and its job waits
-in `needs_review` for a person. `Queue::every` queues a job each interval, and
+`Queue::acts` reads them back. A failure to record the act rolls back the job
+change. A handler starts only after the job enters `running`. If the database
+skips the result, the worker retries the write while it holds the claim.
+A run that lost its claim is stopped, and its job waits in `needs_review`
+for a person. A scheduled job commits together with the next due time or
+the end of its schedule. `Queue::every` queues a job each interval, and
 `Queue::cron` at the times a cron pattern names, in UTC, once per due time across replicas, with no drift, one job for times missed, and no stacking, and a
 schedule removed from code is archived, not deleted. See
 [Background jobs and schedules](help/background-jobs/index.md).
@@ -714,10 +722,15 @@ Events and attempts are only ever inserted, and the database's triggers refuse e
 change, so what was delivered, refused, and failed stays on record. A refusal is final.
 A hold charges nothing. Nothing is swept: a payload that must go is erased by a person,
 with `outbox::erase`, and the erasure is kept. An event being published is not erased:
-try again once it has its outcome. A changed row is never published.
+try again once it has its outcome. On Postgres `40001`, retry the whole
+transaction. An erasure rolls back if either payload column still holds data.
+A changed row is never published. Rerun the outbox setup in one transaction
+before upgrading a relay that calls `connect_existing`.
 
 Delivery is at least once, so a consumer must dedupe on `event_id`, which
-`outbox::inbox::seen` does. Several relays can run at once, and each event normally goes
+`outbox::inbox::seen` does. If it fails, roll back and retry the event. For a
+custom publishing loop, use the claiming `Outbox` or a clone to report results.
+Several relays can run at once, and each event normally goes
 out once. Events with one topic and key go out in order, unless a topic is given
 `Order::None`. A broker that is down charges no event, and one it keeps refusing ends as
 `failed` and holds up nothing else.
@@ -801,7 +814,8 @@ the `Verifier` in `ctx.shared_store`. See
 `axa::mail::Mailer::from_url(url, production)` sends over `smtps://`, `smtp://` with
 `tls=required`, a `file://` directory, or `memory:`, and production refuses SMTP without
 TLS and the transports that reach no one. `Mailer::memory()` gives a test the `Outbox`
-it sends to. It does not queue mail: send from a job.
+it sends to. Send from a job if mail should queue. Check `Error::is_transient()`
+before retrying. A rejected certificate or invalid TLS handshake needs attention.
 
 ### Object storage
 

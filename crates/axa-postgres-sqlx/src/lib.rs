@@ -600,7 +600,64 @@ pub async fn row_security<S: AsRef<str>>(
 ///
 /// Fails when a migration fails, or an applied one no longer matches.
 pub async fn migrate(pool: &PgPool, migrator: &Migrator) -> Result<(), MigrateError> {
-    migrator.run(pool).await
+    migrator
+        .run(MigrationPool {
+            pool,
+            locking: migrator.locking,
+        })
+        .await
+}
+
+// DB-11: sqlx can return before unlocking on error. Give it an owned
+// connection that closes even on cancellation. A borrowed connection
+// ties Acquire to one lifetime and makes a spawned migration non-Send.
+struct MigrationPool<'a> {
+    pool: &'a PgPool,
+    locking: bool,
+}
+
+// Use the same session lock as the other Postgres adapters before sqlx
+// takes its native lock. Each miss releases its snapshot, so the holder
+// can finish CREATE INDEX CONCURRENTLY. Keep sqlx's lock for compatibility
+// with external migrators and honour an explicit opt-out from locking.
+async fn wait_for_migration(connection: &mut PgConnection) -> Result<(), sqlx::Error> {
+    const MIGRATION_LOCK: i64 = 0x6178_615f_6d69_6772;
+    loop {
+        let held: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(MIGRATION_LOCK)
+            .fetch_one(&mut *connection)
+            .await?;
+        if held {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+type MigrationFuture<'a, T> =
+    std::pin::Pin<Box<dyn Future<Output = Result<T, sqlx::Error>> + Send + 'a>>;
+
+impl<'a> sqlx::Acquire<'a> for MigrationPool<'_> {
+    type Database = sqlx::Postgres;
+    type Connection = sqlx::pool::PoolConnection<Self::Database>;
+
+    fn acquire(self) -> MigrationFuture<'a, Self::Connection> {
+        let connection = self.pool.acquire();
+        let locking = self.locking;
+        Box::pin(async move {
+            let mut connection = connection.await?;
+            connection.close_on_drop();
+            if locking {
+                wait_for_migration(&mut connection).await?;
+            }
+            Ok(connection)
+        })
+    }
+
+    fn begin(self) -> MigrationFuture<'a, sqlx::Transaction<'a, Self::Database>> {
+        let connection = self.acquire();
+        Box::pin(async move { sqlx::Transaction::begin(connection.await?, None).await })
+    }
 }
 
 /// The newest applied versions, newest first. Empty on a database that has
@@ -631,7 +688,15 @@ pub async fn revert(pool: &PgPool, migrator: &Migrator, steps: u32) -> Result<()
     // `undo` reverts everything newer than its target, so the target is the
     // version just past the last one to revert, or 0 to revert them all.
     let target = applied.get(steps).copied().unwrap_or(0);
-    migrator.undo(pool, target).await
+    migrator
+        .undo(
+            MigrationPool {
+                pool,
+                locking: migrator.locking,
+            },
+            target,
+        )
+        .await
 }
 
 /// One migration and whether it has run.
@@ -682,7 +747,8 @@ pub async fn pending(pool: &PgPool, migrator: &Migrator) -> Result<Vec<String>, 
 }
 
 /// A migration of statements that cannot run in a transaction, such as
-/// `CREATE INDEX CONCURRENTLY`, which sqlx's migrator runs each file in. Name each one
+/// `CREATE INDEX CONCURRENTLY`. The sqlx migrator wraps a file in a transaction
+/// unless the file starts with `-- no-transaction`. Name each background migration
 /// once and never change it: its name is what marks it done.
 ///
 /// A statement that fails partway can leave something behind, as a failed

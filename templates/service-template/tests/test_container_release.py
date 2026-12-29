@@ -65,6 +65,28 @@ class Release(unittest.TestCase):
                         self.assertEqual(main(), 0 if digest == DIGEST else 1)
                     fetch.assert_called_once()
 
+    def test_a_valid_pin_cannot_hide_a_missing_or_malformed_one(self):
+        main = runpy.run_path(str(self.bin / "container-update-digests"))["main"]
+        (self.root / "deploy/zot").mkdir()
+        (self.root / "deploy/zot/podman-compose.yml").write_text("")
+        compose = self.root / "podman-compose.yml"
+        (self.root / "Containerfile").write_text(
+            f"ARG BUILDER_IMAGE=example.org/app:1@{DIGEST}\n"
+            "FROM ${BUILDER_IMAGE} AS builder\nFROM scratch\n"
+        )
+        with mock.patch.object(sys, "argv", ["digests", "--check"]), \
+             mock.patch.dict(main.__globals__, fetch_digest=lambda *_: DIGEST), \
+             redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+            for suffix in ("", "@sha256:abc", f"@{DIGEST}0"):
+                with self.subTest(suffix=suffix):
+                    compose.write_text(f"    image: example.org/db:2{suffix}\n")
+                    self.assertEqual(main(), 1)
+            compose.write_text(f'    image: "example.org/db:2@{DIGEST}" # active\n'
+                               '    # image: example.org/unused:2\n')
+            self.assertEqual(main(), 0)
+            (self.root / "Containerfile").write_text("FROM example.org/app:1\n")
+            self.assertEqual(main(), 1)
+
     def test_runtime_checks_reject_false_positives(self):
         self.stub("podman", r"""
 case "$*" in

@@ -517,6 +517,14 @@ const MARK_LOST: &str = concat!(
           WHERE job_id = ?2 AND act IN ('released', 'retried') AND attempts >= ?3
       )"
 );
+/// A skipped write needs another try only while the job is still eligible.
+/// A retry or release by an operator always takes precedence.
+const REVIEW_PENDING: &str = "SELECT 1 FROM axa_queue
+    WHERE id = ?1 AND status IN ('queued', 'running', 'failed')
+      AND NOT EXISTS (
+          SELECT 1 FROM axa_job_acts
+          WHERE job_id = ?1 AND act IN ('released', 'retried') AND attempts >= ?2
+      )";
 /// Cancel a job if it is still queued, as the first write of the caller's
 /// transaction.
 const CANCEL: &str = concat!(
@@ -598,7 +606,11 @@ const SCHEDULE_CREATE: &str = concat!(
         ended_at = CASE WHEN excluded.cron IS NOT axa_schedule.cron
                       OR excluded.interval_ms IS NOT axa_schedule.interval_ms
                  THEN excluded.ended_at ELSE axa_schedule.ended_at END
-    WHERE ?6 OR (axa_schedule.interval_ms IS excluded.interval_ms AND axa_schedule.cron IS excluded.cron)"
+    WHERE ?6 OR axa_schedule.seen_at < ",
+    now!(),
+    " - ?7 * 60000000
+          OR (axa_schedule.interval_ms IS excluded.interval_ms AND axa_schedule.cron IS excluded.cron)
+    RETURNING archived_at IS NULL AND interval_ms IS ?3 AND cron IS ?4"
 );
 const SCHEDULE_LOCK: &str = concat!(
     "SELECT last_job, interval_ms, cron, due_at <= ",
@@ -655,6 +667,11 @@ const SCHEDULE_END: &str = concat!(
     now!(),
     " WHERE name = ?2"
 );
+/// Check the due time against the clock used to decide this tick. Even a
+/// successful UPDATE can leave the row unchanged if a trigger intervenes.
+const SCHEDULE_ADVANCED: &str = "SELECT 1 FROM axa_schedule
+    WHERE name = ?1 AND last_job = ?2 AND CASE WHEN ?3 THEN ended_at IS NOT NULL
+        ELSE ended_at IS NULL AND due_at > ?4 END";
 
 /// Adds the `safe_to_repeat` column to an `axa_queue` made by 0.3 or earlier, which has
 /// none. [`Queue::connect`] runs it where the column is missing. A service on
@@ -1166,21 +1183,40 @@ pub async fn enqueue_on<'e, E: SqliteExecutor<'e>>(executor: E, job: &NewJob) ->
             })?;
         Ok(row.try_get("id")?)
     } else {
-        query.execute(executor).await?;
+        // A trigger can skip the insert without an error.
+        if query.execute(executor).await?.rows_affected() != 1 {
+            return Err(sqlx::Error::RowNotFound.into());
+        }
         Ok(id)
     }
 }
 
-/// Add every job in `jobs` on `connection`, returning their ids in order. On a
-/// transaction they commit or roll back together; [`Queue::enqueue_all`] opens one.
+/// Add every job in `jobs` on `connection`, returning their ids in order.
+/// In a transaction opened through sqlx, a savepoint keeps the batch together.
+/// On a bare connection a database error can leave earlier inserts committed.
+/// Use [`Queue::enqueue_all`] to open a transaction for the batch.
 ///
 /// # Errors
 ///
-/// Fails on a database error, after which a transaction must be rolled back.
+/// Fails on invalid job data or a database error. If the database aborts the
+/// whole transaction, start a new one.
 pub async fn enqueue_all_on(
     connection: &mut SqliteConnection,
     jobs: &[NewJob],
 ) -> Result<Vec<Uuid>> {
+    if !sqlx::Connection::is_in_transaction(connection) {
+        // Leave control of any transaction opened outside sqlx to the caller.
+        // Check the entire batch before a bare connection can commit a prefix.
+        jobs.iter().try_for_each(check_job)?;
+        return enqueue_batch(connection, jobs).await;
+    }
+    let mut point = sqlx::Acquire::begin(&mut *connection).await?;
+    let ids = enqueue_batch(&mut point, jobs).await?;
+    point.commit().await?;
+    Ok(ids)
+}
+
+async fn enqueue_batch(connection: &mut SqliteConnection, jobs: &[NewJob]) -> Result<Vec<Uuid>> {
     let mut ids = Vec::with_capacity(jobs.len());
     for job in jobs {
         ids.push(enqueue_on(&mut *connection, job).await?);
@@ -1228,7 +1264,8 @@ fn check_code(text: &str, what: &'static str) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Fails on a database error, after which the transaction must be rolled back, and
+/// If the database cannot record the act, the job change rolls back.
+/// If SQLite ends the entire transaction, start a new one. Also fails
 /// with [`Error::NotACode`] when `by` or `reason` is empty, longer than
 /// [`MAX_REASON_CHARS`], or has a line break, before anything is written.
 pub async fn cancel(
@@ -1249,7 +1286,8 @@ pub async fn cancel(
 ///
 /// # Errors
 ///
-/// Fails on a database error, after which the transaction must be rolled back, and
+/// If the database cannot record the act, the job change rolls back.
+/// If SQLite ends the entire transaction, start a new one. Also fails
 /// with [`Error::NotACode`] when `by` or `reason` is empty, longer than
 /// [`MAX_REASON_CHARS`], or has a line break, before anything is written.
 pub async fn retry(
@@ -1287,27 +1325,36 @@ async fn act(
             (RETRY_FAILED, Some("needs_review"), "released"),
         ],
     };
+    // ABORT rolls back only the failing statement, so keep the preceding
+    // change under a savepoint. Dropping it also covers an interrupted insert.
+    let mut point = sqlx::Acquire::begin(&mut **transaction).await?;
     for (statement, from, act) in tries {
         let mut query = sqlx::query(*statement).bind(id);
         if let Some(from) = from {
             query = query.bind(*from);
         }
-        let Some(row) = query.fetch_optional(&mut **transaction).await? else {
+        let Some(row) = query.fetch_optional(&mut *point).await? else {
             continue;
         };
         let name: String = row.try_get("name")?;
         let attempts: i32 = row.try_get("attempts")?;
-        sqlx::query(ACT_KEEP)
+        let kept = sqlx::query(ACT_KEEP)
             .bind(id)
             .bind(name)
             .bind(*act)
             .bind(attempts)
             .bind(by)
             .bind(reason)
-            .execute(&mut **transaction)
+            .execute(&mut *point)
             .await?;
+        if kept.rows_affected() != 1 {
+            point.rollback().await?;
+            return Err(Error::Job("the database did not keep the job's act".into()));
+        }
+        point.commit().await?;
         return Ok(true);
     }
+    point.commit().await?;
     Ok(false)
 }
 
@@ -1676,6 +1723,25 @@ impl Schedule {
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// A busy schedule still advances, keeping its previous job id.
+    async fn enqueue_if_idle(
+        &self,
+        connection: &mut SqliteConnection,
+        last_job: Option<Uuid>,
+    ) -> Result<Option<Uuid>> {
+        if let Some(last) = last_job
+            && sqlx::query_scalar::<_, i64>(SCHEDULE_BUSY)
+                .bind(last)
+                .fetch_one(&mut *connection)
+                .await?
+                != 0
+        {
+            tracing::info!(schedule = %self.name, "schedule skipped, its last job has not finished");
+            return Ok(None);
+        }
+        enqueue_on(connection, &self.job).await.map(Some)
     }
 }
 
@@ -2164,7 +2230,7 @@ impl Queue {
     /// Fails on a database error, and then none was queued.
     pub async fn enqueue_all(&self, jobs: &[NewJob]) -> Result<Vec<Uuid>> {
         let mut transaction = self.pool.begin().await?;
-        let ids = enqueue_all_on(&mut transaction, jobs).await?;
+        let ids = enqueue_batch(&mut transaction, jobs).await?;
         transaction.commit().await?;
         Ok(ids)
     }
@@ -2307,7 +2373,8 @@ impl Queue {
     /// # Errors
     ///
     /// The first error met, once every schedule has had its turn, so that one that fails
-    /// holds up no other. It stays due for the next tick.
+    /// holds up no other. If its next due time or end was not saved,
+    /// its job rolls back and the schedule stays due for the next tick.
     pub async fn tick_schedules(&self) -> Result<usize> {
         let mut queued: usize = 0;
         let mut failed = None;
@@ -2328,8 +2395,9 @@ impl Queue {
         failed.map_or(Ok(queued), Err)
     }
 
-    /// The first successful sync may replace a definition. A running replica
-    /// only refreshes its own definition, even if another has since replaced it.
+    /// The first successful sync may replace a definition. Later syncs can
+    /// replace a different definition only once it goes stale (WRK-38).
+    /// Check the age in the update so a concurrent refresh wins under lock.
     /// Serialize local syncs so two concurrent first ticks cannot both replace it.
     async fn sync_schedule(&self, schedule: &Schedule, missing: bool) -> Result<bool> {
         let mut synced = self.synced.lock().await;
@@ -2352,15 +2420,21 @@ impl Queue {
                 (next, next.is_none())
             }
         };
-        sqlx::query(SCHEDULE_CREATE)
+        let refreshed: Option<bool> = sqlx::query_scalar(SCHEDULE_CREATE)
             .bind(&schedule.name)
             .bind(first.map(Timestamp::as_microsecond))
             .bind(schedule.times.interval().map(millis))
             .bind(schedule.times.pattern())
             .bind(ended)
             .bind(replace)
-            .execute(&self.pool)
+            .bind(self.options.stale_minutes)
+            .fetch_optional(&self.pool)
             .await?;
+        // The first sync must install this definition. Only a later sync
+        // can legitimately skip a different, still active definition.
+        if refreshed == Some(false) || (replace && refreshed.is_none()) {
+            return Err(sqlx::Error::RowNotFound.into());
+        }
         synced.insert(schedule.name.clone(), tokio::time::Instant::now());
         Ok(true)
     }
@@ -2406,30 +2480,19 @@ impl Queue {
             || row.try_get::<Option<String>, _>("cron")?.as_deref() != schedule.times.pattern()
         {
             transaction.commit().await?;
+            if synced {
+                tracing::warn!(schedule = %schedule.name, "another definition is active, skipping schedule");
+            }
             return Ok(false);
         }
         if row.try_get::<i64, _>("due")? == 0 {
             transaction.commit().await?;
             return Ok(false);
         }
-        let busy = match row.try_get::<Option<Uuid>, _>("last_job")? {
-            Some(last) => {
-                sqlx::query_scalar::<_, i64>(SCHEDULE_BUSY)
-                    .bind(last)
-                    .fetch_one(&mut *transaction)
-                    .await?
-                    != 0
-            }
-            None => false,
-        };
-        let job = if busy {
-            tracing::info!(schedule = %schedule.name, "schedule skipped, its last job has not finished");
-            None
-        } else {
-            Some(enqueue_on(&mut *transaction, &schedule.job).await?)
-        };
+        let last_job = row.try_get::<Option<Uuid>, _>("last_job")?;
+        let job = schedule.enqueue_if_idle(&mut transaction, last_job).await?;
         let now: i64 = row.try_get("now")?;
-        match &schedule.times {
+        let ended = match &schedule.times {
             Times::Every(interval) => {
                 sqlx::query(SCHEDULE_ADVANCE)
                     .bind(micros(*interval))
@@ -2438,6 +2501,7 @@ impl Queue {
                     .bind(&schedule.name)
                     .execute(&mut *transaction)
                     .await?;
+                false
             }
             Times::Cron(cron, _) => {
                 if let Some(next) = next_after(cron, at(now)?)? {
@@ -2447,20 +2511,28 @@ impl Queue {
                         .bind(&schedule.name)
                         .execute(&mut *transaction)
                         .await?;
+                    false
                 } else {
                     sqlx::query(SCHEDULE_END)
                         .bind(job)
                         .bind(&schedule.name)
                         .execute(&mut *transaction)
                         .await?;
-                    tracing::info!(
-                        schedule = %schedule.name,
-                        "cron schedule reached its final occurrence"
-                    );
+                    true
                 }
             }
-        }
+        };
+        sqlx::query(SCHEDULE_ADVANCED)
+            .bind(&schedule.name)
+            .bind(job.or(last_job))
+            .bind(ended)
+            .bind(now)
+            .fetch_one(&mut *transaction)
+            .await?;
         transaction.commit().await?;
+        if ended {
+            tracing::info!(schedule = %schedule.name, "cron schedule reached its final occurrence");
+        }
         if job.is_some() {
             tracing::debug!(schedule = %schedule.name, "schedule queued its job");
         }
@@ -2643,14 +2715,8 @@ impl Queue {
         let text = Error::Job(format!("stopped: {reason}")).to_string();
         let every = self.options.heartbeat_interval;
         loop {
-            match sqlx::query(MARK_LOST)
-                .bind(&text)
-                .bind(claim.id)
-                .bind(claim.attempts)
-                .execute(&self.pool)
-                .await
-            {
-                Ok(_) => return,
+            match self.write_lost(claim, &text).await {
+                Ok(()) => return,
                 Err(error) => {
                     tracing::error!(id = %claim.id, %error, "could not mark a lost job for review");
                     if matches!(error, sqlx::Error::PoolClosed) {
@@ -2660,6 +2726,26 @@ impl Queue {
                 }
             }
         }
+    }
+
+    /// One try at [`Queue::mark_lost`].
+    async fn write_lost(&self, claim: &Claimed, text: &str) -> Result<(), sqlx::Error> {
+        sqlx::query(MARK_LOST)
+            .bind(text)
+            .bind(claim.id)
+            .bind(claim.attempts)
+            .execute(&self.pool)
+            .await?;
+        if sqlx::query(REVIEW_PENDING)
+            .bind(claim.id)
+            .bind(claim.attempts)
+            .fetch_optional(&self.pool)
+            .await?
+            .is_some()
+        {
+            return Err(sqlx::Error::RowNotFound);
+        }
+        Ok(())
     }
 
     /// The job names this loop may claim now, holding a place under each limit
@@ -2748,8 +2834,8 @@ impl Queue {
         }
     }
 
-    /// One try at [`Queue::record`]. A row that is no longer this claim's is read back
-    /// when an earlier try is `unsure`, as that try may be what changed it.
+    /// One try at [`Queue::record`]. Retry a skipped write for a live claim.
+    /// If an earlier try is `unsure`, its result may already be on the row.
     async fn write_ending(&self, claim: &Claimed, ending: &Ending, unsure: bool) -> Result<bool> {
         let finish = |status: &'static str, error: Option<String>| {
             sqlx::query(FINISH)
@@ -2776,19 +2862,22 @@ impl Queue {
         if query.execute(&self.pool).await?.rows_affected() == 1 {
             return Ok(true);
         }
-        if !unsure {
-            return Ok(false);
+        // An update with no row can also mean a trigger skipped it.
+        let job = self.job(claim.id).await?;
+        if job
+            .as_ref()
+            .is_some_and(|row| row.state == JobState::Running && row.attempts == claim.attempts)
+        {
+            return Err(sqlx::Error::RowNotFound.into());
         }
-        // A row that is gone was swept, which only a finished one is.
-        Ok(self
-            .job(claim.id)
-            .await?
-            .is_none_or(|job| ending.is_on(&job, claim.attempts)))
+        // A missing row was swept, which only a finished one can be.
+        Ok(unsure && job.is_none_or(|row| ending.is_on(&row, claim.attempts)))
     }
 
     /// Claim and run one job, returning whether there was one. A job's own
     /// failure is recorded on its row, not returned. A result the database does not take
     /// is tried again until it does, so this can wait as long as the database is away.
+    /// A skipped result retries only the write. The handler runs once per claim.
     ///
     /// # Errors
     ///
@@ -3794,7 +3883,7 @@ mod tests {
 
     /// WRK-47: a try that failed may still have been written, so the row says.
     #[tokio::test]
-    async fn a_result_is_read_back_from_the_row_only_after_a_try_that_failed() {
+    async fn a_previous_result_counts_only_after_an_uncertain_write() {
         let queue = Queue::connect("sqlite::memory:", QueueOptions::default())
             .await
             .unwrap();

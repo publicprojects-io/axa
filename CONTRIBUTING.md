@@ -154,8 +154,8 @@ AXA_TEST_S3_URL=http://axatest:axatestsecret@localhost:9000/axa-test \
   server; add `--include-ignored --test-threads=1` with the database and S3 URLs set
   to include the rest, as CI runs them. `bin/test-coverage` does the same and commits the
   summary in [`docs/coverage/llvm-cov.json`](docs/coverage/llvm-cov.json). CI's coverage
-  job runs with `SUMMARY_ONLY=1` and checks both the `-p axa` floor (`FAIL_UNDER=95`)
-  and the workspace-wide floor (`WORKSPACE_FAIL_UNDER=84`).
+  job runs with `SUMMARY_ONLY=1` and checks both the `-p axa` floor (`FAIL_UNDER=98`)
+  and the workspace-wide floor (`WORKSPACE_FAIL_UNDER=85`).
   No one run shows the real figure, as the server tests, the no-database section, and
   the rest each cover what the others cannot. Run each into its own output directory, and
   give every `lcov.info` to `bin/coverage-union`, which counts a line covered when any
@@ -270,7 +270,7 @@ Please include:
 The three queue crates ship independently. Edit the shared functions in
 `crates/axa-postgres-job-queue/src/lib.rs` and run `bin/sync-queue --write`.
 Review the diff in all three engines. CI runs `bin/sync-queue` to catch drift
-in job validation, scheduling, claim checks, result retries, job execution
+in job validation, scheduling, claim checks, review and result retries, job execution
 and loop supervision. Leave the SQL and locking in each engine.
 
 ## Architecture

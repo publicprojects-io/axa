@@ -776,8 +776,8 @@ jobs:
           tool: cargo-llvm-cov
       # The floor holds both `-p axa` and all 40 workspace packages in SUMMARY_ONLY mode.
       - env:
-          FAIL_UNDER: "95"
-          WORKSPACE_FAIL_UNDER: "84"
+          FAIL_UNDER: "98"
+          WORKSPACE_FAIL_UNDER: "85"
           SUMMARY_ONLY: "1"
         run: bin/llvm-cov
 

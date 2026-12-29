@@ -55,6 +55,33 @@ def fetch_digest(registry: str, repo: str, tag: str) -> str | None:
         return resp.headers.get("Docker-Content-Digest")
 
 
+def image_references(lines, containerfile):
+    """Read the template's FROM stages and Compose image fields before checking pins."""
+    arguments = {}
+    stages = {"scratch"}
+    for number, line in enumerate(lines, 1):
+        line = line.split("#", 1)[0].strip()
+        if not containerfile:
+            if match := re.fullmatch(r"image\s*:\s*(.*)", line):
+                yield number, match[1].strip().strip("'\"")
+            continue
+        if arg := re.fullmatch(r"ARG\s+(\w+)=(.*)", line, re.I):
+            arguments[arg[1]] = arg[2].strip("'\"")
+        if not re.match(r"FROM\b", line, re.I):
+            continue
+        stage = re.fullmatch(r"FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?", line, re.I)
+        if not stage:
+            yield number, ""
+            continue
+        image, alias = stage.groups()
+        if variable := re.fullmatch(r"\$(?:\{(\w+)\}|(\w+))", image):
+            image = arguments.get(variable[1] or variable[2], "")
+        if image not in stages:
+            yield number, image
+        if alias:
+            stages.add(alias)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="require complete and unchanged digests")
@@ -78,11 +105,12 @@ def main() -> int:
             errors += 1
             continue
         with open(path, encoding="utf-8") as fh:
-            for line in fh:
-                if line.lstrip().startswith("#"):
-                    continue
-                for m in IMAGE_RE.finditer(line):
-                    refs[m.groups()] = rel
+            for number, image in image_references(fh, rel == "Containerfile"):
+                if match := IMAGE_RE.fullmatch(image):
+                    refs[match.groups()] = rel
+                else:
+                    print(f"missing or invalid image pin: {rel}:{number}", file=sys.stderr)
+                    errors += 1
 
     updates = 0
     for (registry, repo, tag, current), rel in sorted(refs.items()):

@@ -16,6 +16,26 @@ axa = { version = "0.32", features = ["outbox-encryption"] }
 failed are evidence it may have to answer for, so they are only ever added to. Coming
 from 0.1, read [Upgrading axa-transactional-outbox to 0.2](../upgrading-to-0.3/index.md#upgrading-axa-outbox-to-02).
 
+## When a client disconnects during a write
+
+A client can disconnect while a handler is awaiting a database commit. The
+handler may stop before it gets the result. A timeout on a write can also
+return `504` after the change has committed. Neither tells the client whether
+the write succeeded.
+
+For example, if changing a person's name must notify another system, write
+the name and the event in the same Postgres transaction as shown below.
+If the transaction rolls back, the relay sees no event. If it commits, the
+relay can still publish after the handler disappears. For work that belongs
+to a local worker, use `axa::queue::enqueue_on` on that same transaction
+with the `queue` feature. A detached task alone can lose the work if the
+process exits.
+
+Handle retries at both ends. Give the original operation a stable identifier
+and enforce its uniqueness in the transaction so a client retry cannot apply
+the change twice. A broker can accept an event just before the relay loses
+its database connection. Deduplicate deliveries by `event_id` at the consumer.
+
 ## Make the tables
 
 `Outbox::connect` creates them at boot. Where a service's role may not change the
@@ -23,8 +43,15 @@ schema, run `axa::outbox::SETUP_STATEMENTS` in a migration, in order, and call
 `Outbox::connect_existing`, which refuses to start if a table, an index, or a trigger is
 missing or turned off. They need Postgres 14 or later.
 
-When [upgrading from 0.30](../upgrading-to-0.31/index.md), rerun setup
-for the time guards and the ordering index. The first lease is dated after
+Stop older relays and rerun the current setup in one transaction to install
+the versioned time guards and the checks on working rows, including on
+a database set up by 0.6.0. If a trigger skips a required change to
+`axa_outbox_owed`, the corresponding event or attempt now fails too.
+The attempt trigger verifies the resulting state and claim. Postgres can
+count an update even when a trigger keeps the old row. If `connect_existing`
+reports `axa_outbox_attempts_follow`, rerun setup before starting the relay.
+[Older setup](../upgrading-to-0.31/index.md) then fails before it can replace
+either guard. The first lease is dated after
 the batch's decisions, and `run` reports in throughout settlement.
 
 | Table | Is | Holds |
@@ -81,7 +108,8 @@ transaction.commit().await?;
 
 With SeaORM, `write_seaorm(&transaction, &event)` takes a `DatabaseTransaction`. Neither
 takes a pool, because an event written outside the transaction is the bug this exists
-to prevent.
+to prevent. Roll back the transaction if the write fails, including when the
+database skips the payload insert.
 
 - `topic` is what the event is about, and `kind` is what happened.
 - `key` keeps events in order, and is usually the record's public id.
@@ -240,8 +268,9 @@ audit passes `axa::outbox::record::nothing`. Both are required, so that the choi
 the service's own code and visible in review.
 
 The relay hears last, so that events from requests still in flight go out. A publish in
-progress finishes, and the rest of the batch goes back. Giving up after the timeout is
-safe: a claim left behind is recovered after `stale_minutes`.
+progress finishes, and the rest of the batch goes back. If shutdown arrives
+while the relay waits to mark a publish, the event goes back with the rest
+and the publisher never sees it. Giving up after the timeout is safe: a claim left behind is recovered after `stale_minutes`.
 
 ### The decision
 
@@ -255,7 +284,14 @@ safe: a claim left behind is recovered after `stale_minutes`.
   `oldest_held` in `stats`.
 
 A decision that fails, with a database error say, leaves its event as it was, to be
-decided again after `hold_interval`, and is logged.
+decided again after `hold_interval`, and is logged. A hold that the database
+skips gets the same treatment. If the delay cannot be saved, the claim
+fails and the relay waits before trying again.
+
+Postgres and service callbacks can quote an event in an error message.
+Relay logs keep the SQLSTATE or a fixed error category and omit the message.
+The debug output of `Attempt` omits the reason. The service can still read
+`attempt.reason` in its audit callback.
 
 ### The publisher
 
@@ -287,10 +323,24 @@ A broker client that batches can do better with its own loop: `claim(decide, rec
 call `publishing` for each event and send those it answers `true` for, flush once, and
 then, in one transaction with its audit rows, pass the events to `delivered`, or to
 `failed`, `refused`, or `returned`. Without `publishing`, an erasure may report success
-while the send is under way. Each of those four takes the
-service's transaction, and each answers the attempt it wrote, or nothing if the claim
-was given up on. Anything that claims also recovers what a dead relay left, so there is
-nothing else to run. See `heartbeat` for a batch that takes longer than `stale_minutes`.
+while the send is under way. All four outcome methods take the service's transaction.
+`delivered` returns the attempts it wrote, including a late success after recovery.
+`failed` and `refused` return an attempt only for a live claim. `returned` counts
+the claims it gave back. Each claim also recovers work from dead relays. Call
+`heartbeat` throughout a batch that could take longer than `stale_minutes`.
+It counts distinct leases that received the new time. An empty batch
+sends no statement.
+
+Keep the `Outbox` that claimed the batch or pass a clone to another task.
+Opening another connection with `Outbox::connect_existing` creates a different
+relay. It cannot start a publish, renew the lease or settle the first relay's
+claims. `returned` counts a repeated event in a batch only once.
+
+A claim that lacks an attempt or a lease rolls back before it reaches the
+publisher. If `publishing` returns an error, leave the event unpublished.
+If an outcome method fails, roll back the whole transaction, including any
+earlier outcomes and audit rows in the batch. A skipped write for a live claim
+is an error. A claim that has already ended can give an empty result.
 
 ## What a consumer must do
 
@@ -325,6 +375,10 @@ transaction.commit().await?;
 The consumer's migration runs `axa::outbox::inbox::SETUP_STATEMENTS`. `axa_inbox` is a
 record too, and refuses every change. A note rolled back with the transaction is not
 seen, so an event whose handling failed is applied when it comes again.
+A duplicate waits for an in-progress consumer to finish. If the database
+skips an insert, `seen` checks for an existing note before returning `true`.
+Give the consumer permission to read `event_id` on `axa_inbox`. On error,
+roll back and leave the event unacknowledged for retry.
 
 `id` rises with each event for a key, and survives restarts, unlike a per-process
 counter. Send it with the event if a consumer applies state, and refuse anything older
@@ -378,11 +432,15 @@ record is, which is for good.
   events where they are, and logs that it is stuck.
 - To erase a person, erase each of their events' payloads with `erase`, which appends an
   `erased` attempt naming who and why, then blanks the payload, in the caller's
-  transaction. An erased event is never published. Its topic, kind, key, and
+  transaction. If a write fails, either payload column stays populated, or
+  the operation is dropped between writes, a savepoint rolls the erasure back. An erased event is never published. Its topic, kind, key, and
   fingerprint stay. On a plain payload the fingerprint can confirm a guess of what was
   erased, which a sealed one cannot, as it covers only the ciphertext.
-- While a relay is publishing an event, `erase` changes nothing and fails with
-  `Refused::InFlight`. Keep the request, and try that event again:
+- If the transaction sees a publish in progress, `erase` changes nothing and
+  fails with `Refused::InFlight`. Keep the request and retry that event later.
+  A publish can start after a `REPEATABLE READ` or `SERIALIZABLE` snapshot.
+  If Postgres returns `40001`, roll back and retry the whole transaction
+  to get a new snapshot.
 
   ```rust,ignore
   use axa::outbox::{Refused, erase};

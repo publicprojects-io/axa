@@ -3,9 +3,12 @@
 useDefault = true
 
 [allowlist]
-description = "Public test values: Standard Webhooks' published test-vector secret, axa-request-rate-limit's expected HMAC of a key under the test secret [7; 32], and the access key and secret of the throwaway S3 endpoint that CI and podman-compose.yml start. None signs or opens anything real"
+description = "Public test values: Standard Webhooks' published test-vector secret, axa-request-rate-limit's expected HMACs of public keys and IP addresses under the test secret [7; 32], and the access key and secret of the throwaway S3 endpoint that CI and podman-compose.yml start. None signs or opens anything real"
 regexes = [
     '''^whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw$''',
     '''01754edd21ab0860ceee492554db4491''',
+    '''6f99c7f51964fbcc442164d53b5fa9dc''',
+    '''b52259371b38a754c469adb3391df16f''',
+    '''d5d30bced3f1b6e09d77f31c37f596d6''',
     '''axatest:axatestsecret''',
 ]

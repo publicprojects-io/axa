@@ -4,6 +4,12 @@ Mail for Axum services, over [`lettre`](https://crates.io/crates/lettre): an SMT
 memory transport chosen by a URL, with production refusing SMTP that does not use TLS. In
 `axa` it is the `mail` feature, as `axa::mail`.
 
+`Mailer::ping` checks SMTP readiness with NOOP. A failed check without a
+reply code from the transport returns `Error::Noop`. The probe is retryable.
+For both STARTTLS and implicit TLS, `Error::is_transient()` returns `false`
+on an invalid handshake or an untrusted certificate. Check the server
+configuration before retrying.
+
 ```toml
 [dependencies]
 axa-mail = "0.1"

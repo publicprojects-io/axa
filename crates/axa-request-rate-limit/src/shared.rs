@@ -300,9 +300,7 @@ impl std::fmt::Debug for SharedLimiter {
 }
 
 /// Feeds what a key's `Hash` writes into HMAC-SHA256, with every integer as fixed-width
-/// little-endian bytes, so replicas built by other Rust releases or for other machines
-/// count a client under the same key, as `DefaultHasher`, whose algorithm may change,
-/// and `usize`'s native width and order would not.
+/// little-endian bytes. Custom keys must supply the same Hash input on all replicas.
 struct KeyHasher(Hmac<Sha256>);
 
 /// Little-endian `bytes` as the 8 bytes of a 64-bit number, padded with `fill`, so that
@@ -503,6 +501,32 @@ async fn shared(
     }
 }
 
+/// Preserve the Option and address family tags already used by little-endian
+/// replicas. `IpAddr`'s `Hash` reads octets as native integers, which reverses them
+/// on big-endian hosts when `KeyHasher` then writes those integers little-endian.
+struct Client(Option<IpAddr>);
+
+impl Hash for Client {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self.0 {
+            None => state.write_u64(0),
+            Some(ip) => {
+                state.write_u64(1);
+                match ip {
+                    IpAddr::V4(address) => {
+                        state.write_u64(0);
+                        state.write(&address.octets());
+                    }
+                    IpAddr::V6(address) => {
+                        state.write_u64(1);
+                        state.write(&address.octets());
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Limit each client across replicas, as [`crate::by_client`] does in one process. The
 /// probes in [`EXEMPT`] are not counted.
 pub async fn by_client_shared(
@@ -513,7 +537,7 @@ pub async fn by_client_shared(
     if EXEMPT.contains(&request.uri().path()) {
         return next.run(request).await;
     }
-    let client: Option<IpAddr> = client_key(request.extensions());
+    let client = Client(client_key(request.extensions()));
     let verdict = limiter.check(client).await;
     shared(verdict, &limiter, request, next).await
 }
@@ -544,10 +568,26 @@ mod tests {
         // its first 16 bytes: computed apart from this crate, so a build whose hash
         // differs, from another Rust release or machine, fails here.
         assert_eq!(limiter.hashed("k"), "api:01754edd21ab0860ceee492554db4491");
-        let client: Option<IpAddr> = Some("203.0.113.7".parse().unwrap());
-        assert_eq!(limiter.hashed(client), limiter.hashed(client));
-        assert_ne!(limiter.hashed(client), limiter.hashed(None::<IpAddr>));
-        assert!(!limiter.hashed(client).contains("203"));
+    }
+
+    #[tokio::test]
+    async fn client_keys_keep_the_existing_tags_and_network_octets() {
+        let limiter = limiter();
+        for (address, expected) in [
+            (None, "api:6f99c7f51964fbcc442164d53b5fa9dc"),
+            (
+                Some("203.0.113.7".parse().unwrap()),
+                "api:b52259371b38a754c469adb3391df16f",
+            ),
+            (
+                Some("2001:db8:1:2::".parse().unwrap()),
+                "api:d5d30bced3f1b6e09d77f31c37f596d6",
+            ),
+        ] {
+            assert_eq!(limiter.hashed(Client(address)), expected);
+            #[cfg(target_endian = "little")]
+            assert_eq!(limiter.hashed(address), expected);
+        }
     }
 
     fn fed(feed: impl FnOnce(&mut KeyHasher)) -> u64 {

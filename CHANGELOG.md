@@ -5,6 +5,76 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- On Postgres, MySQL and SQLite, a scheduled job rolls back if the schedule
+  fails to advance. A skipped first sync can retry immediately. Workers
+  skip handlers for unclaimed jobs and retry skipped result and review
+  writes without running handlers again.
+- SMTP certificate and handshake errors wrapped in connection failures
+  no longer tell callers to retry, for both STARTTLS and implicit TLS.
+- The Postgres inbox verifies a previous note before reporting a duplicate.
+  If the database skips a new note, the consumer gets an error and can retry.
+- The Postgres outbox verifies that erasure blanked the payload and that a
+  publish, hold, delay or attempt changed the working row, even when a
+  trigger returns the previous row. Heartbeats count only renewed leases.
+  Shutdown during the publishing mark returns the event without sending it.
+- Outbox logs identify failures by SQLSTATE or category. Database and
+  callback messages and the reason in an attempt's debug output could
+  quote the event and are now omitted.
+- The outbox rejects incomplete claims and detects skipped publishing marks,
+  outcomes, retry delays and releases. A custom loop must use the claiming
+  `Outbox` or a clone to report on the batch. Returning the same event twice
+  in one batch writes one return.
+- On all three job queues, a failed audit insert rolls back the cancellation,
+  retry or release from review. An audit conflict returns an error. A job key
+  occupied by another active job still returns `false`.
+- `enqueue_all_on` uses a savepoint in a sqlx transaction. A failed batch
+  leaves earlier work intact. Postgres and SQLite reject skipped inserts
+  before returning a job id.
+- The outbox rolls back an erasure interrupted between writes and preserves
+  Postgres serialization errors. Retry the entire transaction on `40001`.
+  Both sqlx and SeaORM report a payload insert skipped by the database.
+- Rerun the outbox setup in a transaction, including after 0.6.0, to install
+  the versioned time guards and verify that event and attempt writes update
+  the working table. Older setup then fails with Postgres `42P13`
+  and leaves active relays able to claim events.
+- `BackgroundAsync` applies the worker timeout after any delay and logs
+  failures and panics with the job id.
+- Wrong-port 404s carry a request id and the default security headers, and
+  appear in the request log.
+- Multiple `SlowSpans` layers can observe one span. Nested entries count as
+  busy until the last exit.
+- SMTP readiness reports a failed NOOP as a retryable `Error::Noop`.
+- Concurrent 401s leave the first refusal for the first 429. Shared client
+  limits keep existing little-endian keys and use the same keys on big-endian
+  hosts. On previously big-endian fleets, change versions at a window boundary
+  because old address counts there use a different key.
+- Waiting Postgres replicas release their snapshots between migration lock
+  attempts so a concurrent index can finish on the replica holding the lock.
+  The four Postgres adapters use Tokio timers for the wait.
+- Diesel and SeaORM can check pending migrations from read-only connections
+  on Postgres, MySQL and SQLite, even before the history table exists.
+- SQLite Diesel pools share a named `mode=memory` database by default and
+  honour an explicit `cache=private`.
+- The in-process Redis substitute counts entry overhead toward its 32 MiB
+  budget and returns false when deleting an expired key.
+- Postgres, MySQL and SQLite workers can restore a schedule after the last
+  replica running its replacement has been silent for `stale_minutes`.
+- A request that finishes after sign-in replaced its session leaves the new
+  session cookies intact, including when sign-in ran on another replica.
+- The health probe rejects invalid control characters in the HTTP status line
+  and reports invalid production settings even when a value is not UTF-8.
+- Postgres and MySQL sqlx migration errors no longer leave locks on pooled
+  connections.
+- Nested validation failures reach models and forms, including list indexes.
+  JSON response encoding errors follow the normal internal error path.
+- Error logs keep request fields at warning and error levels.
+- An unselected upload counts only as a part. Pagination links percent-encode
+  raw UTF-8 paths and query strings.
+- The service template checks each active image pin, so one valid digest cannot
+  hide another image with a missing or malformed pin.
+
 ## [0.32.0] - 2026-12-27
 
 This release covers `axa` 0.32.0, `axa-test` 0.23.0, `axa-mssql` 0.3.0,

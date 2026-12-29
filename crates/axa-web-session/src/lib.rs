@@ -44,7 +44,7 @@
 //! # Signing in
 //!
 //! **Nothing is stored for a visitor until a service says so.** A visitor keeps no
-//! cookie, as they are sent only a deletion, and has no stored session, so bots and
+//! new cookie and has no stored session, so bots and
 //! health probes cost no row, and nobody is tracked before they have agreed to
 //! anything. So `session.set` on an
 //! anonymous visitor is forgotten at the end of the request.
@@ -75,8 +75,15 @@
 //!   their handlers run together.
 //! - A request still running when its session is signed out elsewhere does not write
 //!   the session back.
+//! - If sign-in replaces a stored session during another handler, the older response
+//!   leaves the new session cookies alone. This includes a delayed read carrying
+//!   the old identifier in opt-in mode, even with in-memory sessions.
 //! - A session whose row cannot be read is not replaced with an empty one. The row is
 //!   read once more, and if that fails too the answer is `503` and the row is kept.
+//!
+//! For predictable removal of expired rows, schedule `store.cleanup().await` for
+//! each database store and retry failures. The upstream sweeper runs for only one
+//! store per process and can stop after an error. Expired sessions remain invalid.
 //!
 //! # Forms
 //!
@@ -427,7 +434,9 @@ where
 
 /// End `session`, here and in the store. Its data is gone at once, and [`layer`]
 /// deletes its row before the response is sent. If the database cannot delete it, the
-/// response is a `503`, as the session has not ended.
+/// response is a `503`, as the session has not ended. End the request here.
+/// Destruction takes effect when the handler returns, so call [`sign_in`] only
+/// in a subsequent request.
 pub fn sign_out<T>(session: &Session<T>)
 where
     T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
@@ -789,10 +798,13 @@ where
 }
 
 /// Why a request was stopped before `axum_session` could write its session.
-enum Stopped<B> {
+enum Stopped<B, A> {
     /// Its session is not as its row is: the row is there and was not read, or is gone and
     /// the session was in memory. Run it again.
     Again(http::Request<B>),
+    /// The handler ran but another request retired its session. Return the handler's
+    /// response before the session layer can add cookies for the old identifier.
+    Replaced(A),
     /// The database failed.
     Unavailable,
 }
@@ -800,16 +812,16 @@ enum Stopped<B> {
 /// How [`SignInDeadlineService`], inside `axum_session`, stops a request that
 /// `axum_session` would otherwise finish by writing or deleting the session. It fills the
 /// slot and waits, and [`SessionScopeService`] drops the request.
-struct Stop<B> {
+struct Stop<B, A> {
     /// Whether the request may still be run again.
     may_repeat: bool,
     /// Whether the session may have been in memory already, for a request still running.
     joined: bool,
     turn: Turn,
-    slot: Arc<Mutex<Option<Stopped<B>>>>,
+    slot: Arc<Mutex<Option<Stopped<B, A>>>>,
 }
 
-impl<B> Clone for Stop<B> {
+impl<B, A> Clone for Stop<B, A> {
     fn clone(&self) -> Self {
         Self {
             may_repeat: self.may_repeat,
@@ -820,8 +832,8 @@ impl<B> Clone for Stop<B> {
     }
 }
 
-impl<B> Stop<B> {
-    async fn stop<R>(&self, why: Stopped<B>) -> R {
+impl<B, A> Stop<B, A> {
+    async fn stop<R>(&self, why: Stopped<B, A>) -> R {
         *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
         std::future::pending().await
     }
@@ -831,7 +843,7 @@ impl<B> Stop<B> {
         self.stop(Stopped::Unavailable).await
     }
 
-    fn stopped(&self) -> Option<Stopped<B>> {
+    fn stopped(&self) -> Option<Stopped<B, A>> {
         self.slot
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -849,6 +861,38 @@ fn unavailable<R: Default>() -> http::Response<R> {
     response
 }
 
+/// Number of cookies returned by the handler before the session layer
+/// appended its own. An old identifier can arrive after a different request
+/// has replaced it, so deleting its cookies could clear the replacement.
+#[derive(Clone, Copy)]
+struct OldCookie(usize);
+
+fn keep_replacement<R>(response: &mut http::Response<R>) {
+    use http::header::SET_COOKIE;
+
+    let Some(OldCookie(count)) = response.extensions_mut().remove::<OldCookie>() else {
+        return;
+    };
+    let headers = response.headers_mut();
+    let cookies = headers.get_all(SET_COOKIE);
+    // Keep explicit persistence (including sign-in) and every handler cookie.
+    let retained: Vec<_> = cookies
+        .iter()
+        .enumerate()
+        .filter_map(|(index, value)| {
+            let deletion = index >= count
+                && value
+                    .to_str()
+                    .is_ok_and(|cookie| cookie.split(';').any(|part| part.trim() == "Max-Age=0"));
+            (!deletion).then(|| value.clone())
+        })
+        .collect();
+    headers.remove(SET_COOKIE);
+    for cookie in retained {
+        headers.append(SET_COOKIE, cookie);
+    }
+}
+
 impl<S, T, B, R> Service<http::Request<B>> for SessionScopeService<S, T>
 where
     S: Clone + Send + Sync + 'static,
@@ -858,7 +902,7 @@ where
         Service<http::Request<B>, Response = http::Response<R>, Error = Infallible> + Send,
     <<SessionLayer<T> as Layer<S>>::Service as Service<http::Request<B>>>::Future: Send,
     B: Send + 'static,
-    R: Default,
+    R: Default + Send + 'static,
 {
     type Response = http::Response<R>;
     type Error = Infallible;
@@ -890,7 +934,7 @@ where
                 // runs, and takes another for the writing.
                 let turn = Turn::new(&hold.shared.turns);
                 turn.take().await;
-                let stop = Stop {
+                let stop = Stop::<B, Self::Response> {
                     may_repeat,
                     joined: hold.shared.read.swap(true, Ordering::SeqCst),
                     turn,
@@ -910,8 +954,13 @@ where
                 })
                 .await;
                 match ended {
-                    Ok(response) => return response,
+                    Ok(response) => {
+                        let mut response = response?;
+                        keep_replacement(&mut response);
+                        return Ok(response);
+                    }
                     Err(Stopped::Again(same)) => request = same,
+                    Err(Stopped::Replaced(response)) => return Ok(response),
                     Err(Stopped::Unavailable) => return Ok(unavailable()),
                 }
             }
@@ -1019,6 +1068,11 @@ where
         || session.get::<String>(CSRF_KEY).is_some()
 }
 
+enum Settlement {
+    WriteBack,
+    Replaced,
+}
+
 impl<T> SignInDeadline<T>
 where
     T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
@@ -1078,10 +1132,11 @@ where
         session: &Session<T>,
         kept: bool,
         signed_in: Option<u64>,
-    ) -> Result<(), DatabaseError> {
+    ) -> Result<Settlement, DatabaseError> {
         let id = session.get_session_id();
         if session.get::<bool>(SIGNED_OUT_KEY).is_some() {
-            return client.delete_one_by_id(&id, &self.table_name).await;
+            client.delete_one_by_id(&id, &self.table_name).await?;
+            return Ok(Settlement::WriteBack);
         }
         // A handler that signed in gives the session a new identifier and row.
         if kept
@@ -1091,19 +1146,19 @@ where
             // It ended elsewhere while the handler ran. Writing it would bring it back.
             session.clear();
             session.destroy();
-            return Ok(());
+            return Ok(Settlement::Replaced);
         }
         if session.get::<bool>(KEPT_KEY).is_none() {
             session.set(KEPT_KEY, true);
         }
-        Ok(())
+        Ok(Settlement::WriteBack)
     }
 }
 
-impl<S, T, B> Service<http::Request<B>> for SignInDeadlineService<S, T>
+impl<S, T, B, R> Service<http::Request<B>> for SignInDeadlineService<S, T>
 where
-    S: Service<http::Request<B>> + Clone + Send + 'static,
-    S::Response: Send,
+    S: Service<http::Request<B>, Response = http::Response<R>> + Clone + Send + 'static,
+    R: Send + 'static,
     S::Error: Send,
     S::Future: Send,
     T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
@@ -1119,7 +1174,7 @@ where
 
     fn call(&mut self, mut request: http::Request<B>) -> Self::Future {
         // Taken out, so that a request handed back does not hold itself.
-        let stop = request.extensions_mut().remove::<Stop<B>>();
+        let stop = request.extensions_mut().remove::<Stop<B, S::Response>>();
         let session = request.extensions().get::<Session<T>>().cloned();
         let sent_cookie = named_cookies(request.headers(), &self.deadline.cookie_name).is_some();
         let deadline = self.deadline.clone();
@@ -1133,9 +1188,9 @@ where
                 (_, None) => return inner.call(request).await,
             };
             let client = session.get_store().client.clone();
+            let mut old_cookie = sent_cookie && !is_marked(&session);
             if let Some(client) = &client
-                && sent_cookie
-                && !is_marked(&session)
+                && old_cookie
             {
                 // `axum_session` makes an empty session when a row is not there and when
                 // it cannot be read, and only the first may be written.
@@ -1145,12 +1200,15 @@ where
                         return stop.stop(Stopped::Again(request)).await;
                     }
                     // Signed out, or expired: an anonymous visitor with an old cookie.
-                    Ok(None) if !deadline.store_every_visitor => session.set_store(false),
+                    Ok(None) => {}
                     // Read twice now: a row with no mark, from an earlier version, or one
                     // the database key does not open.
-                    Ok(_) => {}
+                    Ok(Some(_)) => old_cookie = false,
                     Err(error) => return stop.unavailable(&error).await,
                 }
+            }
+            if old_cookie && !deadline.store_every_visitor {
+                session.set_store(false);
             }
             if let Some(client) = &client
                 && stop.joined
@@ -1168,11 +1226,31 @@ where
             deadline.apply(&session, sent_cookie);
             let kept = is_marked(&session);
             let signed_in = session.get::<u64>(SIGNED_IN_KEY);
-            let response = stop.turn.pause(inner.call(request)).await?;
-            if let Some(client) = &client
-                && let Err(error) = deadline.settle(client, &session, kept, signed_in).await
-            {
-                return stop.unavailable(&error).await;
+            let mut response = stop.turn.pause(inner.call(request)).await?;
+            // Renewal moves the data to a new id in this store. On another
+            // replica only the missing database row tells us the old id is gone.
+            if !session.data_exists() {
+                return stop.stop(Stopped::Replaced(response)).await;
+            }
+            if let Some(client) = &client {
+                match deadline.settle(client, &session, kept, signed_in).await {
+                    Ok(Settlement::WriteBack) => {}
+                    Ok(Settlement::Replaced) => {
+                        return stop.stop(Stopped::Replaced(response)).await;
+                    }
+                    Err(error) => return stop.unavailable(&error).await,
+                }
+            } else if !is_marked(&session) {
+                // Recognise sessions persisted directly with set_store(true).
+                session.set(KEPT_KEY, true);
+            }
+            if old_cookie {
+                let count = response
+                    .headers()
+                    .get_all(http::header::SET_COOKIE)
+                    .iter()
+                    .count();
+                response.extensions_mut().insert(OldCookie(count));
             }
             Ok(response)
         })

@@ -76,6 +76,8 @@ pub enum Error {
     Message(String),
     /// The server refused the message, or could not be reached.
     Smtp(lettre::transport::smtp::Error),
+    /// SMTP readiness failed at NOOP. The transport did not supply a reply code.
+    Noop,
     /// The file transport could not write the message.
     File(lettre::transport::file::Error),
     /// The runtime shut down before the server answered, so the message may have gone.
@@ -91,6 +93,7 @@ impl fmt::Display for Error {
             Self::Refused(why) => write!(f, "production refuses this mail transport: {why}"),
             Self::Message(text) => write!(f, "the message could not be built: {text}"),
             Self::Smtp(error) => write!(f, "the mail server: {}", smtp_text(error)),
+            Self::Noop => f.write_str("the mail server failed the NOOP check"),
             Self::File(error) => write!(f, "the mail file: {error}"),
             Self::Stopped => f.write_str("the service stopped before the mail server answered"),
         }
@@ -100,6 +103,21 @@ impl fmt::Display for Error {
 /// Whether `error` holds text a mail server sent.
 fn quotes_the_server(error: &lettre::transport::smtp::Error) -> bool {
     error.status().is_some() || error.is_response()
+}
+
+/// Rustls reports an invalid certificate or handshake as invalid data.
+/// Lettre can wrap that I/O error in more than one connection error,
+/// without setting its TLS error kind.
+fn invalid_data(error: &lettre::transport::smtp::Error) -> bool {
+    use std::error::Error as _;
+    let mut source = error.source();
+    while let Some(cause) = source {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            return io.kind() == std::io::ErrorKind::InvalidData;
+        }
+        source = cause.source();
+    }
+    false
 }
 
 /// Whether the conversation broke off or lost its place, which says nothing about the
@@ -130,6 +148,7 @@ impl fmt::Debug for Error {
             Self::Refused(why) => f.debug_tuple("Refused").field(why).finish(),
             Self::Message(text) => f.debug_tuple("Message").field(text).finish(),
             Self::Smtp(error) => f.debug_tuple("Smtp").field(&smtp_text(error)).finish(),
+            Self::Noop => f.write_str("Noop"),
             Self::File(error) => f.debug_tuple("File").field(error).finish(),
             Self::Stopped => f.write_str("Stopped"),
         }
@@ -143,7 +162,7 @@ impl std::error::Error for Error {
             Self::Smtp(error) if quotes_the_server(error) => None,
             Self::Smtp(error) => Some(error),
             Self::File(error) => Some(error),
-            Self::Url | Self::Refused(_) | Self::Message(_) | Self::Stopped => None,
+            Self::Url | Self::Refused(_) | Self::Message(_) | Self::Noop | Self::Stopped => None,
         }
     }
 }
@@ -152,8 +171,9 @@ impl Error {
     /// Whether the same message may go if sent again later, as a job retries it: the
     /// server answered "try later" (a `4xx`), timed out, could not be reached, hung up
     /// in the middle, or sent a reply that belongs to another step, or the service stopped
-    /// before it answered. A refusal for good (a `5xx`), a TLS failure, a message that cannot be built, and
-    /// the file transport's failures are not, as sending again would fail the same way.
+    /// before it answered. A refusal for good (a `5xx`), an invalid TLS handshake or certificate,
+    /// a message that cannot be built and the file transport's failures are permanent.
+    /// A failed readiness probe with no NOOP code is retryable.
     #[must_use]
     pub fn is_transient(&self) -> bool {
         match self {
@@ -165,9 +185,10 @@ impl Error {
                         || error.is_client()
                         || error.is_response()
                         || error.is_tls()
+                        || invalid_data(error)
                         || error.is_transport_shutdown())
             }
-            Self::Stopped => true,
+            Self::Stopped | Self::Noop => true,
             Self::Url | Self::Refused(_) | Self::Message(_) | Self::File(_) => false,
         }
     }
@@ -493,7 +514,7 @@ impl Mailer {
     ///
     /// # Errors
     ///
-    /// Fails when the SMTP server cannot be reached.
+    /// Fails when the SMTP server cannot be reached or the NOOP check fails.
     pub async fn ping(&self) -> Result<(), Error> {
         match &self.transport {
             Transport::Smtp(smtp) => {
@@ -501,7 +522,7 @@ impl Mailer {
                 if to_the_end(async move { smtp.test_connection().await }).await? {
                     Ok(())
                 } else {
-                    Err(Error::Refused("the mail server did not answer NOOP"))
+                    Err(Error::Noop)
                 }
             }
             Transport::File(_) | Transport::Memory(_) => Ok(()),

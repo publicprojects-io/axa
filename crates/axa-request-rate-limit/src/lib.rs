@@ -218,6 +218,8 @@ impl Slot {
 enum Mode {
     /// Count it if it goes ahead.
     Charge,
+    /// Charge an admitted request that has already answered 401.
+    Failure,
     /// Say what a count would, and change nothing.
     Peek,
     /// Count nothing, but a refusal is answered, so it is the window's refusal.
@@ -433,6 +435,7 @@ impl Limiter {
 
     fn tally(&self, key: u64, mode: Mode, now: Instant) -> Verdict {
         let window = self.window;
+        let charge = matches!(mode, Mode::Charge | Mode::Failure);
         let mut table = self.lock();
         let Table {
             slots,
@@ -468,10 +471,10 @@ impl Limiter {
                     {
                         *overflow = Slot::new(now);
                     }
-                    let mut verdict = self.verdict(*overflow, limit, false, now);
+                    let mut verdict = self.verdict(*overflow, limit, mode == Mode::Failure, now);
                     verdict.remaining = 0;
                     verdict.overflowed = true;
-                    if mode != Mode::Peek {
+                    if !verdict.allowed && mode != Mode::Peek {
                         verdict.first_refusal = !overflow.refused;
                         overflow.refused = true;
                     }
@@ -479,7 +482,7 @@ impl Limiter {
                 }
                 WhenFull::Share => overflow,
             }
-        } else if !known && mode != Mode::Charge {
+        } else if !known && !charge {
             return self.verdict(Slot::new(now), limit, true, now);
         } else {
             slots.entry(key).or_insert_with(|| Slot::new(now))
@@ -492,15 +495,15 @@ impl Limiter {
             *slot = Slot::new(now);
         }
         let allowed = slot.count < limit;
-        if allowed && mode == Mode::Charge {
+        if allowed && charge {
             // `count < limit` here, so one more fits a `u32`.
             if let Some(count) = slot.count.checked_add(1) {
                 slot.count = count;
             }
         }
-        let mut verdict = self.verdict(*slot, limit, allowed, now);
+        let mut verdict = self.verdict(*slot, limit, allowed || mode == Mode::Failure, now);
         verdict.overflowed = full;
-        if !allowed && mode != Mode::Peek {
+        if !verdict.allowed && mode != Mode::Peek {
             verdict.first_refusal = !slot.refused;
             slot.refused = true;
         }
@@ -704,7 +707,7 @@ pub async fn lock_out_failures(
     }
     let mut response = next.run(request).await;
     let verdict = if response.status() == StatusCode::UNAUTHORIZED {
-        limiter.tally(key, Mode::Charge, Instant::now())
+        limiter.tally(key, Mode::Failure, Instant::now())
     } else {
         verdict
     };
@@ -1130,6 +1133,18 @@ mod tests {
     }
 
     #[test]
+    fn a_table_filling_during_login_leaves_the_first_refusal_for_the_gate() {
+        let limiter = full(WhenFull::Refuse);
+        let now = Instant::now();
+        assert!(limiter.tally(2, Mode::Gate, now).allowed);
+        limiter.count(1, true, now);
+        let failure = limiter.tally(2, Mode::Failure, now);
+        assert!(failure.allowed && failure.overflowed && !failure.first_refusal);
+        let refused = limiter.tally(2, Mode::Gate, now);
+        assert!(!refused.allowed && refused.first_refusal);
+    }
+
+    #[test]
     fn a_full_table_that_refuses_reports_its_first_refusal_again_each_window() {
         let limiter = full(WhenFull::Refuse);
         let now = Instant::now();
@@ -1223,6 +1238,35 @@ mod tests {
         let keyed = by_subject(limiter(1, 60));
         let response = keyed.oneshot(as_subject("/", Some("ana"))).await.unwrap();
         assert!(response.extensions().get::<Verdict>().is_some());
+    }
+
+    #[tokio::test]
+    async fn concurrent_failures_leave_the_first_refusal_for_the_429() {
+        // join! polls both futures before either can resume after the yield.
+        let app = Router::new()
+            .route(
+                "/",
+                get(|| async {
+                    tokio::task::yield_now().await;
+                    StatusCode::UNAUTHORIZED
+                }),
+            )
+            .layer(from_fn_with_state(limiter(1, 60), lock_out_failures));
+        let attempt = || app.clone().oneshot(request("/", Some("203.0.113.9")));
+        let (first, second) = tokio::join!(attempt(), attempt());
+        for response in [first.unwrap(), second.unwrap()] {
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            let verdict = response.extensions().get::<Verdict>().unwrap();
+            assert!(verdict.allowed && !verdict.first_refusal);
+            assert_eq!(verdict.remaining, 0);
+        }
+        for first_refusal in [true, false] {
+            let response = attempt().await.unwrap();
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            let verdict = response.extensions().get::<Verdict>().unwrap();
+            assert!(!verdict.allowed);
+            assert_eq!(verdict.first_refusal, first_refusal);
+        }
     }
 
     #[tokio::test]

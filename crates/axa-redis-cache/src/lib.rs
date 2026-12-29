@@ -219,12 +219,15 @@ fn decode<T: DeserializeOwned>(stored: Option<&str>) -> Option<T> {
 /// The longest an in-process entry lives, for a TTL too large for the clock.
 const MEMORY_MAX_TTL: Duration = Duration::from_hours(24 * 365);
 
-/// The most the in-process cache holds, in bytes of keys and values.
+/// Budget for keys, values and the cost of keeping each pair.
+const ENTRY_OVERHEAD: usize = 256; // Map slots, spare capacity, expiry and allocations.
 const MEMORY_LIMIT: usize = 32 * 1024 * 1024;
 
 /// What an entry holds, or `None` when that does not fit a `usize`.
 fn size_of(key: &str, value: &str) -> Option<usize> {
-    key.len().checked_add(value.len())
+    key.len()
+        .checked_add(value.len())?
+        .checked_add(ENTRY_OVERHEAD)
 }
 
 /// Entries in this process, each with the moment it expires.
@@ -240,13 +243,13 @@ impl Memory {
         if *expires > now {
             return Some(value.clone());
         }
-        self.remove(key);
+        self.remove(key, now);
         None
     }
 
-    fn remove(&mut self, key: &str) -> bool {
+    fn remove(&mut self, key: &str, now: Instant) -> bool {
         match self.entries.remove(key) {
-            Some((_, value)) => {
+            Some((expires, value)) => {
                 // A tally that does not add up is not trusted: the cache starts again,
                 // as it does when it is full, because a cache may lose anything.
                 if let Some(bytes) =
@@ -257,14 +260,14 @@ impl Memory {
                     self.entries.clear();
                     self.bytes = 0;
                 }
-                true
+                expires > now
             }
             None => false,
         }
     }
 
     fn insert(&mut self, key: &str, value: String, expires: Instant, now: Instant) {
-        self.remove(key);
+        self.remove(key, now);
         // An entry whose size does not fit is not kept.
         let Some(size) = size_of(key, &value) else {
             return;
@@ -285,7 +288,7 @@ impl Memory {
                 .map(|(name, _)| name.clone())
                 .collect();
             for name in stale {
-                self.remove(&name);
+                self.remove(&name, now);
             }
         }
         // A cache may lose anything, so when live entries fill it, it starts again.
@@ -370,7 +373,8 @@ impl Cache {
 
     /// A cache held in this process, for tests and for development with no
     /// Redis. Replicas do not share it, so it does not belong in production. It
-    /// holds at most 32 MB, and starts again when full.
+    /// budgets 32 MiB for keys, JSON and 256 bytes per entry for overhead. It
+    /// starts again when full. Actual allocator and map capacity costs vary.
     ///
     /// # Errors
     ///
@@ -549,9 +553,9 @@ impl Cache {
                 let removed: usize = self.bounded(connection.del(full)).await?;
                 Ok(removed > 0)
             }
-            Backend::Memory(memory) => {
-                Ok(Backend::with_memory(memory, |memory| memory.remove(&full)))
-            }
+            Backend::Memory(memory) => Ok(Backend::with_memory(memory, |memory| {
+                memory.remove(&full, Instant::now())
+            })),
         }
     }
 
@@ -621,7 +625,7 @@ mod tests {
 
     #[test]
     fn an_entry_is_sized_by_its_key_and_value() {
-        assert_eq!(size_of("ab", "cde"), Some(5));
+        assert_eq!(size_of("ab", "cde"), Some(5 + ENTRY_OVERHEAD));
     }
 
     fn memory() -> Cache {
@@ -679,12 +683,23 @@ mod tests {
     }
 
     #[test]
+    fn deleting_an_expired_entry_returns_false_and_reclaims_its_budget() {
+        let mut memory = Memory::default();
+        let now = Instant::now();
+        memory.insert("k", String::new(), now + LIVE, now);
+        assert_eq!(memory.bytes, 257);
+        assert!(!memory.remove("k", now + LIVE));
+        assert_eq!(memory.bytes, 0);
+        assert!(memory.entries.is_empty());
+    }
+
+    #[test]
     fn replacing_an_entry_counts_only_the_new_one() {
         let mut memory = Memory::default();
         let now = Instant::now();
         memory.insert("k", "long value".to_string(), now + LIVE, now);
         memory.insert("k", "v".to_string(), now + LIVE, now);
-        assert_eq!(memory.bytes, 2);
+        assert_eq!(memory.bytes, 2 + ENTRY_OVERHEAD);
     }
 
     #[test]
@@ -707,7 +722,7 @@ mod tests {
         let now = Instant::now();
         let later = now + Duration::from_secs(5);
         // Two that fit together, so only the third fills the cache.
-        let most = "x".repeat(MEMORY_LIMIT / 2 - 64);
+        let most = "x".repeat(MEMORY_LIMIT / 2 - ENTRY_OVERHEAD - 64);
         memory.insert("stale", most.clone(), later, now);
         memory.insert("live", most, now + LIVE, now);
         assert_eq!(memory.entries.len(), 2, "both fit");
@@ -722,12 +737,17 @@ mod tests {
     fn an_entry_of_exactly_the_limit_and_a_cache_filled_to_it_are_kept() {
         let now = Instant::now();
         let mut memory = Memory::default();
-        memory.insert("k", "x".repeat(MEMORY_LIMIT - 1), now + LIVE, now);
+        memory.insert(
+            "k",
+            "x".repeat(MEMORY_LIMIT - ENTRY_OVERHEAD - 1),
+            now + LIVE,
+            now,
+        );
         assert_eq!(memory.bytes, MEMORY_LIMIT);
         assert!(memory.entries.contains_key("k"));
 
         let mut memory = Memory::default();
-        let half = "x".repeat(MEMORY_LIMIT / 2 - 1);
+        let half = "x".repeat(MEMORY_LIMIT / 2 - ENTRY_OVERHEAD - 1);
         memory.insert("a", half.clone(), now + LIVE, now);
         memory.insert("b", half, now + LIVE, now);
         assert_eq!(memory.bytes, MEMORY_LIMIT);
@@ -751,13 +771,13 @@ mod tests {
         let now = Instant::now();
         memory.insert("a", "bb".to_string(), now + LIVE, now);
         memory.insert("c", "dd".to_string(), now + LIVE, now);
-        assert_eq!(memory.bytes, 6);
+        assert_eq!(memory.bytes, 6 + 2 * ENTRY_OVERHEAD);
         // A removal that takes more than the tally holds is a tally gone wrong.
         memory.bytes = 1;
-        assert!(memory.remove("a"));
+        assert!(memory.remove("a", now));
         assert!(memory.entries.is_empty(), "the cache starts again");
         assert_eq!(memory.bytes, 0);
-        assert!(!memory.remove("a"), "there is nothing left to remove");
+        assert!(!memory.remove("a", now), "there is nothing left to remove");
     }
 
     #[tokio::test]

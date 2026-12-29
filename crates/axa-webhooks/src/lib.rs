@@ -23,9 +23,9 @@
 //!
 //! A receiver takes [`Verified`] as an extractor, with the [`Verifier`] in its state,
 //! and the handler runs only for a delivery signed by a key it knows, inside the
-//! timestamp window. The window stops an old delivery being sent again later, but not
-//! within it: a receiver that must act once per delivery keeps the ids it has seen for
-//! as long as the window, as [`Delivery::id`] is the same on every retry.
+//! timestamp window. A sender can retry with a fresh timestamp and the same
+//! [`Delivery::id`]. To act once, record the id with the change and keep it through
+//! the sender's entire retry period plus the timestamp tolerance.
 //!
 //! [Standard Webhooks]: https://www.standardwebhooks.com/
 

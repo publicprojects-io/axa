@@ -22,7 +22,7 @@ diesel-async = { version = "0.10", features = ["postgres", "deadpool", "migratio
 diesel_migrations = "2.4"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 thiserror = "2"
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["rt", "time"] }
 tokio-postgres = "0.7"
 tokio-postgres-rustls = "0.14"
 webpki-roots = "1"

@@ -135,6 +135,29 @@ async fn count(pool: &PgPool, table: &str) -> i64 {
         .unwrap()
 }
 
+async fn skip_write(pool: &PgPool, trigger: &'static str) {
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION skip_test_write() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RETURN NULL; END $$",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(trigger).execute(pool).await.unwrap();
+}
+
+/// RETURN OLD counts as a successful update, even though nothing was changed.
+async fn keep_previous(pool: &PgPool, trigger: &'static str) {
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION keep_previous() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RETURN OLD; END $$",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(trigger).execute(pool).await.unwrap();
+}
+
 /// As if every relay had gone quiet an hour ago, which is how `stale_minutes` passes.
 async fn go_quiet(pool: &PgPool) {
     sqlx::query("UPDATE axa_outbox_leases SET heard_at = now() - interval '1 hour'")
@@ -368,6 +391,149 @@ async fn an_event_commits_with_its_transaction() {
             .await
             .unwrap();
     assert_eq!(payload, json!({ "key": "1" }));
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_skipped_payload_insert_fails_the_write() {
+    let _table = TABLE.lock().await;
+    let (_, pool) = fresh(quick()).await;
+    skip_payload_change(&pool).await;
+    let event = Event::new("person", "updated", "skip", json!({"name": "Ada"}));
+    let mut tx = pool.begin().await.unwrap();
+    assert!(write(&mut tx, &event).await.is_err());
+    tx.rollback().await.unwrap();
+    #[cfg(feature = "seaorm")]
+    {
+        use sea_orm::{Database, TransactionTrait};
+        let db = Database::connect(uri()).await.unwrap();
+        let tx = db.begin().await.unwrap();
+        assert!(
+            axa_transactional_outbox::write_seaorm(&tx, &event)
+                .await
+                .is_err()
+        );
+        tx.rollback().await.unwrap();
+    }
+    assert_eq!(count(&pool, "axa_outbox_events").await, 0);
+    assert_eq!(count(&pool, "axa_outbox_owed").await, 0);
+}
+
+async fn skip_payload_change(pool: &PgPool) {
+    skip_write(
+        pool,
+        "CREATE TRIGGER skip_payload BEFORE INSERT OR UPDATE ON axa_outbox_payloads
+         FOR EACH ROW EXECUTE FUNCTION skip_test_write()",
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_skipped_payload_update_rolls_back_the_erasure() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    let event = add(&pool, "skipped").await;
+    skip_payload_change(&pool).await;
+    // First suppress the attempt, then just the update. Neither may erase
+    // anything even when the caller handles the failure and commits.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(
+        "CREATE TRIGGER skip_attempt BEFORE INSERT ON axa_outbox_attempts
+                 FOR EACH ROW EXECUTE FUNCTION skip_test_write()",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert!(matches!(
+        erase(&mut tx, event.event_id, "ops", "cleanup").await,
+        Err(sqlx::Error::RowNotFound)
+    ));
+    sqlx::query("DROP TRIGGER skip_attempt ON axa_outbox_attempts")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(outcomes(&pool, &event).await, Vec::<String>::new());
+    assert!(payload_of(&pool, &event).await.0.is_some());
+    let mut tx = pool.begin().await.unwrap();
+    let result = erase(&mut tx, event.event_id, "ops", "cleanup").await;
+    tx.commit().await.unwrap();
+    assert_eq!(outcomes(&pool, &event).await, Vec::<String>::new());
+    assert!(result.is_err());
+    assert!(payload_of(&pool, &event).await.0.is_some());
+    assert_eq!(take(&outbox).await.len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn an_erasure_cannot_leave_the_old_payload_in_place() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    let event = add(&pool, "retained").await;
+    keep_previous(
+        &pool,
+        "CREATE TRIGGER keep_payload BEFORE UPDATE ON axa_outbox_payloads
+         FOR EACH ROW EXECUTE FUNCTION keep_previous()",
+    )
+    .await;
+    let mut tx = pool.begin().await.unwrap();
+    let result = erase(&mut tx, event.event_id, "ops", "cleanup").await;
+    // Handling the error and committing unrelated changes is safe.
+    tx.commit().await.unwrap();
+    assert!(
+        matches!(result, Err(sqlx::Error::RowNotFound)),
+        "{result:?}"
+    );
+    assert_eq!(outcomes(&pool, &event).await, Vec::<String>::new());
+    assert!(payload_of(&pool, &event).await.0.is_some());
+    assert_eq!(take(&outbox).await[0].event_id, event.event_id);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn dropping_an_erasure_mid_write_leaves_no_partial_record() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    let event = add(&pool, "interrupted").await;
+    // Pause the INSERT before it returns to Rust. The UPDATE has not been sent.
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION pause_erasure() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN PERFORM pg_advisory_xact_lock(73182); RETURN NULL; END $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER pause_erase AFTER INSERT ON axa_outbox_attempts
+                 FOR EACH ROW WHEN (NEW.outcome = 'erased') EXECUTE FUNCTION pause_erasure()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(73182)")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    tokio::select! {
+        result = erase(&mut tx, event.event_id, "ops", "cleanup") => panic!("unexpected completion: {result:?}"),
+        () = until("the erasure never reached its insert", async || {
+            sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT FROM pg_locks
+                WHERE pid = $1 AND locktype = 'advisory' AND NOT granted)")
+                .bind(pid).fetch_one(&pool).await.unwrap()
+        }) => {}
+    }
+    gate.rollback().await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(outcomes(&pool, &event).await, Vec::<String>::new());
+    assert!(payload_of(&pool, &event).await.0.is_some());
+    assert_eq!(take(&outbox).await.len(), 1);
 }
 
 #[tokio::test]
@@ -691,6 +857,59 @@ async fn two_claims_at_once_share_nothing() {
     assert_eq!(held.len(), unique.len(), "one event in two claims");
 }
 
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn an_incomplete_claim_rolls_back_the_whole_batch() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    let first = add(&pool, "first").await;
+    let second = add(&pool, "second").await;
+    // Suppress only the second attempt. Checking for any write would miss it.
+    skip_write(
+        &pool,
+        "CREATE TRIGGER skip_claim BEFORE INSERT ON axa_outbox_attempts
+        FOR EACH ROW WHEN (NEW.id = 2) EXECUTE FUNCTION skip_test_write()",
+    )
+    .await;
+    let result = outbox.claim(decide::deliver_all, record::nothing).await;
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(count(&pool, "axa_outbox_leases").await, 0);
+    assert_eq!(count(&pool, "axa_outbox_attempts").await, 0);
+    assert_eq!(outbox.stats().await.unwrap().pending, 2);
+    sqlx::query("DROP TRIGGER skip_claim ON axa_outbox_attempts")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let batch = take(&outbox).await;
+    assert_eq!(
+        [batch[0].event_id, batch[1].event_id],
+        [first.event_id, second.event_id]
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_skipped_lease_leaves_no_claim() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    let event = add(&pool, "one").await;
+    skip_write(
+        &pool,
+        "CREATE TRIGGER skip_lease BEFORE INSERT ON axa_outbox_leases
+        FOR EACH ROW EXECUTE FUNCTION skip_test_write()",
+    )
+    .await;
+    let result = outbox.claim(decide::deliver_all, record::nothing).await;
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(state(&pool, &event).await, "written");
+    assert_eq!(outbox.recover(record::nothing).await.unwrap(), 0);
+    sqlx::query("DROP TRIGGER skip_lease ON axa_outbox_leases")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(take(&outbox).await[0].attempts, 1_i32);
+}
+
 // OBX-5: a claim whose relay died is recovered from its attempts.
 
 #[tokio::test]
@@ -747,6 +966,15 @@ async fn a_slow_publish_that_reports_in_is_not_taken_for_lost() {
     })
     .await;
     let event = add(&pool, "1").await;
+    // Sequence increments survive rollback. The initial lease succeeds, the first
+    // heartbeat fails, and the next heartbeat can update the same lease.
+    for sql in [
+        "CREATE SEQUENCE axa_outbox_test_beats OWNED BY axa_outbox_leases.heard_at",
+        "ALTER TABLE axa_outbox_leases ADD CONSTRAINT refuse_first_beat
+         CHECK (nextval('axa_outbox_test_beats') <> 2)",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
     // The publish lasts until the test lets it go, however slow the machine is.
     let gate = Arc::new(Notify::new());
     let held = gate.clone();
@@ -758,6 +986,16 @@ async fn a_slow_publish_that_reports_in_is_not_taken_for_lost() {
         }
     });
     until_claimed(&pool).await;
+    until(
+        "heartbeat did not resume after database refusal",
+        async || {
+            sqlx::query_scalar::<_, bool>("SELECT last_value >= 3 FROM axa_outbox_test_beats")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        },
+    )
+    .await;
     go_quiet(&pool).await;
     until_reported_in(&pool).await;
     assert_eq!(outbox.recover(record::nothing).await.unwrap(), 0);
@@ -765,6 +1003,36 @@ async fn a_slow_publish_that_reports_in_is_not_taken_for_lost() {
     drained(&outbox).await;
     relay.stop().await;
     assert_eq!(outcomes(&pool, &event).await, ["claimed", "delivered"]);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_heartbeat_counts_only_the_leases_it_renewed() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    let first = add(&pool, "first").await;
+    let mut batch = take(&outbox).await;
+    add(&pool, "second").await;
+    batch.extend(take(&outbox).await);
+    go_quiet(&pool).await;
+    sqlx::raw_sql(
+        "CREATE OR REPLACE FUNCTION miss_one_lease() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF OLD.claim = (SELECT claim FROM axa_outbox_owed ORDER BY id LIMIT 1) THEN
+                 RETURN OLD;
+             END IF;
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER miss_one_lease BEFORE UPDATE ON axa_outbox_leases
+         FOR EACH ROW EXECUTE FUNCTION miss_one_lease()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(outbox.heartbeat(&batch).await.unwrap(), 1);
+    assert_eq!(claims(&pool).await, (2_i64, 1_i64));
+    assert_eq!(outbox.recover(record::nothing).await.unwrap(), 1);
+    assert_eq!(outcomes(&pool, &first).await, ["claimed", "lost"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -975,6 +1243,66 @@ async fn an_outcome_must_match_its_claim() {
     assert_eq!(deliver(&outbox, &pool, &batch).await, 1);
 }
 
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn returning_a_claim_twice_in_one_batch_records_it_once() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    let event = add(&pool, "one").await;
+    let other = add(&pool, "two").await;
+    let batch = take(&outbox).await;
+    let repeated = [batch[0].clone(), batch[1].clone(), batch[0].clone()];
+    assert_eq!(give_back(&outbox, &pool, &repeated).await, 2);
+    assert_eq!(give_back(&outbox, &pool, &batch).await, 0);
+    for row in [&event, &other] {
+        assert_eq!(outcomes(&pool, row).await, ["claimed", "returned"]);
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn only_the_claiming_relay_can_report_on_a_batch() {
+    let _table = TABLE.lock().await;
+    let (owner, pool) = fresh(quick()).await;
+    let other = Outbox::connect_existing(&uri(), quick()).await.unwrap();
+    let event = add(&pool, "one").await;
+    let batch = take(&owner).await;
+    let mut mislabeled = batch[0].clone();
+    mislabeled.relay = other.relay();
+    for (relay, item) in [
+        (&other, &batch[0]),
+        (&owner, &mislabeled),
+        (&other, &mislabeled),
+    ] {
+        let items = std::slice::from_ref(item);
+        assert!(!relay.publishing(item).await.unwrap());
+        assert_eq!(relay.heartbeat(items).await.unwrap(), 0);
+        let mut tx = pool.begin().await.unwrap();
+        assert!(
+            relay
+                .failed(&mut tx, item, "reject")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            relay
+                .refused(&mut tx, item, "refuse")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(relay.returned(&mut tx, items).await.unwrap(), 0);
+        assert_eq!(relay.delivered(&mut tx, items).await.unwrap().len(), 0);
+        tx.commit().await.unwrap();
+    }
+    assert_eq!(outcomes(&pool, &event).await, ["claimed"]);
+    let same = owner.clone();
+    assert_eq!(same.heartbeat(&batch).await.unwrap(), 1);
+    assert!(same.publishing(&batch[0]).await.unwrap());
+    assert_eq!(deliver(&same, &pool, &batch).await, 1);
+}
+
 // OBX-7: a poison event.
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1113,6 +1441,63 @@ async fn a_failed_event_can_be_released_by_a_named_person() {
     let again = take(&outbox).await;
     assert_eq!(again.len(), 1);
     assert_eq!(again[0].attempts, 1_i32, "attempts are cleared");
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_release_cannot_leave_the_working_row_failed() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(OutboxOptions {
+        max_attempts: 1,
+        ..quick()
+    })
+    .await;
+    let event = add(&pool, "one").await;
+    let batch = take(&outbox).await;
+    fail(&outbox, &pool, &batch[0], "rejected").await.unwrap();
+    keep_previous(
+        &pool,
+        "CREATE TRIGGER keep_failure BEFORE UPDATE OF state ON axa_outbox_owed
+         FOR EACH ROW EXECUTE FUNCTION keep_previous()",
+    )
+    .await;
+    let mut tx = pool.begin().await.unwrap();
+    let result = release(&mut tx, event.event_id, "ops", "fixed").await;
+    tx.rollback().await.unwrap();
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(outcomes(&pool, &event).await, ["claimed", "failed"]);
+    assert_eq!(outbox.stats().await.unwrap().failed, 1);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_skipped_release_is_a_write_failure() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(OutboxOptions {
+        max_attempts: 1,
+        ..quick()
+    })
+    .await;
+    let event = add(&pool, "one").await;
+    let batch = take(&outbox).await;
+    fail(&outbox, &pool, &batch[0], "bad").await.unwrap();
+    skip_write(
+        &pool,
+        "CREATE TRIGGER skip_release BEFORE INSERT ON axa_outbox_attempts
+        FOR EACH ROW WHEN (NEW.outcome = 'released') EXECUTE FUNCTION skip_test_write()",
+    )
+    .await;
+    let mut tx = pool.begin().await.unwrap();
+    let result = release(&mut tx, event.event_id, "ops", "fixed").await;
+    tx.rollback().await.unwrap();
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(outcomes(&pool, &event).await, ["claimed", "failed"]);
+    sqlx::query("DROP TRIGGER skip_release ON axa_outbox_attempts")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(release_as(&pool, &event, "ops").await);
+    assert!(!release_as(&pool, &event, "ops").await);
 }
 
 // OBX-8: order.
@@ -1786,6 +2171,192 @@ async fn the_tables_refuse_every_change() {
 
 // OBX-39: the working state follows the record, and nothing else.
 
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn an_event_cannot_commit_without_its_pending_row() {
+    let _table = TABLE.lock().await;
+    let (_, pool) = fresh(quick()).await;
+    skip_write(
+        &pool,
+        "CREATE TRIGGER skip_new BEFORE INSERT ON axa_outbox_owed
+        FOR EACH ROW EXECUTE FUNCTION skip_test_write()",
+    )
+    .await;
+    let event = Event::new("person", "updated", "one", json!(1_i32));
+    let mut tx = pool.begin().await.unwrap();
+    let result = write(&mut tx, &event).await;
+    tx.rollback().await.unwrap();
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(count(&pool, "axa_outbox_events").await, 0);
+    assert_eq!(count(&pool, "axa_outbox_payloads").await, 0);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_claim_cannot_commit_without_its_working_state() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    let event = add(&pool, "one").await;
+    skip_write(
+        &pool,
+        "CREATE TRIGGER skip_transition BEFORE UPDATE ON axa_outbox_owed
+        FOR EACH ROW WHEN (NEW.state = 'claimed') EXECUTE FUNCTION skip_test_write()",
+    )
+    .await;
+    let result = outbox.claim(decide::deliver_all, record::nothing).await;
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(outcomes(&pool, &event).await, Vec::<String>::new());
+    assert_eq!(count(&pool, "axa_outbox_leases").await, 0);
+    assert_eq!(outbox.stats().await.unwrap().pending, 1);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn an_attempt_cannot_leave_the_old_working_state_in_place() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    let event = add(&pool, "transition").await;
+    keep_previous(
+        &pool,
+        "CREATE TRIGGER keep_state BEFORE UPDATE OF state ON axa_outbox_owed
+         FOR EACH ROW EXECUTE FUNCTION keep_previous()",
+    )
+    .await;
+    let result = outbox.claim(decide::deliver_all, record::nothing).await;
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(outcomes(&pool, &event).await, Vec::<String>::new());
+    assert_eq!(count(&pool, "axa_outbox_leases").await, 0);
+    assert_eq!(outbox.stats().await.unwrap().pending, 1);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn an_unchanged_outcome_leaves_the_claim_and_charge_intact() {
+    let _table = TABLE.lock().await;
+    for max_attempts in [1_i32, 2_i32] {
+        let (outbox, pool) = fresh(OutboxOptions {
+            max_attempts,
+            ..quick()
+        })
+        .await;
+        let event = add(&pool, "one").await;
+        let batch = take(&outbox).await;
+        keep_previous(
+            &pool,
+            "CREATE TRIGGER keep_state BEFORE UPDATE OF state ON axa_outbox_owed
+             FOR EACH ROW EXECUTE FUNCTION keep_previous()",
+        )
+        .await;
+        // A rejection with or without tries left, then a return without charge.
+        let mut tx = pool.begin().await.unwrap();
+        let result = outbox.failed(&mut tx, &batch[0], "rejected").await;
+        tx.rollback().await.unwrap();
+        assert!(result.is_err(), "{result:?}");
+        let mut tx = pool.begin().await.unwrap();
+        let result = outbox.returned(&mut tx, &batch).await;
+        tx.rollback().await.unwrap();
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(outcomes(&pool, &event).await, ["claimed"]);
+        assert_eq!(outbox.stats().await.unwrap().claimed, 1);
+        sqlx::query("DROP TRIGGER keep_state ON axa_outbox_owed")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(give_back(&outbox, &pool, &batch).await, 1);
+        assert_eq!(take(&outbox).await[0].attempts, 1_i32);
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_delivery_cannot_leave_its_event_owed() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    let event = add(&pool, "one").await;
+    let batch = take(&outbox).await;
+    skip_write(
+        &pool,
+        "CREATE TRIGGER skip_removal BEFORE DELETE ON axa_outbox_owed
+        FOR EACH ROW EXECUTE FUNCTION skip_test_write()",
+    )
+    .await;
+    let mut tx = pool.begin().await.unwrap();
+    let result = outbox.delivered(&mut tx, &batch).await;
+    tx.rollback().await.unwrap();
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(outcomes(&pool, &event).await, ["claimed"]);
+    sqlx::query("DROP TRIGGER skip_removal ON axa_outbox_owed")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(deliver(&outbox, &pool, &batch).await, 1);
+    assert_eq!(count(&pool, "axa_outbox_owed").await, 0);
+    // Erasure after delivery has no working row left to remove.
+    let mut tx = pool.begin().await.unwrap();
+    assert!(
+        erase(&mut tx, event.event_id, "ops", "cleanup")
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(
+        outcomes(&pool, &event).await,
+        ["claimed", "delivered", "erased"]
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_row_count_alone_is_an_outdated_attempt_trigger() {
+    let _table = TABLE.lock().await;
+    let (_, pool) = fresh(quick()).await;
+    // A previous setup only checked the number of updated rows.
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION axa_outbox_follow() RETURNS trigger LANGUAGE plpgsql AS $$
+         DECLARE changed bigint;
+         BEGIN
+             GET DIAGNOSTICS changed = ROW_COUNT;
+             IF changed <> 1 THEN RAISE EXCEPTION 'not updated'; END IF;
+             RETURN NULL;
+         END $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let error = Outbox::connect_existing(&uri(), quick()).await.unwrap_err();
+    assert!(
+        error.to_string().contains("axa_outbox_attempts_follow"),
+        "{error}"
+    );
+    Outbox::connect(&uri(), quick()).await.unwrap();
+    Outbox::connect_existing(&uri(), quick()).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn the_relay_requires_both_working_state_checks() {
+    let _table = TABLE.lock().await;
+    let (_, pool) = fresh(quick()).await;
+    for (function, trigger) in [
+        ("axa_outbox_owe", "axa_outbox_events_owe"),
+        ("axa_outbox_follow", "axa_outbox_attempts_follow"),
+    ] {
+        // The trigger still exists and is enabled but no longer checks the write.
+        let sql = format!(
+            "CREATE OR REPLACE FUNCTION {function}() RETURNS trigger
+            LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let error = Outbox::connect_existing(&uri(), quick()).await.unwrap_err();
+        assert!(error.to_string().contains(trigger), "{error}");
+        Outbox::connect(&uri(), quick()).await.unwrap();
+        Outbox::connect_existing(&uri(), quick()).await.unwrap();
+    }
+}
+
 /// A row of `axa_outbox_owed`, leaving out its holds and times.
 type OwedRow = (Uuid, String, Option<Uuid>, i32, Option<String>);
 
@@ -2389,6 +2960,82 @@ async fn a_failed_decision_leaves_the_event_as_it_was() {
     assert_eq!(take(&outbox).await.len(), 0);
 }
 
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_skipped_hold_rolls_back_its_decision_and_waits() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(OutboxOptions {
+        hold_interval: Duration::from_mins(5),
+        ..quick()
+    })
+    .await;
+    let event = add(&pool, "hold").await;
+    skip_write(
+        &pool,
+        "CREATE TRIGGER skip_hold BEFORE UPDATE ON axa_outbox_owed
+        FOR EACH ROW WHEN (NEW.held_since IS NOT NULL) EXECUTE FUNCTION skip_test_write()",
+    )
+    .await;
+    let hold = async |_: &Claimed, conn: &mut PgConnection| {
+        sqlx::query("INSERT INTO axa_outbox_test_audit VALUES (1, gen_random_uuid(), 'hold')")
+            .execute(conn)
+            .await?;
+        Ok(Decision::Hold)
+    };
+    assert_eq!(outbox.claim(hold, record::nothing).await.unwrap().len(), 0);
+    assert_eq!(count(&pool, "axa_outbox_test_audit").await, 0);
+    assert_eq!(state(&pool, &event).await, "written");
+    assert_eq!(take(&outbox).await.len(), 0);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn an_unchanged_hold_rolls_back_the_decision() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(OutboxOptions {
+        hold_interval: Duration::from_mins(5),
+        ..quick()
+    })
+    .await;
+    let event = add(&pool, "hold").await;
+    keep_previous(
+        &pool,
+        "CREATE TRIGGER keep_hold BEFORE UPDATE OF held_since ON axa_outbox_owed
+         FOR EACH ROW WHEN (NEW.held_since IS NOT NULL) EXECUTE FUNCTION keep_previous()",
+    )
+    .await;
+    let hold = async |_: &Claimed, conn: &mut PgConnection| {
+        sqlx::query("INSERT INTO axa_outbox_test_audit VALUES (1, gen_random_uuid(), 'hold')")
+            .execute(conn)
+            .await?;
+        Ok(Decision::Hold)
+    };
+    assert_eq!(outbox.claim(hold, record::nothing).await.unwrap().len(), 0);
+    assert_eq!(count(&pool, "axa_outbox_test_audit").await, 0);
+    assert_eq!(state(&pool, &event).await, "written");
+    // The service's decision rolled back, so the event is deferred, not held.
+    assert_eq!(outbox.stats().await.unwrap().held, 0);
+    assert_eq!(take(&outbox).await.len(), 0);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_skipped_decision_delay_fails_the_claim() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    add(&pool, "wait").await;
+    skip_write(
+        &pool,
+        "CREATE TRIGGER skip_delay BEFORE UPDATE ON axa_outbox_owed
+        FOR EACH ROW WHEN (NEW.recheck_at IS NOT NULL) EXECUTE FUNCTION skip_test_write()",
+    )
+    .await;
+    let broken = async |_: &Claimed, _: &mut PgConnection| Err(sqlx::Error::RowNotFound);
+    assert!(outbox.claim(broken, record::nothing).await.is_err());
+    assert_eq!(count(&pool, "axa_outbox_attempts").await, 0);
+    assert_eq!(take(&outbox).await.len(), 1);
+}
+
 // OBX-28: an outcome commits with its audit.
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2441,13 +3088,15 @@ async fn a_failed_record_rolls_back_the_outcome() {
     let (outbox, pool) = fresh(quick()).await;
     let event = add(&pool, "1").await;
     let behind = add(&pool, "2").await;
-    let published = Arc::new(AtomicUsize::new(0));
-    let told = published.clone();
-    let relay = Relay::spawn(|stopped| {
+    // Stop from the first publish so a second poll cannot reclaim the
+    // returned event while the test is waiting to be scheduled.
+    let (stop, stopped) = watch::channel(false);
+    tokio::time::timeout(
+        DEADLINE,
         outbox.clone().run(
             decide::deliver_all,
             move |_| {
-                told.fetch_add(1, Ordering::SeqCst);
+                stop.send(true).unwrap();
                 std::future::ready(Ok(()))
             },
             // The audit row is written, and then the audit fails.
@@ -2456,13 +3105,10 @@ async fn a_failed_record_rolls_back_the_outcome() {
                 Err(sqlx::Error::Protocol("the audit is down".into()))
             },
             stopped,
-        )
-    });
-    until("never published", async || {
-        published.load(Ordering::SeqCst) >= 1
-    })
-    .await;
-    relay.stop().await;
+        ),
+    )
+    .await
+    .expect("the relay did not stop");
     // Neither the outcome nor the audit row is there, and the event stays claimed, to
     // be recovered. The rest of the batch went back.
     assert_eq!(outcomes(&pool, &event).await, ["claimed"]);
@@ -2480,6 +3126,110 @@ async fn a_failed_record_rolls_back_the_outcome() {
     transaction.rollback().await.unwrap();
     assert_eq!(state(&pool, &event).await, "claimed");
     assert_eq!(count(&pool, "axa_outbox_test_audit").await, 0);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_batch_is_recovered_when_both_settlement_and_return_fail() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    let sent = add(&pool, "1").await;
+    let waiting = add(&pool, "2").await;
+    // The broker accepts the first event, but Postgres refuses both its outcome
+    // and the relay's attempt to give the unpublished event back.
+    sqlx::query(
+        "ALTER TABLE axa_outbox_attempts ADD CONSTRAINT refuse_outcomes
+         CHECK (outcome NOT IN ('delivered', 'returned'))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let broker = Broker::default();
+    let relay = Relay::start(&outbox, taking(&broker));
+    until("never published", async || broker.len() > 0).await;
+    relay.stop().await;
+    assert_eq!(broker.event_ids(), [sent.event_id]);
+    for event in [&sent, &waiting] {
+        assert_eq!(outcomes(&pool, event).await, ["claimed"]);
+    }
+
+    sqlx::query("ALTER TABLE axa_outbox_attempts DROP CONSTRAINT refuse_outcomes")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(take(&outbox).await.len(), 0);
+    go_quiet(&pool).await;
+    let relay = Relay::start(&outbox, taking(&broker));
+    until("batch never recovered", async || {
+        state(&pool, &waiting).await == "delivered"
+    })
+    .await;
+    relay.stop().await;
+    // Delivery is at least once. Only the uncertain send can be duplicated.
+    assert_eq!(
+        broker.event_ids(),
+        [sent.event_id, sent.event_id, waiting.event_id]
+    );
+    for event in [&sent, &waiting] {
+        assert_eq!(
+            outcomes(&pool, event).await,
+            ["claimed", "lost", "claimed", "delivered"]
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_skipped_outcome_is_not_an_expired_claim() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    let event = add(&pool, "one").await;
+    let batch = take(&outbox).await;
+    skip_write(
+        &pool,
+        "CREATE TRIGGER skip_outcome BEFORE INSERT ON axa_outbox_attempts
+        FOR EACH ROW EXECUTE FUNCTION skip_test_write()",
+    )
+    .await;
+    let mut tx = pool.begin().await.unwrap();
+    assert!(outbox.delivered(&mut tx, &batch).await.is_err());
+    tx.rollback().await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    assert!(outbox.failed(&mut tx, &batch[0], "error").await.is_err());
+    tx.rollback().await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    assert!(outbox.refused(&mut tx, &batch[0], "policy").await.is_err());
+    tx.rollback().await.unwrap();
+    assert_eq!(outcomes(&pool, &event).await, ["claimed"]);
+    sqlx::query("DROP TRIGGER skip_outcome ON axa_outbox_attempts")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(deliver(&outbox, &pool, &batch).await, 1);
+    assert_eq!(deliver(&outbox, &pool, &batch).await, 0);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn an_incomplete_return_reports_a_write_failure() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    add(&pool, "one").await;
+    add(&pool, "two").await;
+    let batch = take(&outbox).await;
+    // The two claims take ids 1 and 2. Skip only the second return.
+    skip_write(
+        &pool,
+        "CREATE TRIGGER skip_return BEFORE INSERT ON axa_outbox_attempts
+        FOR EACH ROW WHEN (NEW.id = 4) EXECUTE FUNCTION skip_test_write()",
+    )
+    .await;
+    let mut tx = pool.begin().await.unwrap();
+    let result = outbox.returned(&mut tx, &batch).await;
+    tx.rollback().await.unwrap();
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(claims(&pool).await, (2, 0));
+    assert_eq!(give_back(&outbox, &pool, &batch).await, 2);
 }
 
 // OBX-30: nothing is swept, and an erasure is a recorded act.
@@ -2829,6 +3579,36 @@ async fn a_loop_of_its_own_marks_a_publish_that_an_erasure_waits_out() {
     outbox.recover(record::nothing).await.unwrap();
     assert_eq!(try_erase(&pool, event.event_id).await, Ok(true));
     assert!(!outbox.publishing(&again[0]).await.unwrap(), "erased");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn the_relay_skips_an_erased_event_in_the_middle_of_its_batch() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    let first = add(&pool, "first").await;
+    let middle = add(&pool, "middle").await;
+    let last = add(&pool, "last").await;
+    let broker = Broker::default();
+    let publisher = broker.clone();
+    let admin = pool.clone();
+    let relay = Relay::start(&outbox, move |event| {
+        let pool = admin.clone();
+        let broker = publisher.clone();
+        async move {
+            if event.event_id == first.event_id {
+                assert_eq!(try_erase(&pool, middle.event_id).await, Ok(true));
+            }
+            broker.take(event);
+            Ok(())
+        }
+    });
+    let stats = drained(&outbox).await;
+    relay.stop().await;
+    assert_eq!(broker.event_ids(), [first.event_id, last.event_id]);
+    assert_eq!(outcomes(&pool, &middle).await, ["claimed", "erased"]);
+    assert_eq!(stats.delivered, 2);
+    assert_eq!(count(&pool, "axa_outbox_leases").await, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3250,6 +4030,75 @@ async fn a_rolled_back_note_is_not_seen() {
 
 #[tokio::test]
 #[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_skipped_inbox_note_is_not_a_duplicate() {
+    let _table = TABLE.lock().await;
+    let pool = admin().await;
+    fresh_inbox(&pool).await;
+    let id = Uuid::new_v4();
+    skip_write(
+        &pool,
+        "CREATE TRIGGER skip_inbox BEFORE INSERT ON axa_inbox
+        FOR EACH ROW EXECUTE FUNCTION skip_test_write()",
+    )
+    .await;
+    let mut tx = pool.begin().await.unwrap();
+    let noted = inbox::seen(&mut tx, id).await;
+    tx.rollback().await.unwrap();
+    assert!(noted.is_err(), "{noted:?}");
+    assert_eq!(count(&pool, "axa_inbox").await, 0);
+    sqlx::query("DROP TRIGGER skip_inbox ON axa_inbox")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    assert!(!inbox::seen(&mut tx, id).await.unwrap());
+    assert!(inbox::seen(&mut tx, id).await.unwrap());
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn concurrent_inbox_notes_follow_the_first_commit_or_rollback() {
+    let _table = TABLE.lock().await;
+    let pool = admin().await;
+    fresh_inbox(&pool).await;
+    for commit in [true, false] {
+        let id = Uuid::new_v4();
+        let mut first = pool.begin().await.unwrap();
+        assert!(!inbox::seen(&mut first, id).await.unwrap());
+        let mut next = pool.begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *next)
+            .await
+            .unwrap();
+        let waiter = tokio::spawn(async move {
+            let duplicate = inbox::seen(&mut next, id).await.unwrap();
+            next.commit().await.unwrap();
+            duplicate
+        });
+        until(
+            "the second consumer never waited for the first",
+            async || {
+                sqlx::query_scalar::<_, bool>("SELECT cardinality(pg_blocking_pids($1)) > 0")
+                    .bind(pid)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+            },
+        )
+        .await;
+        if commit {
+            first.commit().await.unwrap();
+        } else {
+            first.rollback().await.unwrap();
+        }
+        assert_eq!(waiter.await.unwrap(), commit);
+    }
+    assert_eq!(count(&pool, "axa_inbox").await, 2);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
 async fn the_inbox_refuses_every_change() {
     let _table = TABLE.lock().await;
     let pool = admin().await;
@@ -3450,6 +4299,52 @@ async fn what_is_owed_is_found_without_reading_delivered_events() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs AXA_TEST_DB_URL"]
+async fn shutdown_while_waiting_to_mark_a_publish_returns_the_whole_batch() {
+    let _table = TABLE.lock().await;
+    for drop_sender in [false, true] {
+        let (outbox, pool) = fresh(quick()).await;
+        let first = add(&pool, "first").await;
+        let next = add(&pool, "next").await;
+        // Hold the same event lock as an erasure, without changing its row.
+        let mut lock = pool.begin().await.unwrap();
+        let blocker: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid(), pg_advisory_xact_lock(hashtextextended(($1::uuid)::text, 0))",
+        )
+        .bind(first.event_id)
+        .fetch_one(&mut *lock)
+        .await
+        .unwrap();
+        let broker = Broker::default();
+        let Relay { stop, task } = Relay::start(&outbox, taking(&broker));
+        until("the publish never waited for the lock", async || {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        })
+        .await;
+        if drop_sender {
+            drop(stop);
+        } else {
+            stop.send(true).unwrap();
+        }
+        lock.rollback().await.unwrap();
+        tokio::time::timeout(DEADLINE, task).await.unwrap().unwrap();
+        assert_eq!(broker.len(), 0);
+        for event in [&first, &next] {
+            assert_eq!(outcomes(&pool, event).await, ["claimed", "returned"]);
+        }
+        let batch = take(&outbox).await;
+        assert_eq!(batch.len(), 2);
+        assert!(batch.iter().all(|event| event.attempts == 1_i32));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs AXA_TEST_DB_URL"]
 async fn a_publish_in_progress_finishes_and_the_rest_go_back() {
     let _table = TABLE.lock().await;
     let (outbox, pool) = fresh(quick()).await;
@@ -3482,6 +4377,10 @@ async fn a_publish_in_progress_finishes_and_the_rest_go_back() {
 async fn giving_back_or_reporting_for_no_events_touches_nothing() {
     let _table = TABLE.lock().await;
     let (outbox, pool) = fresh(quick()).await;
+    sqlx::query("DROP TABLE axa_outbox_leases, axa_outbox_owed, axa_outbox_attempts")
+        .execute(&pool)
+        .await
+        .unwrap();
     assert_eq!(give_back(&outbox, &pool, &[]).await, 0);
     assert_eq!(outbox.heartbeat(&[]).await.unwrap(), 0);
 }
@@ -3809,7 +4708,7 @@ async fn erase_under_repeatable_read_leaves_the_transaction_usable() {
         .execute(&mut *tx)
         .await
         .unwrap();
-    // Establish snapshot before attempting erase while the relay marks/publishes.
+    // This snapshot already includes the committed publishing mark.
     let before: i64 = sqlx::query_scalar("SELECT count(*) FROM axa_outbox_events")
         .fetch_one(&mut *tx)
         .await
@@ -3827,7 +4726,7 @@ async fn erase_under_repeatable_read_leaves_the_transaction_usable() {
         ),
         "got {err}"
     );
-    // Caller transaction must still be usable after Refused::InFlight / 40001 savepoint rollback.
+    // The caller can commit earlier work after a visible InFlight refusal.
     let after: i32 = sqlx::query_scalar("SELECT 1")
         .fetch_one(&mut *tx)
         .await
@@ -3840,7 +4739,88 @@ async fn erase_under_repeatable_read_leaves_the_transaction_usable() {
     relay.stop().await;
 }
 
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_publish_after_the_erasers_snapshot_requires_a_fresh_transaction() {
+    let _table = TABLE.lock().await;
+    for isolation in [
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+        "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+    ] {
+        let (outbox, pool) = fresh(quick()).await;
+        let event = add(&pool, "publish-after-snapshot").await;
+        let batch = take(&outbox).await;
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(isolation).execute(&mut *tx).await.unwrap();
+        let unmarked: bool = sqlx::query_scalar(
+            "SELECT sending_since IS NULL FROM axa_outbox_owed WHERE event_id = $1",
+        )
+        .bind(event.event_id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert!(unmarked);
+        assert!(outbox.publishing(&batch[0]).await.unwrap());
+        let err = erase(&mut tx, event.event_id, "ops", "concurrent_erase")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, sqlx::Error::Database(db) if db.code().as_deref() == Some("40001")),
+            "{isolation} {err:?}"
+        );
+        tx.rollback().await.unwrap();
+        assert_eq!(outcomes(&pool, &event).await, ["claimed"]);
+        assert!(payload_of(&pool, &event).await.0.is_some());
+        assert_eq!(
+            try_erase(&pool, event.event_id).await,
+            Err(Some(Refused::InFlight))
+        );
+    }
+}
+
 // OBX-43: one event that fails holds up no other.
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn an_unchanged_delay_fails_both_decision_and_recovery() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    let event = add(&pool, "delay").await;
+    keep_previous(
+        &pool,
+        "CREATE TRIGGER keep_delay BEFORE UPDATE OF recheck_at ON axa_outbox_owed
+         FOR EACH ROW WHEN (NEW.recheck_at IS NOT NULL) EXECUTE FUNCTION keep_previous()",
+    )
+    .await;
+    let broken = async |_: &Claimed, _: &mut PgConnection| Err(sqlx::Error::RowNotFound);
+    assert!(outbox.claim(broken, record::nothing).await.is_err());
+    assert_eq!(take(&outbox).await.len(), 1);
+    go_quiet(&pool).await;
+    let broken = async |_: &Attempt, _: &mut PgConnection| Err(sqlx::Error::RowNotFound);
+    assert!(outbox.recover(broken).await.is_err());
+    assert_eq!(outcomes(&pool, &event).await, ["claimed"]);
+    assert_eq!(outbox.recover(record::nothing).await.unwrap(), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_skipped_recovery_delay_fails_the_recovery() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    let event = add(&pool, "wait").await;
+    take(&outbox).await;
+    go_quiet(&pool).await;
+    skip_write(
+        &pool,
+        "CREATE TRIGGER skip_delay BEFORE UPDATE ON axa_outbox_owed
+        FOR EACH ROW WHEN (NEW.recheck_at IS NOT NULL) EXECUTE FUNCTION skip_test_write()",
+    )
+    .await;
+    let broken = async |_: &Attempt, _: &mut PgConnection| Err(sqlx::Error::RowNotFound);
+    assert!(outbox.recover(broken).await.is_err());
+    assert_eq!(outcomes(&pool, &event).await, ["claimed"]);
+    assert_eq!(outbox.recover(record::nothing).await.unwrap(), 1);
+}
 
 #[tokio::test]
 #[ignore = "needs AXA_TEST_DB_URL"]
@@ -3874,6 +4854,97 @@ async fn a_recovery_that_cannot_be_recorded_holds_up_no_other_event() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(outbox.recover(audit).await.unwrap(), 1);
     assert_eq!(outcomes(&pool, &broken).await, ["claimed", "lost"]);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn an_unchanged_publish_mark_does_not_authorize_a_publish() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    let event = add(&pool, "mark").await;
+    let batch = take(&outbox).await;
+    keep_previous(
+        &pool,
+        "CREATE TRIGGER keep_mark BEFORE UPDATE OF sending_since ON axa_outbox_owed
+         FOR EACH ROW WHEN (NEW.sending_since IS NOT NULL) EXECUTE FUNCTION keep_previous()",
+    )
+    .await;
+    let result = outbox.publishing(&batch[0]).await;
+    assert!(
+        matches!(result, Err(sqlx::Error::RowNotFound)),
+        "{result:?}"
+    );
+    let mut tx = pool.begin().await.unwrap();
+    assert!(
+        erase(&mut tx, event.event_id, "ops", "cleanup")
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    assert!(!outbox.publishing(&batch[0]).await.unwrap());
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_skipped_publish_mark_is_a_database_failure() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    add(&pool, "one").await;
+    let batch = take(&outbox).await;
+    skip_write(
+        &pool,
+        "CREATE TRIGGER skip_mark BEFORE UPDATE ON axa_outbox_owed
+        FOR EACH ROW WHEN (NEW.sending_since IS NOT NULL) EXECUTE FUNCTION skip_test_write()",
+    )
+    .await;
+    assert!(outbox.publishing(&batch[0]).await.is_err());
+    assert_eq!(give_back(&outbox, &pool, &batch).await, 1);
+    assert!(!outbox.publishing(&batch[0]).await.unwrap());
+    assert_eq!(take(&outbox).await[0].attempts, 1_i32);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_batch_stays_claimed_when_both_the_publish_mark_and_return_fail() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    let first = add(&pool, "first").await;
+    let behind = add(&pool, "behind").await;
+    // Signal an attempted return even though the transaction rolls back.
+    sqlx::raw_sql(
+        "ALTER TABLE axa_outbox_owed ADD CONSTRAINT no_mark CHECK (sending_since IS NULL);
+         CREATE SEQUENCE tried_return OWNED BY axa_outbox_attempts.id;
+         CREATE OR REPLACE FUNCTION refuse_return() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM nextval('tried_return');
+             RETURN NULL;
+         END $$;
+         CREATE TRIGGER refuse_return BEFORE INSERT ON axa_outbox_attempts
+             FOR EACH ROW WHEN (NEW.outcome = 'returned') EXECUTE FUNCTION refuse_return()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let broker = Broker::default();
+    let relay = Relay::start(&outbox, taking(&broker));
+    until("the relay never tried to give the batch back", async || {
+        sqlx::query_scalar::<_, bool>("SELECT is_called FROM tried_return")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    relay.stop().await;
+    assert_eq!(broker.len(), 0);
+    for event in [&first, &behind] {
+        assert_eq!(outcomes(&pool, event).await, ["claimed"]);
+    }
+    assert_eq!(outbox.stats().await.unwrap().claimed, 2);
+    go_quiet(&pool).await;
+    assert_eq!(outbox.recover(record::nothing).await.unwrap(), 2);
+    for event in [&first, &behind] {
+        assert_eq!(outcomes(&pool, event).await, ["claimed", "lost"]);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4081,7 +5152,7 @@ async fn the_old_time_guards_require_a_migration() {
         ("axa_outbox_owed_guard", "24 hours", "1 day"),
     ] {
         let ddl: String = sqlx::query_scalar("SELECT pg_get_functiondef(to_regprocedure($1))")
-            .bind(format!("{name}()"))
+            .bind(format!("{name}_v2()"))
             .fetch_one(&pool)
             .await
             .unwrap();
@@ -4094,4 +5165,48 @@ async fn the_old_time_guards_require_a_migration() {
         Outbox::connect(&uri(), quick()).await.unwrap();
         Outbox::connect_existing(&uri(), quick()).await.unwrap();
     }
+}
+
+/// Reproduce the unversioned guard functions and trigger bindings used by 0.5.5.
+async fn legacy_setup(pool: &PgPool) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    for sql in SETUP_STATEMENTS {
+        if sql.starts_with("DO $retire$") {
+            continue;
+        }
+        let old = sql
+            .replace("_guard_v2()", "_guard()")
+            .replace("clock_timestamp()", "now()")
+            .replace("24 hours", "1 day");
+        sqlx::query(sqlx::AssertSqlSafe(old))
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn restarting_an_old_relay_cannot_restore_the_old_time_guards() {
+    let _table = TABLE.lock().await;
+    let (_, pool) = fresh(quick()).await;
+    sqlx::query("DROP FUNCTION axa_outbox_owed_guard(), axa_outbox_leases_guard()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    legacy_setup(&pool).await.unwrap();
+    let event = add(&pool, "before upgrade").await;
+    Outbox::connect_existing(&uri(), quick()).await.unwrap_err();
+
+    let running = Outbox::connect(&uri(), quick()).await.unwrap();
+    Outbox::connect(&uri(), quick()).await.unwrap();
+    let error = legacy_setup(&pool).await.unwrap_err();
+    assert_eq!(
+        error.as_database_error().unwrap().code().as_deref(),
+        Some("42P13")
+    );
+    Outbox::connect_existing(&uri(), quick()).await.unwrap();
+    let batch = take(&running).await;
+    assert_eq!(batch.len(), 1);
+    assert_eq!(outcomes(&pool, &event).await, ["claimed"]);
 }

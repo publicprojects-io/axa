@@ -411,3 +411,27 @@ async fn services_booting_together_all_migrate() {
     assert_eq!(applied, 2, "each migration ran once");
     assert!(table_exists(&pool, "notes").await);
 }
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL and resets the test schema"]
+async fn pending_is_read_only_with_and_without_history() {
+    let writer = pool().await;
+    dangerously_recreate(&writer, migrations()).await.unwrap();
+    diesel::sql_query("DROP TABLE __diesel_schema_migrations")
+        .execute(&mut writer.get().await.unwrap())
+        .await
+        .unwrap();
+    let reader = connect(&PoolConfig {
+        read_only: true,
+        ..PoolConfig::new(url_with(None))
+    })
+    .await
+    .unwrap();
+    assert_eq!(pending(&reader, migrations()).await.unwrap().len(), 2);
+    assert!(!table_exists(&reader, "__diesel_schema_migrations").await);
+    dangerously_recreate(&writer, migrations()).await.unwrap();
+    assert_eq!(
+        pending(&reader, migrations()).await.unwrap(),
+        Vec::<String>::new()
+    );
+}

@@ -112,8 +112,9 @@ where
     }
 
     /// How long a run of this worker's job may take before it is stopped and
-    /// counted as failed. `None`, the default, sets no limit: a job has one only
-    /// when its worker says so.
+    /// counted as failed. In `BackgroundAsync` the limit starts after the delay.
+    /// A zero limit allows only work ready on its first poll. Like any Tokio
+    /// timeout it cannot interrupt blocking code. `None` sets no limit.
     #[must_use]
     fn timeout() -> Option<Duration>
     where
@@ -196,15 +197,34 @@ where
         }
         WorkerMode::BackgroundAsync => {
             let worker = W::build(ctx);
-            tokio::spawn(async move {
+            let id = Uuid::new_v4();
+            let job = tokio::spawn(async move {
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
-                if let Err(error) = run::<W, A>(&worker, tenant, args).await {
-                    tracing::error!(%error, "background job failed");
+                let work = run::<W, A>(&worker, tenant, args);
+                match W::timeout() {
+                    None => work.await,
+                    Some(limit) => tokio::time::timeout(limit, work).await.unwrap_or_else(|_| {
+                        Err(Error::Worker(format!(
+                            "timed out after {}s",
+                            limit.as_secs_f64()
+                        )))
+                    }),
                 }
             });
-            Ok(Uuid::new_v4().to_string())
+            tokio::spawn(async move {
+                match job.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::error!(%id, %error, "background job failed"),
+                    // JoinError's display can include the panic payload.
+                    Err(error) if error.is_panic() => {
+                        tracing::error!(%id, "background job panicked");
+                    }
+                    Err(_) => tracing::error!(%id, "background job cancelled"),
+                }
+            });
+            Ok(id.to_string())
         }
     }
 }

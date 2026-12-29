@@ -475,16 +475,17 @@ impl Writer {
     ///
     /// # Errors
     ///
-    /// Fails on a database error, which includes a repeated `event_id`, and with
-    /// [`Refused`] inside `sqlx::Error::Encode` for a payload too large or with a
-    /// denied field. Either way the caller's transaction should not commit.
+    /// Fails on a database error, including a repeated `event_id` or a skipped
+    /// payload insert. Fails with [`Refused`] inside `sqlx::Error::Encode` for a
+    /// payload too large or with a denied field. Roll back the caller's
+    /// transaction on any failure.
     pub async fn write(
         &self,
         transaction: &mut Transaction<'_, Postgres>,
         event: &Event,
     ) -> Result<(), sqlx::Error> {
         let stored = self.prepare(event)?;
-        sqlx::query(WRITE)
+        let inserted = sqlx::query(WRITE)
             .bind(event.event_id.to_string())
             .bind(&event.topic)
             .bind(&event.kind)
@@ -494,6 +495,10 @@ impl Writer {
             .bind(event.tenant.as_deref())
             .execute(&mut **transaction)
             .await?;
+        // A trigger may skip either insert in WRITE without raising an error.
+        if inserted.rows_affected() != 1 {
+            return Err(sqlx::Error::RowNotFound);
+        }
         Ok(())
     }
 
@@ -521,13 +526,18 @@ impl Writer {
             stored.sealed.into(),
             event.tenant.clone().into(),
         ];
-        transaction
+        let inserted = transaction
             .execute_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 WRITE,
                 values,
             ))
             .await?;
+        if inserted.rows_affected() != 1 {
+            return Err(sea_orm::DbErr::Custom(
+                "the outbox payload was not inserted".into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -746,7 +756,7 @@ pub struct Attempt {
 }
 
 impl fmt::Debug for Attempt {
-    /// Leaves out the key, which can name a person.
+    /// Leaves out the key and the reason, which can quote the event.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Attempt")
             .field("id", &self.id)
@@ -754,7 +764,6 @@ impl fmt::Debug for Attempt {
             .field("topic", &self.topic)
             .field("kind", &self.kind)
             .field("outcome", &self.outcome)
-            .field("reason", &self.reason)
             .field("claim", &self.claim)
             .finish_non_exhaustive()
     }
@@ -953,9 +962,21 @@ const RELEASE: &str = "WITH failed AS (
         SELECT event_id FROM axa_outbox_owed
         WHERE event_id = $1 AND state = 'failed'
         FOR UPDATE
+    ), kept AS (
+        INSERT INTO axa_outbox_attempts (event_id, outcome, relay, claim, reason, by)
+        SELECT event_id, 'released', $2, $3, $4, $5 FROM failed RETURNING 1
     )
-    INSERT INTO axa_outbox_attempts (event_id, outcome, relay, claim, reason, by)
-    SELECT event_id, 'released', $2, $3, $4, $5 FROM failed";
+    SELECT EXISTS (SELECT FROM kept) FROM failed";
+
+/// A conditional write returns no row when it does not apply, and a
+/// boolean when it does. Only the latter must have changed a row.
+fn applied(written: Option<bool>) -> Result<bool, sqlx::Error> {
+    match written {
+        None => Ok(false),
+        Some(true) => Ok(true),
+        Some(false) => Err(sqlx::Error::RowNotFound),
+    }
+}
 
 /// Put a `failed` event back to be tried again with its attempts cleared, as an act of
 /// `by`, for `reason`, kept as a `released` attempt in the caller's transaction, so
@@ -966,8 +987,9 @@ const RELEASE: &str = "WITH failed AS (
 ///
 /// # Errors
 ///
-/// Fails on a database error, and with [`Refused::NotACode`] when `by` or `reason` is
-/// empty, longer than [`MAX_REASON_CHARS`], or has a line break.
+/// Fails if the database refuses or skips the release record. An empty `by`
+/// or `reason`, a line break or more than [`MAX_REASON_CHARS`] characters
+/// gives [`Refused::NotACode`].
 pub async fn release(
     transaction: &mut Transaction<'_, Postgres>,
     event_id: Uuid,
@@ -976,16 +998,15 @@ pub async fn release(
 ) -> Result<bool, sqlx::Error> {
     check_code(by, "by")?;
     check_code(reason, "reason")?;
-    let released = sqlx::query(RELEASE)
+    let released = sqlx::query_scalar(RELEASE)
         .bind(event_id)
         .bind(Uuid::nil())
         .bind(Uuid::new_v4())
         .bind(reason)
         .bind(by)
-        .execute(&mut **transaction)
-        .await?
-        .rows_affected();
-    Ok(released > 0)
+        .fetch_optional(&mut **transaction)
+        .await?;
+    applied(released)
 }
 
 /// Blank the payload of `event_id`, as an act of `by`, for `reason`, in the caller's
@@ -993,6 +1014,9 @@ pub async fn release(
 /// the triggers allow only after that attempt, changing nothing else. An erased event
 /// is never published, and is no longer owed. Answers whether there was a payload to
 /// erase.
+///
+/// A savepoint keeps the record and payload change together if either write
+/// fails or the future is dropped between them.
 ///
 /// An event whose publish has started, and has no outcome yet, is not erased, as the
 /// publisher holds its payload. So success means that no relay will start publishing it
@@ -1005,10 +1029,14 @@ pub async fn release(
 ///
 /// Fails on a database error, and with [`Refused::NotACode`] when `by` or `reason` is
 /// empty, longer than [`MAX_REASON_CHARS`], or has a line break. Fails with
-/// [`Refused::InFlight`] while the event is being published, writing nothing and leaving
-/// the transaction usable: commit or roll it back, and try again later. A relay that
-/// died mid-publish leaves its event so until its claim is recovered, as any relay's
-/// next claim or [`Outbox::recover`] does.
+/// [`Refused::InFlight`] if the transaction sees a publish in progress. This
+/// writes nothing and leaves the transaction usable. Try the event again
+/// later. A relay that died mid-publish leaves its event so until its claim
+/// is recovered, as any relay's next claim or [`Outbox::recover`] does.
+///
+/// A publish that starts after a `REPEATABLE READ` or `SERIALIZABLE`
+/// snapshot can cause a serialization failure (`40001`). Roll back and
+/// retry the whole transaction with a fresh snapshot.
 pub async fn erase(
     transaction: &mut Transaction<'_, Postgres>,
     event_id: Uuid,
@@ -1017,40 +1045,19 @@ pub async fn erase(
 ) -> Result<bool, sqlx::Error> {
     check_code(by, "by")?;
     check_code(reason, "reason")?;
-    sqlx::query("SAVEPOINT axa_outbox_erase")
-        .execute(&mut **transaction)
-        .await?;
-    let outcome = erase_inner(transaction, event_id, by, reason).await;
-    match outcome {
+    // A dropped future must not let the caller commit an erased attempt
+    // without the matching change to the payload.
+    let mut point = sqlx::Acquire::begin(&mut **transaction).await?;
+    match erase_inner(&mut point, event_id, by, reason).await {
         Ok(erased) => {
-            sqlx::query("RELEASE SAVEPOINT axa_outbox_erase")
-                .execute(&mut **transaction)
-                .await?;
+            point.commit().await?;
             Ok(erased)
         }
         Err(error) => {
-            let serialization = matches!(
-                &error,
-                sqlx::Error::Database(db) if db.code().as_deref() == Some("40001")
-            );
-            let _ = sqlx::query("ROLLBACK TO SAVEPOINT axa_outbox_erase")
-                .execute(&mut **transaction)
-                .await;
-            let _ = sqlx::query("RELEASE SAVEPOINT axa_outbox_erase")
-                .execute(&mut **transaction)
-                .await;
-            if serialization {
-                let sending = sqlx::query(
-                    "SELECT 1 FROM axa_outbox_owed
-                     WHERE event_id = $1 AND state = 'claimed' AND sending_since IS NOT NULL",
-                )
-                .bind(event_id)
-                .fetch_optional(&mut **transaction)
-                .await?;
-                if sending.is_some() {
-                    return Err(Refused::InFlight.into());
-                }
-            }
+            // A second read under REPEATABLE READ or SERIALIZABLE still sees
+            // the same snapshot. Preserve a serialization failure so the
+            // caller can restart the whole transaction.
+            point.rollback().await?;
             Err(error)
         }
     }
@@ -1089,7 +1096,7 @@ async fn erase_inner(
     if sending.is_some() {
         return Err(Refused::InFlight.into());
     }
-    sqlx::query(
+    let recorded = sqlx::query(
         "INSERT INTO axa_outbox_attempts (event_id, outcome, relay, claim, reason, by)
          VALUES ($1, 'erased', $2, $3, $4, $5)",
     )
@@ -1100,10 +1107,20 @@ async fn erase_inner(
     .bind(by)
     .execute(&mut **transaction)
     .await?;
-    sqlx::query("UPDATE axa_outbox_payloads SET payload = NULL, sealed = NULL WHERE event_id = $1")
-        .bind(event_id)
-        .execute(&mut **transaction)
-        .await?;
+    if recorded.rows_affected() != 1 {
+        return Err(sqlx::Error::RowNotFound);
+    }
+    // A trigger returning OLD counts as an update but retains the payload.
+    let blanked: Option<bool> = sqlx::query_scalar(
+        "UPDATE axa_outbox_payloads SET payload = NULL, sealed = NULL WHERE event_id = $1
+         RETURNING payload IS NULL AND sealed IS NULL",
+    )
+    .bind(event_id)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    if blanked != Some(true) {
+        return Err(sqlx::Error::RowNotFound);
+    }
     Ok(true)
 }
 
@@ -1274,8 +1291,8 @@ mod tests {
             topic: event.topic.clone(),
             kind: event.kind.clone(),
             key: event.key.clone(),
-            outcome: Outcome::Delivered,
-            reason: None,
+            outcome: Outcome::Rejected,
+            reason: Some(format!("quoted {}", event.key)),
             relay: Uuid::new_v4(),
             claim: Uuid::new_v4(),
         };

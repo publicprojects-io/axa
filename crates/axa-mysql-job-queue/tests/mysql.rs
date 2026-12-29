@@ -72,6 +72,16 @@ async fn replica(options: QueueOptions) -> Queue {
         .expect("connect")
 }
 
+/// A caller can supply a pool that counts changed rows instead of matches.
+async fn changed_rows_replica(options: QueueOptions) -> Queue {
+    let connection = uri()
+        .parse::<sqlx::mysql::MySqlConnectOptions>()
+        .unwrap()
+        .found_rows(false);
+    let pool = MySqlPool::connect_with(connection).await.unwrap();
+    Queue::from_pool(pool, options).unwrap()
+}
+
 fn start(queue: Queue) -> (Arc<Queue>, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
     let queue = Arc::new(queue);
     let (stop, stopped) = watch::channel(false);
@@ -79,14 +89,28 @@ fn start(queue: Queue) -> (Arc<Queue>, watch::Sender<bool>, tokio::task::JoinHan
     (queue, stop, run)
 }
 
-async fn until(mut done: impl AsyncFnMut() -> bool) {
+async fn until(done: impl AsyncFnMut() -> bool) {
+    assert!(wait_until(done).await, "gave up waiting");
+}
+
+async fn wait_until(mut done: impl AsyncFnMut() -> bool) -> bool {
     for _ in 0_i32..400_i32 {
         if done().await {
-            return;
+            return true;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("gave up waiting");
+    false
+}
+
+// A broken result write can otherwise keep retrying forever.
+async fn assert_one_run(queue: &Queue) {
+    assert!(
+        tokio::time::timeout(Duration::from_secs(8), queue.run_one())
+            .await
+            .expect("run did not finish")
+            .unwrap()
+    );
 }
 
 async fn state(queue: &Queue, id: Uuid) -> JobState {
@@ -306,33 +330,62 @@ async fn two_processes_run_each_job_once() {
 #[tokio::test]
 #[ignore = "needs AXA_TEST_MYSQL_URL"]
 async fn jobs_in_flight_finish_at_shutdown_and_dropping_the_run_stops_them() {
+    // The database shows "running" before the loop makes its final
+    // shutdown check (WRK-49). Wait for the handler itself to start.
+    fn pause_handler(
+        queue: &mut Queue,
+    ) -> tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<()>> {
+        let (started, receiver) = tokio::sync::mpsc::channel(1);
+        queue.handle("Slow", move |_| {
+            let started = started.clone();
+            async move {
+                let (release, wait) = tokio::sync::oneshot::channel();
+                started.send(release).await.unwrap();
+                wait.await.unwrap();
+                Ok::<(), String>(())
+            }
+        });
+        receiver
+    }
+
+    let deadline = Duration::from_secs(10);
     let mut queue = fresh(quick()).await;
-    let gauge = Gauge::default();
-    queue.handle("Slow", gauge.handler(300));
+    let mut started = pause_handler(&mut queue);
     let finished = queue
         .enqueue("Slow", serde_json::Value::Null)
         .await
         .unwrap();
     let (queue, stop, run) = start(queue);
-    until(async || state(&queue, finished).await == JobState::Running).await;
+    let release = tokio::time::timeout(deadline, started.recv())
+        .await
+        .unwrap()
+        .unwrap();
     stop.send(true).unwrap();
+    release.send(()).unwrap();
     run.await.unwrap();
     assert_eq!(state(&queue, finished).await, JobState::Completed);
 
     // A caller with a time limit drops the run at it, and the job stops too.
     let mut queue = fresh(quick()).await;
-    let stopped = Gauge::default();
-    queue.handle("Slow", stopped.handler(1_000));
+    let mut started = pause_handler(&mut queue);
     let cut_off = queue
         .enqueue("Slow", serde_json::Value::Null)
         .await
         .unwrap();
     let (queue, _stop, run) = start(queue);
-    until(async || state(&queue, cut_off).await == JobState::Running).await;
+    let mut release = tokio::time::timeout(deadline, started.recv())
+        .await
+        .unwrap()
+        .unwrap();
     run.abort();
     let _ = run.await;
-    tokio::time::sleep(Duration::from_millis(1_200)).await;
-    assert_eq!(stopped.done(), 0, "the job was stopped with its loop");
+    tokio::time::timeout(deadline, release.closed())
+        .await
+        .unwrap();
+    assert!(
+        release.send(()).is_err(),
+        "the job was stopped with its loop"
+    );
     // Left for stale recovery, as a crash would be.
     assert_eq!(state(&queue, cut_off).await, JobState::Running);
     // Which hands it to a person, as it did not say it was safe to repeat. The same
@@ -684,6 +737,54 @@ async fn a_failed_job_retried_gets_one_more_try_and_a_lost_run_cannot_overwrite_
     assert!(queue.run_one().await.unwrap());
     let info = queue.job(id).await.unwrap().unwrap();
     assert_eq!((info.state, info.attempts), (JobState::Completed, 2_i32));
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn a_failed_batch_leaves_the_callers_other_changes_intact() {
+    let queue = fresh(quick()).await;
+    let job = |name| NewJob::new(name, serde_json::Value::Null);
+    sqlx::query("CREATE UNIQUE INDEX refuse_duplicate_name ON axa_queue (name)")
+        .execute(queue.pool())
+        .await
+        .unwrap();
+
+    let invalid = [job("Before"), job("Bad").tenant("Bad Tenant")];
+    // Validate every member before inserting even on a bare connection.
+    let mut connection = queue.pool().acquire().await.unwrap();
+    assert!(matches!(
+        enqueue_all_on(&mut connection, &invalid).await,
+        Err(Error::NotATenant)
+    ));
+    drop(connection);
+    assert_eq!(
+        count(queue.pool(), "SELECT count(*) FROM axa_queue").await,
+        0
+    );
+
+    let mut tx = queue.pool().begin().await.unwrap();
+    let kept = enqueue_all_on(&mut tx, &[job("Kept")]).await.unwrap();
+    assert!(matches!(
+        enqueue_all_on(&mut tx, &invalid).await,
+        Err(Error::NotATenant)
+    ));
+    let refused = [job("Duplicate"), job("Duplicate")];
+    assert!(matches!(
+        enqueue_all_on(&mut tx, &refused).await,
+        Err(Error::Database(_))
+    ));
+    tx.commit().await.unwrap();
+
+    assert_eq!(
+        count(queue.pool(), "SELECT count(*) FROM axa_queue").await,
+        1
+    );
+    assert_eq!(state(&queue, kept[0]).await, JobState::Queued);
+    assert!(queue.enqueue_all(&refused).await.is_err());
+    assert_eq!(
+        count(queue.pool(), "SELECT count(*) FROM axa_queue").await,
+        1
+    );
 }
 
 #[tokio::test]
@@ -1041,6 +1142,64 @@ async fn a_scheduled_job_is_an_ordinary_job_and_shutdown_stops_the_ticks() {
 
 #[tokio::test]
 #[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn a_refused_heartbeat_is_retried_while_the_same_handler_runs() {
+    let mut queue = fresh(QueueOptions {
+        heartbeat_interval: Duration::from_millis(250),
+        ..quick()
+    })
+    .await;
+    // InnoDB never reuses the id of the rolled-back first beat.
+    sqlx::raw_sql(
+        "CREATE TABLE beats (n INT AUTO_INCREMENT PRIMARY KEY) ENGINE=InnoDB;
+         CREATE TRIGGER refuse_first_beat BEFORE UPDATE ON axa_queue FOR EACH ROW
+         BEGIN
+             IF OLD.status = 'running' AND NEW.status = 'running' THEN
+                 INSERT INTO beats VALUES (NULL);
+                 IF LAST_INSERT_ID() = 1 THEN
+                     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'try later';
+                 END IF;
+             END IF;
+         END",
+    )
+    .execute(queue.pool())
+    .await
+    .unwrap();
+    let pool = queue.pool().clone();
+    queue.handle("Beat", move |_| {
+        let pool = pool.clone();
+        async move {
+            loop {
+                let renewed = sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM axa_queue
+                     WHERE status = 'running' AND updated_at > started_at
+                       AND EXISTS (SELECT 1 FROM beats WHERE n >= 2)",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if renewed == 1 {
+                    return Ok::<(), String>(());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    });
+    let id = queue
+        .enqueue("Beat", serde_json::Value::Null)
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(12), queue.run_one()).await;
+    sqlx::raw_sql("DROP TRIGGER refuse_first_beat; DROP TABLE beats")
+        .execute(queue.pool())
+        .await
+        .unwrap();
+    assert!(result.unwrap().unwrap());
+    let job = queue.job(id).await.unwrap().unwrap();
+    assert_eq!((job.state, job.attempts), (JobState::Completed, 1_i32));
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
 async fn a_heartbeat_that_hangs_stops_the_job_before_another_worker_may_take_it() {
     let mut queue = fresh(QueueOptions {
         heartbeat_interval: Duration::from_millis(30),
@@ -1160,27 +1319,41 @@ async fn a_run_that_loses_its_claim_is_stopped_and_waits_for_review() {
 #[tokio::test]
 #[ignore = "needs AXA_TEST_MYSQL_URL"]
 async fn a_run_that_finishes_after_losing_its_claim_waits_for_review() {
-    let mut queue = fresh(quick()).await;
-    queue.handle("Quick", |_| async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        Ok::<(), String>(())
-    });
-    let id = queue
-        .enqueue("Quick", serde_json::Value::Null)
-        .await
-        .unwrap();
-    let queue = Arc::new(queue);
-    let run = {
-        let queue = queue.clone();
-        tokio::spawn(async move { queue.run_one().await.unwrap() })
-    };
-    until(async || state(&queue, id).await == JobState::Running).await;
-    sqlx::query("UPDATE axa_queue SET attempts = attempts + 1")
-        .execute(queue.pool())
-        .await
-        .unwrap();
-    run.await.unwrap();
-    assert_eq!(state(&queue, id).await, JobState::NeedsReview);
+    for retry in [false, true] {
+        let mut queue = fresh(QueueOptions {
+            max_attempts: 2,
+            ..quick()
+        })
+        .await;
+        let pool = queue.pool().clone();
+        queue.handle("Quick", move |_| {
+            let pool = pool.clone();
+            async move {
+                // Lose the claim inside the handler, before the first result write.
+                // A job already queued looks like our retry, but we have not yet
+                // made a write whose outcome could be uncertain (WRK-47).
+                if retry {
+                    sqlx::query("UPDATE axa_queue SET status = 'queued', started_at = NULL")
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                    Err("try again")
+                } else {
+                    sqlx::query("UPDATE axa_queue SET attempts = attempts + 1")
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                    Ok(())
+                }
+            }
+        });
+        let id = queue
+            .enqueue("Quick", serde_json::Value::Null)
+            .await
+            .unwrap();
+        assert_one_run(&queue).await;
+        assert_eq!(state(&queue, id).await, JobState::NeedsReview);
+    }
 }
 
 #[tokio::test]
@@ -1377,6 +1550,66 @@ async fn each_act_is_kept_with_who_and_why_and_a_refused_one_is_not() {
         assert!(act.reason.starts_with("test_"));
     }
     assert!(queue.acts(Uuid::new_v4()).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn a_refused_act_rolls_back_only_its_job_change() {
+    let mut queue = fresh(quick()).await;
+    let failed = failed_job(&mut queue).await;
+    let review = queue
+        .enqueue("Review", serde_json::Value::Null)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE axa_queue SET status = 'needs_review' WHERE id = ?")
+        .bind(review)
+        .execute(queue.pool())
+        .await
+        .unwrap();
+    let queued = queue
+        .enqueue("Later", serde_json::Value::Null)
+        .await
+        .unwrap();
+    let first = queue
+        .enqueue("First", serde_json::Value::Null)
+        .await
+        .unwrap();
+
+    // A duplicate here is an audit write failure, unrelated to an active job key.
+    sqlx::query("CREATE UNIQUE INDEX refuse_reason ON axa_job_acts (reason)")
+        .execute(queue.pool())
+        .await
+        .unwrap();
+    let mut tx = queue.pool().begin().await.unwrap();
+    assert!(
+        axa_mysql_job_queue::cancel(&mut tx, first, "ops", "duplicate")
+            .await
+            .unwrap()
+    );
+    for id in [failed, review, queued] {
+        let result = if id == queued {
+            axa_mysql_job_queue::cancel(&mut tx, id, "ops", "duplicate").await
+        } else {
+            axa_mysql_job_queue::retry(&mut tx, id, "ops", "duplicate").await
+        };
+        assert!(
+            matches!(&result, Err(Error::Database(sqlx::Error::Database(error)))
+            if error.is_unique_violation()),
+            "{result:?}"
+        );
+    }
+    // Preserve the earlier successful cancellation even when the caller handles the errors.
+    tx.commit().await.unwrap();
+    assert_eq!(state(&queue, first).await, JobState::Cancelled);
+    assert_eq!(queue.acts(first).await.unwrap().len(), 1);
+    for (id, before) in [
+        (queued, JobState::Queued),
+        (failed, JobState::Failed),
+        (review, JobState::NeedsReview),
+    ] {
+        assert_eq!(state(&queue, id).await, before);
+        assert!(queue.acts(id).await.unwrap().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -1908,6 +2141,51 @@ async fn a_key_holds_against_a_job_in_a_transaction_not_yet_committed() {
             1
         );
     }
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn a_retry_reports_a_conflict_unrelated_to_its_key() {
+    let queue = fresh(quick()).await;
+    let job = |key| NewJob::new("Sync", serde_json::Value::Null).unique(key);
+    let failed = queue.enqueue_job(&job("first")).await.unwrap();
+    set_status(&queue, failed, "failed").await;
+    let queued = queue.enqueue_job(&job("other")).await.unwrap();
+
+    // The key is free. A separate constraint refuses the change of status.
+    sqlx::query("CREATE UNIQUE INDEX one_per_status ON axa_queue (status)")
+        .execute(queue.pool())
+        .await
+        .unwrap();
+    let mut tx = queue.pool().begin().await.unwrap();
+    let result = axa_mysql_job_queue::retry(&mut tx, failed, "ops", "again").await;
+    assert!(
+        matches!(&result, Err(Error::Database(sqlx::Error::Database(error)))
+            if error.is_unique_violation()),
+        "{result:?}"
+    );
+    assert!(
+        axa_mysql_job_queue::cancel(&mut tx, queued, "ops", "stop")
+            .await
+            .unwrap()
+    );
+    // A second cancellation hits the same constraint. After rollback the
+    // active job occupying its key is the job itself, never a rival retry.
+    let next = axa_mysql_job_queue::enqueue_on(&mut tx, &job("other"))
+        .await
+        .unwrap();
+    let result = axa_mysql_job_queue::cancel(&mut tx, next, "ops", "stop").await;
+    assert!(
+        matches!(&result, Err(Error::Database(sqlx::Error::Database(error)))
+            if error.is_unique_violation()),
+        "{result:?}"
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(state(&queue, queued).await, JobState::Cancelled);
+    assert_eq!(state(&queue, next).await, JobState::Queued);
+    assert!(queue.acts(next).await.unwrap().is_empty());
+    assert_eq!(state(&queue, failed).await, JobState::Failed);
+    assert!(queue.acts(failed).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -2764,6 +3042,138 @@ async fn an_upgraded_installation_compares_keys_byte_for_byte_after_its_migratio
     admin.close().await;
 }
 
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn an_ignored_result_is_retried_without_running_the_handler_again() {
+    for expected in [
+        JobState::Completed,
+        JobState::Failed,
+        JobState::Queued,
+        JobState::NeedsReview,
+    ] {
+        let mut queue = fresh(QueueOptions {
+            max_attempts: if expected == JobState::Queued { 2 } else { 1 },
+            heartbeat_interval: Duration::from_millis(100),
+            ..quick()
+        })
+        .await;
+        if expected == JobState::Failed {
+            queue = changed_rows_replica(queue.options().clone()).await;
+        }
+        sqlx::query("CREATE TABLE skipped_results (one INT)")
+            .execute(queue.pool())
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "CREATE TRIGGER skip_result BEFORE UPDATE ON axa_queue FOR EACH ROW
+                 BEGIN
+                   IF NEW.status IN ('completed', 'failed', 'queued', 'needs_review') THEN
+                     INSERT INTO skipped_results VALUES (1);
+                     SET NEW.status = OLD.status, NEW.error = OLD.error,
+                         NEW.started_at = OLD.started_at, NEW.updated_at = OLD.updated_at,
+                         NEW.run_at = OLD.run_at;
+                   END IF;
+                 END",
+        )
+        .execute(queue.pool())
+        .await
+        .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let pool = queue.pool().clone();
+        queue.handle("Once", move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            let pool = pool.clone();
+            async move {
+                if matches!(expected, JobState::Failed | JobState::Queued) {
+                    return Err("failed once");
+                }
+                if expected == JobState::NeedsReview {
+                    // Complete after the claim has been taken.
+                    sqlx::query("UPDATE axa_queue SET attempts = attempts + 1")
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                }
+                Ok(())
+            }
+        });
+        let id = queue
+            .enqueue("Once", serde_json::Value::Null)
+            .await
+            .unwrap();
+        let queue = Arc::new(queue);
+        let worker = queue.clone();
+        let run = tokio::spawn(async move { worker.run_one().await });
+        let skipped = wait_until(async || {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM skipped_results")
+                .fetch_one(queue.pool())
+                .await
+                .unwrap()
+                > 0
+        })
+        .await;
+        sqlx::raw_sql("DROP TRIGGER skip_result")
+            .execute(queue.pool())
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE skipped_results")
+            .execute(queue.pool())
+            .await
+            .unwrap();
+        assert!(skipped, "the database never saw the {expected:?} write");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(8), run)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+        );
+        assert_eq!(state(&queue, id).await, expected);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn a_claim_that_did_not_start_never_runs_the_handler() {
+    let mut queue = fresh(quick()).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    queue.handle("Once", move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        async { Ok::<(), String>(()) }
+    });
+    let id = queue
+        .enqueue("Once", serde_json::Value::Null)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE TRIGGER skip_claim BEFORE UPDATE ON axa_queue FOR EACH ROW
+         BEGIN
+             IF NEW.status = 'running' THEN
+                 SET NEW.status = OLD.status, NEW.attempts = OLD.attempts,
+                     NEW.started_at = OLD.started_at;
+             END IF;
+         END",
+    )
+    .execute(queue.pool())
+    .await
+    .unwrap();
+    let result = queue.run_one().await;
+    sqlx::raw_sql("DROP TRIGGER skip_claim")
+        .execute(queue.pool())
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(state(&queue, id).await, JobState::Queued);
+    assert_one_run(&queue).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let job = queue.job(id).await.unwrap().unwrap();
+    assert_eq!((job.state, job.attempts), (JobState::Completed, 1_i32));
+}
+
 // WRK-47: what a run came to is not lost to a database error that passes.
 
 #[tokio::test]
@@ -2871,6 +3281,85 @@ async fn a_job_error_with_a_nul_in_it_is_kept() {
     let job = queue.job(id).await.unwrap().unwrap();
     assert_eq!(job.state, JobState::Failed);
     assert_eq!(job.error.as_deref(), Some("a\u{FFFD}b"));
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn a_skipped_schedule_update_rolls_back_only_its_job() {
+    let mut queue = fresh(quick()).await;
+    cron(&mut queue, "annual", "0 0 1 1 *");
+    cron(&mut queue, "final", "0 0 0 1 1 * 2020");
+    assert_eq!(queue.tick_schedules().await.unwrap(), 0);
+    // Model the final occurrence that fell due while no worker was up.
+    sqlx::query("UPDATE axa_schedule SET ended_at = NULL WHERE name = 'final'")
+        .execute(queue.pool())
+        .await
+        .unwrap();
+    for name in ["annual", "final"] {
+        set_due(queue.pool(), name, 60).await;
+    }
+    every(&mut queue, "hourly", Duration::from_hours(1));
+    every(&mut queue, "good", Duration::from_hours(1));
+    sqlx::raw_sql(
+        "CREATE TRIGGER skip_advance BEFORE UPDATE ON axa_schedule FOR EACH ROW
+         BEGIN
+             IF OLD.name <> 'good' AND NEW.last_job IS NOT NULL THEN
+                 SET NEW.due_at = OLD.due_at, NEW.ended_at = OLD.ended_at,
+                     NEW.last_job = OLD.last_job;
+             END IF;
+         END",
+    )
+    .execute(queue.pool())
+    .await
+    .unwrap();
+    let result = queue.tick_schedules().await;
+    sqlx::raw_sql("DROP TRIGGER skip_advance")
+        .execute(queue.pool())
+        .await
+        .unwrap();
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(jobs_named(queue.pool(), "Tick").await, 1);
+    let rows = queue.schedules().await.unwrap();
+    assert_eq!(rows.len(), 4);
+    for row in rows {
+        assert_eq!(row.last_job.is_some(), row.name == "good", "{}", row.name);
+        assert!(row.ended_at.is_none());
+    }
+    assert_eq!(queue.tick_schedules().await.unwrap(), 3);
+    assert_eq!(queue.tick_schedules().await.unwrap(), 0);
+    assert_eq!(jobs_named(queue.pool(), "Tick").await, 4);
+    for row in queue.schedules().await.unwrap() {
+        assert!(row.last_job.is_some());
+        assert_eq!(row.ended_at.is_some(), row.name == "final");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn a_skipped_first_sync_keeps_the_right_to_replace() {
+    let mut queue = fresh(quick()).await;
+    every(&mut queue, "change", Duration::from_hours(1));
+    assert_eq!(queue.tick_schedules().await.unwrap(), 1);
+    let mut replacement = changed_rows_replica(quick()).await;
+    let interval = Duration::from_hours(2);
+    every(&mut replacement, "change", interval);
+    sqlx::raw_sql(
+        "CREATE TRIGGER skip_sync BEFORE UPDATE ON axa_schedule FOR EACH ROW
+             SET NEW.interval_ms = OLD.interval_ms, NEW.seen_at = OLD.seen_at",
+    )
+    .execute(queue.pool())
+    .await
+    .unwrap();
+    let result = replacement.tick_schedules().await;
+    sqlx::raw_sql("DROP TRIGGER skip_sync")
+        .execute(queue.pool())
+        .await
+        .unwrap();
+    assert!(result.is_err(), "{result:?}");
+    // No wait for the throttle or for the previous definition to go stale.
+    assert_eq!(replacement.tick_schedules().await.unwrap(), 0);
+    assert_eq!(queue.schedules().await.unwrap()[0].interval, Some(interval));
+    assert_eq!(jobs_named(queue.pool(), "Tick").await, 1);
 }
 
 // WRK-48: a schedule that fails holds up no other.
@@ -3189,6 +3678,44 @@ async fn a_retry_that_loses_its_key_to_a_job_being_queued_leaves_the_transaction
         7,
         "the caller's own change was lost"
     );
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn a_surviving_ticker_recovers_a_stale_replacement() {
+    let mut survivor = fresh(QueueOptions {
+        heartbeat_interval: Duration::from_millis(20),
+        ..quick()
+    })
+    .await;
+    let interval = Duration::from_secs(300);
+    every(&mut survivor, "change", interval);
+    survivor.tick_schedules().await.unwrap();
+    sqlx::query("UPDATE axa_queue SET status = 'completed'")
+        .execute(survivor.pool())
+        .await
+        .unwrap();
+
+    let mut canary = replica(quick()).await;
+    every(&mut canary, "change", Duration::from_hours(1));
+    canary.tick_schedules().await.unwrap();
+    drop(canary);
+    set_due(survivor.pool(), "change", 1).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(survivor.tick_schedules().await.unwrap(), 0);
+
+    // Only the database clock decides when the other definition is stale.
+    sqlx::query("UPDATE axa_schedule SET seen_at = UTC_TIMESTAMP(6) - INTERVAL 2 HOUR")
+        .execute(survivor.pool())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(survivor.tick_schedules().await.unwrap(), 1);
+    assert_eq!(
+        survivor.schedules().await.unwrap()[0].interval,
+        Some(interval)
+    );
+    assert_eq!(survivor.tick_schedules().await.unwrap(), 0);
 }
 
 #[tokio::test]

@@ -774,6 +774,7 @@ mod replicas {
     struct Rows {
         held: Arc<Mutex<HashMap<String, String>>>,
         loads_to_fail: Arc<AtomicUsize>,
+        checks_to_fail: Arc<AtomicUsize>,
         loads_to_hang: Arc<AtomicUsize>,
         deletes_to_fail: Arc<AtomicUsize>,
     }
@@ -851,6 +852,9 @@ mod replicas {
         async fn exists(&self, id: &str, table: &str) -> Result<bool, DatabaseError> {
             assert_eq!(table, "crm_sessions");
             answering().await;
+            if take_one(&self.checks_to_fail) {
+                return Err(down());
+            }
             Ok(self.all().contains_key(id))
         }
         async fn delete_by_expiry(&self, _: &str) -> Result<Vec<String>, DatabaseError> {
@@ -926,7 +930,10 @@ mod replicas {
                 get(move |session: Session<T>| async move {
                     gate.begun.notify_one();
                     gate.go.notified().await;
-                    session.get::<String>("name").unwrap_or(String::new())
+                    (
+                        [(header::SET_COOKIE, "theme=blue")],
+                        session.get::<String>("name").unwrap_or_else(String::new),
+                    )
                 }),
             )
             .layer(layer(store(client, options).await.unwrap(), options))
@@ -946,6 +953,65 @@ mod replicas {
         let slow = tokio::spawn(async move { browser.send(&app, "/slow").await });
         gate.begun.notified().await;
         slow
+    }
+
+    async fn sign_in_during_request(app: &Router, login: &Router, gate: &Gate) {
+        let mut browser = Browser::new();
+        browser.get(app, "/raw").await;
+        assert_eq!(browser.get(app, "/read").await, "raw");
+        let mut old = browser.clone();
+        let slow = start_slow(app, &browser, gate).await;
+        browser.get(login, "/put").await;
+        gate.go.notify_one();
+        let response = slow.await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookies: Vec<_> = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .collect();
+        assert_eq!(cookies, ["theme=blue"]);
+        assert_eq!(browser.get(app, "/read").await, "ada");
+        // A request already sent by the browser can reach a replica after
+        // sign-in has completed, still carrying the previous cookie.
+        let late = old.send(app, "/read").await;
+        assert!(!late.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(old.get(app, "/read").await, "");
+        // The old cookie must not prevent an explicit new sign-in either.
+        old.get(login, "/put").await;
+        assert_eq!(old.get(app, "/read").await, "ada");
+    }
+
+    #[tokio::test]
+    async fn a_request_running_at_sign_in_leaves_the_new_cookie_alone() {
+        let gate = Gate::default();
+        let options = options().cookie_name("crm");
+        let memory = replica(None::<SessionNullPool>, &options, &gate).await;
+        sign_in_during_request(&memory, &memory, &gate).await;
+
+        let rows = Rows::default();
+        let first = replica(Some(rows.clone()), &options, &gate).await;
+        let second = replica(Some(rows), &options, &gate).await;
+        sign_in_during_request(&first, &first, &gate).await;
+        sign_in_during_request(&first, &second, &gate).await;
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    #[ignore = "needs AXA_TEST_DB_URL"]
+    async fn sign_in_replaces_the_cookie_across_postgres_replicas() {
+        let url = std::env::var("AXA_TEST_DB_URL").expect("AXA_TEST_DB_URL");
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let gate = Gate::default();
+        let options = production().table_name("axa_test_sign_in");
+        let client = axa_web_session::SessionPgPool::from(pool.clone());
+        let first = replica(Some(client.clone()), &options, &gate).await;
+        let second = replica(Some(client), &options, &gate).await;
+        sign_in_during_request(&first, &second, &gate).await;
+        sqlx::query("DROP TABLE axa_test_sign_in")
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1240,6 +1306,31 @@ mod replicas {
         assert_eq!(response.headers()[header::RETRY_AFTER], "1");
         assert!(response.headers().get(header::SET_COOKIE).is_none());
         assert_eq!(rows.all(), before);
+        assert_eq!(browser.get(&app, "/read").await, "ada");
+    }
+
+    #[tokio::test]
+    async fn a_failed_session_check_neither_writes_nor_clears_cookies() {
+        let (rows, gate) = (Rows::default(), Gate::default());
+        let app = replica(Some(rows.clone()), &options(), &gate).await;
+        let mut browser = Browser::new();
+        browser.get(&app, "/put").await;
+        let before = rows.all();
+
+        // First fail while settling an update, then while joining another request.
+        let failed_update = async || {
+            rows.checks_to_fail.store(1, Ordering::SeqCst);
+            let response = browser.send(&app, "/rename").await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+            assert_eq!(rows.all(), before);
+        };
+        failed_update().await;
+        let running = start_slow(&app, &browser, &gate).await;
+        failed_update().await;
+        gate.go.notify_one();
+        assert_eq!(running.await.unwrap().status(), StatusCode::OK);
         assert_eq!(browser.get(&app, "/read").await, "ada");
     }
 

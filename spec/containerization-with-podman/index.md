@@ -96,7 +96,10 @@ available locally and in continuous integration (CI).
 
 - `bin/check-scripts` parses each shell script separately. `bin/container-update-digests --check`
   needs at least one reference and fails on a missing inventory, lookup error,
-  malformed response or changed digest.
+  malformed response or changed digest. Check each active Compose image and
+  each external `FROM` image, resolving the builder argument. A valid pin cannot
+  hide an unpinned image or an incomplete or overlong digest. The test is
+  `test_a_valid_pin_cannot_hide_a_missing_or_malformed_one`.
 - Build and cache use `bin/container-prepare`. Local Axa builds must select the
   checkout as a path dependency. Offline builds require the vendor lock to
   match the build lock. A standalone export ships a registry lock and must

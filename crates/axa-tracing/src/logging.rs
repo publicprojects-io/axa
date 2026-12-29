@@ -38,6 +38,7 @@ impl<T> fmt::Debug for Redacted<T> {
 struct Timing {
     created: Instant,
     entered: Option<Instant>,
+    depth: Option<usize>,
     busy: Option<Duration>,
 }
 
@@ -68,11 +69,17 @@ where
 {
     fn on_new_span(&self, _attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
         if let Some(span) = ctx.span(id) {
-            span.extensions_mut().insert(Timing {
-                created: Instant::now(),
-                entered: None,
-                busy: Some(Duration::ZERO),
-            });
+            // Layers observing the same span share its clock. Each applies its
+            // own threshold on close, and each on_enter has a matching on_exit.
+            let mut extensions = span.extensions_mut();
+            if extensions.get_mut::<Timing>().is_none() {
+                extensions.insert(Timing {
+                    created: Instant::now(),
+                    entered: None,
+                    depth: Some(0),
+                    busy: Some(Duration::ZERO),
+                });
+            }
         }
     }
 
@@ -82,14 +89,21 @@ where
         {
             // A span entered twice at once counts from its first entry.
             timing.entered.get_or_insert_with(Instant::now);
+            timing.depth = timing.depth.and_then(|depth| depth.checked_add(1));
         }
     }
 
     fn on_exit(&self, id: &span::Id, ctx: Context<'_, S>) {
         if let Some(span) = ctx.span(id)
             && let Some(timing) = span.extensions_mut().get_mut::<Timing>()
-            && let Some(entered) = timing.entered.take()
         {
+            timing.depth = timing.depth.and_then(|depth| depth.checked_sub(1));
+            if timing.depth != Some(0) {
+                return;
+            }
+            let Some(entered) = timing.entered.take() else {
+                return;
+            };
             // A busy time that does not fit is unknown, and is reported as such.
             timing.busy = timing
                 .busy
@@ -103,7 +117,7 @@ where
         };
         let report = span.extensions().get::<Timing>().and_then(|timing| {
             let total = timing.created.elapsed();
-            (total >= self.threshold).then_some((total, timing.busy))
+            (total >= self.threshold).then_some((total, timing.depth.and(timing.busy)))
         });
         if let Some((total, busy)) = report {
             tracing::warn!(
@@ -175,6 +189,37 @@ mod tests {
     }
 
     #[test]
+    fn slow_span_layers_apply_their_own_thresholds() {
+        for (second, reports) in [(Duration::from_hours(1), 1), (Duration::ZERO, 2)] {
+            let lines = Lines::default();
+            let subscriber = tracing_subscriber::registry()
+                .with(SlowSpans::new(Duration::ZERO))
+                .with(SlowSpans::new(second))
+                .with(lines.layer());
+            tracing::subscriber::with_default(subscriber, || {
+                let span = tracing::info_span!("nested");
+                let _outer = span.enter();
+                drop(span.enter());
+                sleep(Duration::from_millis(10));
+            });
+            let text = lines.text();
+            assert_eq!(text.matches("slow_span").count(), reports, "{text}");
+            for line in text.lines().filter(|line| line.contains("slow_span")) {
+                assert!(number(line, "busy_ms") >= 10, "{line}");
+            }
+        }
+    }
+
+    fn number(text: &str, name: &str) -> u64 {
+        let at = text.find(name).expect("field is logged") + name.len() + 1;
+        let digits: String = text[at..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse().unwrap()
+    }
+
+    #[test]
     fn busy_and_idle_time_are_told_apart() {
         let text = logged(Duration::from_millis(30), || {
             let span = tracing::info_span!("load");
@@ -184,14 +229,7 @@ mod tests {
             }
             sleep(Duration::from_millis(40));
         });
-        let number = |name: &str| -> u64 {
-            let at = text.find(name).expect("field is logged") + name.len() + 1;
-            let digits: String = text[at..]
-                .chars()
-                .take_while(char::is_ascii_digit)
-                .collect();
-            digits.parse().unwrap()
-        };
+        let number = |name| number(&text, name);
         assert!(number("idle_ms") >= 30, "{text}");
         assert!(
             number("busy_ms") >= 5,

@@ -324,6 +324,43 @@ mod shared {
     }
 
     #[tokio::test]
+    async fn pending_is_read_only_with_and_without_history() {
+        let reader = super::connect(&super::PoolConfig {
+            max_connections: 1,
+            ..super::PoolConfig::new(super::url("read_only"))
+        })
+        .await
+        .unwrap();
+        reader
+            .execute_unprepared("PRAGMA query_only = ON")
+            .await
+            .unwrap();
+        assert_eq!(
+            pending::<Migrator>(&reader).await.unwrap(),
+            ["m0001_people", "m0002_notes"]
+        );
+        assert!(
+            !SchemaManager::new(&reader)
+                .has_table("seaql_migrations")
+                .await
+                .unwrap()
+        );
+        reader
+            .execute_unprepared("PRAGMA query_only = OFF")
+            .await
+            .unwrap();
+        migrate::<Migrator>(&reader).await.unwrap();
+        reader
+            .execute_unprepared("PRAGMA query_only = ON")
+            .await
+            .unwrap();
+        assert_eq!(
+            pending::<Migrator>(&reader).await.unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[tokio::test]
     async fn migrations_apply_revert_and_list_what_is_pending() {
         let db = database("migrations").await;
         ping(&db).await.unwrap();

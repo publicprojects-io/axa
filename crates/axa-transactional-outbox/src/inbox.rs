@@ -54,7 +54,8 @@ pub const SETUP_STATEMENTS: [&str; 5] =
 ///
 /// # Errors
 ///
-/// Fails on a database error, which includes a missing `axa_inbox`.
+/// Fails on a database error, including a missing `axa_inbox` or a skipped
+/// insert with no previous note. On failure, roll back and retry the event.
 pub async fn seen(
     transaction: &mut Transaction<'_, Postgres>,
     event_id: Uuid,
@@ -66,5 +67,15 @@ pub async fn seen(
     .execute(&mut **transaction)
     .await?
     .rows_affected();
-    Ok(noted == 0)
+    if noted == 1 {
+        return Ok(false);
+    }
+    // A trigger can skip the insert too. Confirm the previous note in a
+    // second statement so READ COMMITTED sees a concurrent winner that
+    // committed while the INSERT was waiting.
+    sqlx::query("SELECT 1 FROM axa_inbox WHERE event_id = $1")
+        .bind(event_id)
+        .fetch_one(&mut **transaction)
+        .await?;
+    Ok(true)
 }
