@@ -7,6 +7,10 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Slow outbox decisions and failed recovery records now get the full
+  `hold_interval`. Rerun `SETUP_STATEMENTS` before using `connect_existing`
+  to update the hold guard. Time spent waiting for the working row no
+  longer shortens the retry delay after a rejection or broker outage.
 - On Postgres, MySQL and SQLite, a scheduled job rolls back if the schedule
   fails to advance. A skipped first sync can retry immediately. Workers
   skip handlers for unclaimed jobs and retry skipped result and review

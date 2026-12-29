@@ -19,7 +19,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicI64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -164,6 +164,19 @@ async fn go_quiet(pool: &PgPool) {
         .execute(pool)
         .await
         .unwrap();
+}
+
+async fn wait_for_blocked_relay(pool: &PgPool, blocker: i32) {
+    until("the relay never waited for the lock", async || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+        )
+        .bind(blocker)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    })
+    .await;
 }
 
 /// Claimed events, and how many of those have gone quiet.
@@ -1766,6 +1779,70 @@ async fn a_refusal_called_an_outage_holds_up_only_its_key() {
 
 #[tokio::test]
 #[ignore = "needs AXA_TEST_DB_URL"]
+async fn waiting_for_the_working_row_does_not_spend_the_retry_backoff() {
+    let _table = TABLE.lock().await;
+    for outage in [false, true] {
+        let (outbox, pool) = fresh(OutboxOptions {
+            retry_backoff: Duration::from_mins(10),
+            ..quick()
+        })
+        .await;
+        let event = add(&pool, "busy").await;
+        let started = Arc::new(Notify::new());
+        let finish = Arc::new(Notify::new());
+        let (sending, proceed) = (started.clone(), finish.clone());
+        let relay = Relay::start(&outbox, move |_| {
+            let (sending, proceed) = (sending.clone(), proceed.clone());
+            async move {
+                sending.notify_one();
+                proceed.notified().await;
+                Err(if outage {
+                    Failure::unavailable("down")
+                } else {
+                    Failure::rejected("no")
+                })
+            }
+        });
+        tokio::time::timeout(DEADLINE, started.notified())
+            .await
+            .unwrap();
+        // Block the outcome, after the relay has already marked the publish.
+        let mut lock = pool.begin().await.unwrap();
+        let blocker: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM axa_outbox_owed WHERE event_id = $1 FOR UPDATE",
+        )
+        .bind(event.event_id)
+        .fetch_one(&mut *lock)
+        .await
+        .unwrap();
+        finish.notify_one();
+        wait_for_blocked_relay(&pool, blocker).await;
+        let earliest: i64 = sqlx::query_scalar(
+            "SELECT (extract(epoch FROM clock_timestamp() + interval '10 minutes') * 1000000)::bigint",
+        )
+        .fetch_one(&mut *lock)
+        .await
+        .unwrap();
+        lock.rollback().await.unwrap();
+        relay.stop().await;
+        let outcome = if outage { "returned" } else { "rejected" };
+        assert_eq!(outcomes(&pool, &event).await, ["claimed", outcome]);
+        let retry: i64 = sqlx::query_scalar(
+            "SELECT (extract(epoch FROM retry_at) * 1000000)::bigint FROM axa_outbox_owed WHERE event_id = $1",
+        )
+        .bind(event.event_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            retry >= earliest,
+            "{outcome} spent its backoff waiting for a lock"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
 async fn a_retry_waits_for_its_backoff() {
     let _table = TABLE.lock().await;
     let (outbox, pool) = fresh(OutboxOptions {
@@ -2808,6 +2885,81 @@ async fn a_refusal_frees_its_key() {
 
 // OBX-26: a hold.
 
+/// Read the database clock after the service's work, even if its savepoint rolls back.
+async fn slow_work(tx: &mut PgConnection, finished: &AtomicI64) -> Result<(), sqlx::Error> {
+    let micros = sqlx::query_scalar(
+        "SELECT (extract(epoch FROM clock_timestamp()) * 1000000)::bigint FROM pg_sleep(0.02)",
+    )
+    .fetch_one(tx)
+    .await?;
+    finished.store(micros, Ordering::SeqCst);
+    Ok(())
+}
+
+async fn check_full_delay(pool: &PgPool, event: &Event, finished: &AtomicI64, held: bool) {
+    let end = finished.load(Ordering::SeqCst);
+    assert!(end > 0);
+    let (since, start): (Option<i64>, i64) = sqlx::query_as(
+        "SELECT (extract(epoch FROM held_since) * 1000000)::bigint,
+                (extract(epoch FROM recheck_at - interval '24 hours') * 1000000)::bigint
+         FROM axa_outbox_owed WHERE event_id = $1",
+    )
+    .bind(event.event_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(
+        start >= end,
+        "the delay started before the service finished"
+    );
+    assert_eq!(since, held.then_some(start));
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_slow_decision_gets_the_full_hold_interval() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(OutboxOptions {
+        batch_size: 1,
+        hold_interval: Duration::from_hours(24),
+        ..quick()
+    })
+    .await;
+    let first = add(&pool, "first").await;
+    let other = add(&pool, "other").await;
+    let finished = AtomicI64::new(0);
+    let hold = async |_: &Claimed, tx: &mut PgConnection| {
+        slow_work(tx, &finished).await?;
+        Ok(Decision::Hold)
+    };
+    assert_eq!(outbox.claim(hold, record::nothing).await.unwrap().len(), 0);
+    check_full_delay(&pool, &first, &finished, true).await;
+    assert_eq!(take(&outbox).await[0].event_id, other.event_id);
+
+    // Make the hold due again. Its age still runs from the first decision.
+    let original: i64 = sqlx::query_scalar(
+        "UPDATE axa_outbox_owed SET recheck_at = NULL WHERE event_id = $1
+         RETURNING (extract(epoch FROM held_since) * 1000000)::bigint",
+    )
+    .bind(first.event_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(outbox.claim(hold, record::nothing).await.unwrap().len(), 0);
+    let renewed: bool = sqlx::query_scalar(
+        "SELECT (extract(epoch FROM held_since) * 1000000)::bigint = $2
+             AND (extract(epoch FROM recheck_at - interval '24 hours') * 1000000)::bigint >= $3
+         FROM axa_outbox_owed WHERE event_id = $1",
+    )
+    .bind(first.event_id)
+    .bind(original)
+    .bind(finished.load(Ordering::SeqCst))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(renewed);
+}
+
 #[tokio::test]
 #[ignore = "needs AXA_TEST_DB_URL"]
 async fn a_hold_charges_nothing() {
@@ -2929,6 +3081,29 @@ async fn a_refused_event_never_reaches_the_publisher() {
             .await
             .unwrap();
     assert_eq!(audited, ["refused", "delivered"]);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_failed_decision_waits_from_the_failure() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(OutboxOptions {
+        hold_interval: Duration::from_hours(24),
+        ..quick()
+    })
+    .await;
+    let event = add(&pool, "broken").await;
+    let finished = AtomicI64::new(0);
+    let broken = async |_: &Claimed, tx: &mut PgConnection| {
+        slow_work(tx, &finished).await?;
+        Err(sqlx::Error::RowNotFound)
+    };
+    assert_eq!(
+        outbox.claim(broken, record::nothing).await.unwrap().len(),
+        0
+    );
+    check_full_delay(&pool, &event, &finished, false).await;
+    assert_eq!(take(&outbox).await.len(), 0);
 }
 
 #[tokio::test]
@@ -4316,16 +4491,7 @@ async fn shutdown_while_waiting_to_mark_a_publish_returns_the_whole_batch() {
         .unwrap();
         let broker = Broker::default();
         let Relay { stop, task } = Relay::start(&outbox, taking(&broker));
-        until("the publish never waited for the lock", async || {
-            sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
-            )
-            .bind(blocker)
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-        })
-        .await;
+        wait_for_blocked_relay(&pool, blocker).await;
         if drop_sender {
             drop(stop);
         } else {
@@ -4824,6 +4990,29 @@ async fn a_skipped_recovery_delay_fails_the_recovery() {
 
 #[tokio::test]
 #[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_failed_recovery_waits_from_the_record_failure() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(OutboxOptions {
+        hold_interval: Duration::from_hours(24),
+        ..quick()
+    })
+    .await;
+    let event = add(&pool, "stale").await;
+    assert_eq!(take(&outbox).await.len(), 1);
+    go_quiet(&pool).await;
+    let finished = AtomicI64::new(0);
+    let broken = async |_: &Attempt, tx: &mut PgConnection| {
+        slow_work(tx, &finished).await?;
+        Err(sqlx::Error::RowNotFound)
+    };
+    assert_eq!(outbox.recover(broken).await.unwrap(), 0);
+    check_full_delay(&pool, &event, &finished, false).await;
+    assert_eq!(outbox.recover(audit).await.unwrap(), 0);
+    assert_eq!(outcomes(&pool, &event).await, ["claimed"]);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
 async fn a_recovery_that_cannot_be_recorded_holds_up_no_other_event() {
     let _table = TABLE.lock().await;
     let (outbox, pool) = fresh(quick()).await;
@@ -5147,12 +5336,29 @@ async fn a_hold_uses_elapsed_hours_across_a_clock_change() {
 async fn the_old_time_guards_require_a_migration() {
     let _table = TABLE.lock().await;
     let (_, pool) = fresh(quick()).await;
-    for (name, current, old) in [
-        ("axa_outbox_leases_guard", "clock_timestamp()", "now()"),
-        ("axa_outbox_owed_guard", "24 hours", "1 day"),
+    for (name, version, current, old) in [
+        (
+            "axa_outbox_leases_guard",
+            "v2",
+            "clock_timestamp()",
+            "now()",
+        ),
+        ("axa_outbox_owed_guard", "v3", "24 hours", "1 day"),
+        (
+            "axa_outbox_owed_guard",
+            "v3",
+            "NEW.held_since <= statement_timestamp()",
+            "NEW.held_since <= now()",
+        ),
+        (
+            "axa_outbox_owed_guard",
+            "v3",
+            "NEW.recheck_at <= statement_timestamp()",
+            "NEW.recheck_at <= now()",
+        ),
     ] {
         let ddl: String = sqlx::query_scalar("SELECT pg_get_functiondef(to_regprocedure($1))")
-            .bind(format!("{name}_v2()"))
+            .bind(format!("{name}_{version}()"))
             .fetch_one(&pool)
             .await
             .unwrap();
@@ -5167,17 +5373,24 @@ async fn the_old_time_guards_require_a_migration() {
     }
 }
 
-/// Reproduce the unversioned guard functions and trigger bindings used by 0.5.5.
-async fn legacy_setup(pool: &PgPool) -> Result<(), sqlx::Error> {
+/// Reproduce the old hold guard and the triggers that an older relay reinstalls.
+async fn legacy_setup(pool: &PgPool, versioned: bool) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
     for sql in SETUP_STATEMENTS {
         if sql.starts_with("DO $retire$") {
             continue;
         }
-        let old = sql
-            .replace("_guard_v2()", "_guard()")
-            .replace("clock_timestamp()", "now()")
-            .replace("24 hours", "1 day");
+        let previous = sql
+            .replace("_guard_v3()", "_guard_v2()")
+            .replace("statement_timestamp()", "now()");
+        let old = if versioned {
+            previous
+        } else {
+            previous
+                .replace("_guard_v2()", "_guard()")
+                .replace("clock_timestamp()", "now()")
+                .replace("24 hours", "1 day")
+        };
         sqlx::query(sqlx::AssertSqlSafe(old))
             .execute(&mut *tx)
             .await?;
@@ -5189,24 +5402,29 @@ async fn legacy_setup(pool: &PgPool) -> Result<(), sqlx::Error> {
 #[ignore = "needs AXA_TEST_DB_URL"]
 async fn restarting_an_old_relay_cannot_restore_the_old_time_guards() {
     let _table = TABLE.lock().await;
-    let (_, pool) = fresh(quick()).await;
-    sqlx::query("DROP FUNCTION axa_outbox_owed_guard(), axa_outbox_leases_guard()")
+    for versioned in [false, true] {
+        let (_, pool) = fresh(quick()).await;
+        sqlx::query(
+            "DROP FUNCTION axa_outbox_owed_guard(), axa_outbox_leases_guard(),
+                       axa_outbox_owed_guard_v2()",
+        )
         .execute(&pool)
         .await
         .unwrap();
-    legacy_setup(&pool).await.unwrap();
-    let event = add(&pool, "before upgrade").await;
-    Outbox::connect_existing(&uri(), quick()).await.unwrap_err();
+        legacy_setup(&pool, versioned).await.unwrap();
+        let event = add(&pool, "before upgrade").await;
+        Outbox::connect_existing(&uri(), quick()).await.unwrap_err();
 
-    let running = Outbox::connect(&uri(), quick()).await.unwrap();
-    Outbox::connect(&uri(), quick()).await.unwrap();
-    let error = legacy_setup(&pool).await.unwrap_err();
-    assert_eq!(
-        error.as_database_error().unwrap().code().as_deref(),
-        Some("42P13")
-    );
-    Outbox::connect_existing(&uri(), quick()).await.unwrap();
-    let batch = take(&running).await;
-    assert_eq!(batch.len(), 1);
-    assert_eq!(outcomes(&pool, &event).await, ["claimed"]);
+        let running = Outbox::connect(&uri(), quick()).await.unwrap();
+        Outbox::connect(&uri(), quick()).await.unwrap();
+        let error = legacy_setup(&pool, versioned).await.unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("42P13")
+        );
+        Outbox::connect_existing(&uri(), quick()).await.unwrap();
+        let batch = take(&running).await;
+        assert_eq!(batch.len(), 1);
+        assert_eq!(outcomes(&pool, &event).await, ["claimed"]);
+    }
 }

@@ -81,19 +81,43 @@ async fn no_log_line_holds_a_payload_a_key_or_a_failure_text() {
         record::nothing,
         stopped,
     ));
-    let until = Instant::now() + Duration::from_secs(20);
+    let started = Instant::now();
     while outbox.stats().await.unwrap().failed != 1 {
-        assert!(Instant::now() < until, "the row did not fail");
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the row did not fail"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     stop.send(true).unwrap();
     relay.await.unwrap();
 
+    // A service can mistakenly include identifying details in a refusal.
+    let mut tx = pool.begin().await.unwrap();
+    let refused = Event::new(
+        "person",
+        "updated",
+        "ada@example.com",
+        json!({"name": "Ada"}),
+    );
+    write(&mut tx, &refused).await.unwrap();
+    tx.commit().await.unwrap();
+    let refuse = async |event: &Claimed, _: &mut PgConnection| {
+        Ok(Decision::refuse(format!("quoted {}", event.key)))
+    };
+    assert_eq!(
+        outbox.claim(refuse, record::nothing).await.unwrap().len(),
+        0
+    );
+
+    #[cfg(feature = "encryption")]
+    missing_key(&outbox, &pool, &log).await;
     callback_errors(&outbox, &pool).await;
 
     let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     assert!(log.contains("failed for good"), "{log}");
     assert!(log.contains("will be retried"), "{log}");
+    assert!(log.contains("refused by the service"), "{log}");
     assert!(log.contains("decision or record failed"), "{log}");
     assert!(log.contains("22P02"), "{log}");
     assert!(log.contains("outbox relay error"), "{log}");
@@ -101,6 +125,54 @@ async fn no_log_line_holds_a_payload_a_key_or_a_failure_text() {
     assert!(!log.contains("Ada"), "{log}");
     assert!(!log.contains("ada@example.com"), "{log}");
     assert!(!log.contains("quoted"), "{log}");
+}
+
+/// An unopened event is reported without its contents. Dropping the
+/// shutdown sender wakes the stalled relay.
+#[cfg(feature = "encryption")]
+async fn missing_key(outbox: &Outbox, pool: &PgPool, log: &Captured) {
+    use axa_transactional_outbox::{Key, Keys, Writer};
+
+    let writer = Writer::default().sealing(Keys::new(Key::new(1, &[1; 32]).unwrap()));
+    let event = Event::new(
+        "person",
+        "updated",
+        "sealed@example.com",
+        json!({"name": "Ada"}),
+    );
+    let mut tx = pool.begin().await.unwrap();
+    writer.write(&mut tx, &event).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let (stop, stopped) = watch::channel(false);
+    let relay = tokio::spawn(outbox.clone().run(
+        decide::deliver_all,
+        |_| async { Ok(()) },
+        record::nothing,
+        stopped,
+    ));
+    let started = Instant::now();
+    while !String::from_utf8_lossy(&log.0.lock().unwrap()).contains("no key here opens") {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the relay did not report the missing key"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(stop);
+    tokio::time::timeout(Duration::from_secs(20), relay)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outbox.stats().await.unwrap().pending, 1);
+    let attempts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM axa_outbox_attempts WHERE event_id = $1")
+            .bind(event.event_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(attempts, 0);
+    assert!(!String::from_utf8_lossy(&log.0.lock().unwrap()).contains("sealed@example.com"));
 }
 
 /// A database error can quote a bound key. A service's record error can

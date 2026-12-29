@@ -544,6 +544,9 @@ every change.
 - `decide` runs in the claim's transaction and answers `Decision::Deliver`,
   `Decision::refuse("code")`, which is final, or `Decision::Hold`, which charges nothing.
   `record` runs in each outcome's transaction, so write the audit row there.
+  The relay starts `hold_interval` when it writes a hold or delay after the
+  callback. For a rejection or outage, `retry_backoff` starts after the
+  relay locks the working row.
 - Answer `Ok` only once the broker has acknowledged. A publisher that logs, or a send that
   only queues locally, records deliveries nobody received.
 - Say which failure it was, with a short code, never the broker's text:
@@ -577,7 +580,8 @@ every change.
   to a snapshot, and never put a secret in a payload.
 - Setup checks the triggers that update `axa_outbox_owed` after each event
   or attempt. A skipped change to the working row aborts the write.
-  `connect_existing` refuses an attempt trigger that checks only a row count.
+  `connect_existing` refuses an attempt trigger that checks only a row count
+  and a hold guard that counts from the start of the transaction.
 - Stop old relays and rerun the outbox setup in one transaction, including
   on a database set up by 0.6.0. Older setup then fails with `42P13` before it
   can replace the versioned lease and hold guards. The built-in relay reports

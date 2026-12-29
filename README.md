@@ -720,9 +720,11 @@ service's audit row commits with it. A service with no rule and no audit passes
 
 Events and attempts are only ever inserted, and the database's triggers refuse every
 change, so what was delivered, refused, and failed stays on record. A refusal is final.
-A hold charges nothing. Nothing is swept: a payload that must go is erased by a person,
-with `outbox::erase`, and the erasure is kept. An event being published is not erased:
-try again once it has its outcome. On Postgres `40001`, retry the whole
+A hold charges nothing. Its wait starts when the relay writes the hold after
+the decision. A slow callback still gets the full `hold_interval`.
+Nothing is swept. A person can erase a payload with `outbox::erase`,
+and the erasure stays on record. If a publish is in progress, retry the
+erasure once the publish has an outcome. On Postgres `40001`, retry the whole
 transaction. An erasure rolls back if either payload column still holds data.
 A changed row is never published. Rerun the outbox setup in one transaction
 before upgrading a relay that calls `connect_existing`.

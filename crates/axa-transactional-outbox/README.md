@@ -22,7 +22,11 @@ retry that event later. On Postgres `40001`, retry the whole transaction.
 Rerun `SETUP_STATEMENTS` in one transaction before upgrading a relay that
 uses `connect_existing`. It refuses an attempt trigger that checks only a
 row count. A trigger returning the previous row can count as an update.
-The current setup also checks the resulting state and claim.
+The current setup also checks the resulting state and claim. The hold
+guard allows up to 24 hours from the statement that writes the delay.
+A slow decision or failed recovery record gets the full `hold_interval`.
+For a rejection or outage, the retry delay starts after the relay locks
+the event's working row.
 
 Relay logs use a Postgres SQLSTATE or a fixed category for errors. An
 error message or an attempt's reason can quote the event, so the relay

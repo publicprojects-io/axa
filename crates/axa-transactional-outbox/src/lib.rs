@@ -78,7 +78,7 @@
 //! - **decide**, run before the publisher in the claim's transaction, with the claimed
 //!   rows locked. It answers [`Decision::Deliver`], [`Decision::Refuse`], or
 //!   [`Decision::Hold`]. A refusal is final: the event is never claimed again, and
-//!   [`release()`] refuses it. A hold writes nothing, charges nothing, and leaves the
+//!   [`release()`] refuses it. A hold writes no attempt, charges nothing, and leaves the
 //!   event to be decided again after [`OutboxOptions::hold_interval`], for as long as
 //!   the service holds it. A service with no rule passes [`decide::deliver_all`].
 //! - **publish**, as a broker client would, answering `Ok` only once the broker has
@@ -669,7 +669,7 @@ pub enum Decision {
     /// Never publish it. Final: nothing puts it back. The reason is a code, such as
     /// `no_consent`.
     Refuse(String),
-    /// Not now. Nothing is written or charged, and it is decided again after
+    /// Defer without writing or charging an attempt. Decide again after
     /// [`OutboxOptions::hold_interval`]. It holds back its own key and no other.
     Hold,
 }
@@ -859,10 +859,12 @@ pub struct OutboxOptions {
     pub publish_timeout: Duration,
     /// Tries an event gets, including the first, before it is `failed`.
     pub max_attempts: i32,
-    /// The wait before the first retry of an event.
+    /// The wait before the first retry of an event. For a rejection or outage
+    /// this starts at the outcome write, once the relay holds the row lock.
     pub retry_backoff: Duration,
-    /// How long a held event waits before it is decided again. At most a day, which is
-    /// as far ahead as `axa_outbox_owed` lets a hold be set.
+    /// How long to wait after a hold or a failed decision or recovery record.
+    /// The interval starts when the relay writes the delay after the callback.
+    /// At most 24 hours. Renewing a hold preserves its original age.
     pub hold_interval: Duration,
     /// Topics whose order is not [`Order::PerKey`]. Any topic not named keeps its order.
     pub topic_order: HashMap<String, Order>,

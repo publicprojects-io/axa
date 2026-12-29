@@ -434,7 +434,7 @@
     {
       "name": "axa-transactional-outbox",
       "version": "0.6.0",
-      "description": "A Postgres outbox with per-relay claims, verified publishing marks, recorded outcomes, atomic payload erasure and a consumer inbox that verifies duplicates.",
+      "description": "A Postgres outbox with per-relay claims, verified publishing marks, timed holds, recorded outcomes, atomic payload erasure and a consumer inbox that verifies duplicates.",
       "feature": "outbox",
       "readme": "crates/axa-transactional-outbox/README.md"
     },

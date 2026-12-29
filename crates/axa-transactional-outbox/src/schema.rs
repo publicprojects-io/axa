@@ -293,7 +293,7 @@ $$";
 /// claimed event as being sent. Only a new attempt takes that mark away.
 /// `pg_trigger_depth()` is 1 for a statement sent directly, and 2 for one sent by
 /// `axa_outbox_owe` or `axa_outbox_follow`.
-const OWED_GUARD: &str = "CREATE OR REPLACE FUNCTION axa_outbox_owed_guard_v2() RETURNS trigger
+const OWED_GUARD: &str = "CREATE OR REPLACE FUNCTION axa_outbox_owed_guard_v3() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
     IF TG_OP = 'TRUNCATE' THEN
@@ -308,8 +308,8 @@ BEGIN
         AND (NEW.sending_since IS NOT DISTINCT FROM OLD.sending_since
             OR (OLD.sending_since IS NULL AND OLD.state = 'claimed'
                 AND NEW.sending_since <= now()))
-        AND (NEW.held_since IS NULL OR NEW.held_since <= now())
-        AND (NEW.recheck_at IS NULL OR NEW.recheck_at <= now() + interval '24 hours')
+        AND (NEW.held_since IS NULL OR NEW.held_since <= statement_timestamp())
+        AND (NEW.recheck_at IS NULL OR NEW.recheck_at <= statement_timestamp() + interval '24 hours')
     THEN
         RETURN NEW;
     END IF;
@@ -363,10 +363,10 @@ const PAYLOADS_REFUSE_TRUNCATE: &str =
 
 const OWED_GUARD_ROWS: &str = "CREATE OR REPLACE TRIGGER axa_outbox_owed_guard
     BEFORE INSERT OR UPDATE OR DELETE ON axa_outbox_owed
-    FOR EACH ROW EXECUTE FUNCTION axa_outbox_owed_guard_v2()";
+    FOR EACH ROW EXECUTE FUNCTION axa_outbox_owed_guard_v3()";
 const OWED_GUARD_TRUNCATE: &str = "CREATE OR REPLACE TRIGGER axa_outbox_owed_refuse_truncate
     BEFORE TRUNCATE ON axa_outbox_owed
-    FOR EACH STATEMENT EXECUTE FUNCTION axa_outbox_owed_guard_v2()";
+    FOR EACH STATEMENT EXECUTE FUNCTION axa_outbox_owed_guard_v3()";
 const LEASES_GUARD_ROWS: &str = "CREATE OR REPLACE TRIGGER axa_outbox_leases_guard
     BEFORE INSERT OR UPDATE ON axa_outbox_leases
     FOR EACH ROW EXECUTE FUNCTION axa_outbox_leases_guard_v2()";
@@ -394,21 +394,27 @@ END
 $$";
 
 // Old setup also replaces the triggers, so a new function name alone would not
-// protect them. Once all three triggers use v2, reserve the old signatures as
-// version numbers. Postgres refuses CREATE OR REPLACE with a different return
+// protect them. After rebinding the triggers, reserve each old signature
+// with the version of its replacement. The v2 hold guard used transaction time.
+// Postgres refuses CREATE OR REPLACE with a different return
 // type. Never drop a function from another schema or cascade to other objects.
 const RETIRE_TIME_GUARDS: &str = "DO $retire$
 DECLARE
     guard text;
+    guard_version integer;
 BEGIN
-    FOREACH guard IN ARRAY ARRAY['axa_outbox_owed_guard', 'axa_outbox_leases_guard'] LOOP
+    FOR guard, guard_version IN VALUES
+        ('axa_outbox_owed_guard', 3),
+        ('axa_outbox_owed_guard_v2', 3),
+        ('axa_outbox_leases_guard', 2)
+    LOOP
         IF EXISTS (SELECT FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
                    WHERE n.nspname = current_schema() AND p.proname = guard
                      AND p.pronargs = 0 AND p.prorettype = 'trigger'::regtype) THEN
             EXECUTE format('DROP FUNCTION %I.%I()', current_schema(), guard);
         END IF;
         EXECUTE format('CREATE OR REPLACE FUNCTION %I.%I() RETURNS integer
-                        LANGUAGE sql IMMUTABLE RETURN 2', current_schema(), guard);
+                        LANGUAGE sql IMMUTABLE RETURN %s', current_schema(), guard, guard_version);
     END LOOP;
 END
 $retire$";

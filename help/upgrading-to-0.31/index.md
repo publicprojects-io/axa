@@ -23,13 +23,18 @@ trigger that only checks a row count, as a trigger that returns the old row
 can report success without changing the state. Run setup again if
 `connect_existing` reports `axa_outbox_events_owe` or `axa_outbox_attempts_follow`.
 The migration moves the triggers to the new functions and reserves the old
-function signatures. An older binary running its own setup now fails with
+function signatures, including `axa_outbox_owed_guard_v2()` from the
+earlier development build. An older binary running its own setup fails with
 Postgres error `42P13` and leaves the new guards intact. Upgrade that binary
 before restarting it. For a rollback, check that the older binary can use
 `Outbox::connect_existing` against the migrated schema before switching traffic.
 
 The lease guard now accepts the time the relay actually inserts the lease.
-The hold guard counts 24 elapsed hours across daylight saving changes.
+The hold guard allows up to 24 elapsed hours from the statement that sets
+the hold, even across daylight saving changes. If `connect_existing` reports
+`axa_outbox_owed_guard` or `axa_outbox_owed_refuse_truncate`, rerun setup.
+Earlier relays measured the delay from the start of the transaction,
+so a slow decision could leave the event due again immediately.
 The new relay refuses the older guards at boot. The built-in loop keeps
 reporting in while it marks a publish, records the outcome and returns
 untried events. In a custom loop, keep the claiming `Outbox` or a clone for

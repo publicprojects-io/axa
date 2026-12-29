@@ -68,7 +68,9 @@ const MISSING_TRIGGERS: &str = "SELECT want.name
           AND (want.name <> 'axa_outbox_leases_guard'
                OR (p.proname = 'axa_outbox_leases_guard_v2' AND p.prosrc LIKE '%clock_timestamp()%'))
           AND (want.name NOT IN ('axa_outbox_owed_guard', 'axa_outbox_owed_refuse_truncate')
-               OR (p.proname = 'axa_outbox_owed_guard_v2' AND p.prosrc LIKE '%24 hours%'))
+               OR (p.proname = 'axa_outbox_owed_guard_v3'
+                   AND p.prosrc LIKE '%NEW.held_since <= statement_timestamp()%'
+                   AND p.prosrc LIKE '%NEW.recheck_at <= statement_timestamp() + interval ''24 hours''%'))
           AND (t.tgenabled::text = 'A' OR (NOT want.always AND t.tgenabled::text = 'O'))
     )";
 const MISSING_INDEXES: &str =
@@ -114,20 +116,26 @@ const DECIDED: &str = "INSERT INTO axa_outbox_attempts (event_id, outcome, relay
     RETURNING id";
 /// Only a hold or delay with its deadline actually stored may commit.
 /// A BEFORE trigger can return OLD and still report a successful update.
+/// Use the statement time for both the write and its check. The transaction
+/// may have spent the entire interval inside a service callback.
 const HOLD: &str = "WITH held AS (
         UPDATE axa_outbox_owed
-        SET held_since = coalesce(held_since, now()), recheck_at = now() + make_interval(secs => $2)
+        SET held_since = coalesce(held_since, statement_timestamp()),
+            recheck_at = statement_timestamp() + make_interval(secs => $2)
         WHERE event_id = $1 RETURNING held_since, recheck_at
     )
-    SELECT 1 FROM held WHERE held_since IS NOT NULL AND recheck_at = now() + make_interval(secs => $2)";
+    SELECT 1 FROM held WHERE held_since IS NOT NULL
+        AND recheck_at = statement_timestamp() + make_interval(secs => $2)";
 const DEFER: &str = "WITH delayed AS (
         UPDATE axa_outbox_owed
-        SET recheck_at = now() + make_interval(secs => $2)
+        SET recheck_at = statement_timestamp() + make_interval(secs => $2)
         WHERE event_id = $1 RETURNING recheck_at
     )
-    SELECT 1 FROM delayed WHERE recheck_at = now() + make_interval(secs => $2)";
+    SELECT 1 FROM delayed WHERE recheck_at = statement_timestamp() + make_interval(secs => $2)";
 /// Ends a live claim, only if it is still the event's latest: a refusal by the service,
 /// or a failure charged an attempt, which is final once none are left.
+/// In both ENDED and RETURNED, read the clock in the insert, after
+/// FOR UPDATE has acquired the row. Even statement time can predate a long wait.
 const ENDED: &str = "WITH current AS (
         SELECT event_id, charges FROM axa_outbox_owed
         WHERE event_id = $1 AND state = 'claimed' AND claim = $3
@@ -139,7 +147,7 @@ const ENDED: &str = "WITH current AS (
         SELECT event_id,
             CASE WHEN $4 THEN 'refused' WHEN charges + 1 >= $5 THEN 'failed' ELSE 'rejected' END,
             $2, $3, $6,
-            CASE WHEN NOT $4 AND charges + 1 < $5 THEN now() + make_interval(secs => $7) END
+            CASE WHEN NOT $4 AND charges + 1 < $5 THEN clock_timestamp() + make_interval(secs => $7) END
         FROM current
         RETURNING id, outcome
     )
@@ -200,7 +208,7 @@ const RETURNED: &str = "WITH given AS (
         FOR UPDATE OF o
     ), kept AS (
         INSERT INTO axa_outbox_attempts (event_id, outcome, relay, claim, reason, retry_at)
-        SELECT event_id, 'returned', $3, claim, $4, now() + make_interval(secs => $5)
+        SELECT event_id, 'returned', $3, claim, $4, clock_timestamp() + make_interval(secs => $5)
         FROM current RETURNING 1
     )
     SELECT (SELECT count(*) FROM current), (SELECT count(*) FROM kept)";
@@ -519,9 +527,10 @@ impl Outbox {
 
     /// Take up to [`OutboxOptions::batch_size`] events, oldest first, for this caller
     /// alone, having first recovered what a dead relay left. Each is decided with
-    /// `decide`, in the claim's transaction: a refusal is recorded there, with
-    /// `record`, and a hold writes nothing. What comes back is to be delivered, and
-    /// each must then be passed to [`Outbox::delivered`], [`Outbox::failed`],
+    /// `decide`, in the claim's transaction. A refusal is recorded there with
+    /// `record`. A hold sets a recheck time and writes no attempt. Each event
+    /// returned is to be delivered and then passed to
+    /// [`Outbox::delivered`], [`Outbox::failed`],
     /// [`Outbox::refused`], or [`Outbox::returned`], within
     /// [`OutboxOptions::stale_minutes`], or with [`Outbox::heartbeat`] along the way.
     ///

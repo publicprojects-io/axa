@@ -278,7 +278,7 @@ and the publisher never sees it. Giving up after the timeout is safe: a claim le
 - **`Refuse(reason)`** never sends it. That is final: nothing puts it back, and
   `release` refuses it. The refusal and its audit row are written in the claim's
   transaction.
-- **`Hold`** writes nothing and charges nothing. The event is decided again after
+- **`Hold`** writes no attempt and charges nothing. The event is decided again after
   `hold_interval`, 10 seconds by default, for as long as the service holds it, and it
   holds back its own key and no other. A hold has no limit: watch `held` and
   `oldest_held` in `stats`.
@@ -287,6 +287,12 @@ A decision that fails, with a database error say, leaves its event as it was, to
 decided again after `hold_interval`, and is logged. A hold that the database
 skips gets the same treatment. If the delay cannot be saved, the claim
 fails and the relay waits before trying again.
+
+The relay counts `hold_interval` from the statement that sets the deadline.
+A slow decision or a failed recovery record still gets the full interval.
+Renewing a hold preserves the first hold's time in `oldest_held`. For a
+rejection or an outage, the relay starts the event's `retry_backoff` when
+it writes the outcome, after it acquires the row lock.
 
 Postgres and service callbacks can quote an event in an error message.
 Relay logs keep the SQLSTATE or a fixed error category and omit the message.
