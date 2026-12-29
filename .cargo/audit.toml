@@ -3,8 +3,4 @@
 # what the enabled features build.
 
 [advisories]
-ignore = [
-    # rusty_paseto still resolves curve25519-dalek 4.x through ed25519-dalek 2.
-    # The 4.1.4 changelog records the backport. RustSec lists only >=5.1.0.
-    "RUSTSEC-2026-0620",
-]
+ignore = []
