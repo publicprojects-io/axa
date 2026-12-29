@@ -435,3 +435,36 @@ async fn pending_is_read_only_with_and_without_history() {
         Vec::<String>::new()
     );
 }
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL and drops every table in it"]
+async fn truncate_empty_recreate_with_view_and_migration_errors() {
+    #[derive(Clone)]
+    struct FailingSource;
+
+    impl diesel::migration::MigrationSource<diesel::mysql::Mysql> for FailingSource {
+        fn migrations(
+            &self,
+        ) -> diesel::migration::Result<
+            Vec<Box<dyn diesel::migration::Migration<diesel::mysql::Mysql>>>,
+        > {
+            Err("boom".into())
+        }
+    }
+
+    let pool = pool().await;
+    truncate(&pool, &[""; 0]).await.unwrap();
+
+    dangerously_recreate(&pool, migrations()).await.unwrap();
+    execute(&pool, "CREATE VIEW axa_test_view AS SELECT 1 AS one")
+        .await
+        .unwrap();
+    dangerously_recreate(&pool, migrations()).await.unwrap();
+
+    let err = pending(&pool, FailingSource).await.unwrap_err();
+    assert!(matches!(err, Error::Migration(_)), "{err:?}");
+    let err = migrate(&pool, FailingSource).await.unwrap_err();
+    assert!(matches!(err, Error::Migration(_)), "{err:?}");
+    let err = revert(&pool, FailingSource, 1).await.unwrap_err();
+    assert!(matches!(err, Error::Migration(_)), "{err:?}");
+}

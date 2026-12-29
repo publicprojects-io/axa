@@ -915,6 +915,8 @@ mod tests {
         assert!(migration_ids(&[row(vec![Value::I64(1)]), Value::Null]).is_err());
         assert_eq!(first_i64(&[row(vec![Value::I64(3)])]), Some(3));
         assert_eq!(first_i64(&[]), None);
+        assert_eq!(first_record(&[Value::I64(1)]), None);
+        assert!(!note_stale_plan(&Error::invalid_result("not stale")));
     }
 
     /// This connection's backend process id.

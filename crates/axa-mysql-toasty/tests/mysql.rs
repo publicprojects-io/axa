@@ -415,3 +415,21 @@ async fn services_booting_together_all_migrate() {
         Vec::<String>::new()
     );
 }
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL and drops every table in it"]
+async fn recreate_drops_views_handles_empty_schema_and_delegates_driver() {
+    let mut db = fresh().await;
+    assert_eq!(db.driver().max_connections(), None);
+    dangerously_recreate(&db, &MIGRATIONS).await.unwrap();
+    toasty::sql::statement("CREATE VIEW axa_test_view AS SELECT 1 AS one")
+        .exec(&mut db)
+        .await
+        .unwrap();
+    // Recreating with an empty migration set drops the view and tables, leaving an empty schema.
+    let empty = MigrationSet::new(&[]);
+    dangerously_recreate(&db, &empty).await.unwrap();
+    // Calling dangerously_recreate again on an already-empty schema exercises the no-drop path.
+    dangerously_recreate(&db, &empty).await.unwrap();
+    db.driver().reset_db().await.unwrap();
+}

@@ -490,3 +490,46 @@ async fn pending_is_read_only_with_and_without_history() {
         Vec::<String>::new()
     );
 }
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL and drops every table in it"]
+async fn truncate_empty_migration_errors_and_advisory_lock_wait() {
+    #[derive(Clone)]
+    struct FailingSource;
+
+    impl diesel::migration::MigrationSource<diesel::pg::Pg> for FailingSource {
+        fn migrations(
+            &self,
+        ) -> diesel::migration::Result<Vec<Box<dyn diesel::migration::Migration<diesel::pg::Pg>>>>
+        {
+            Err("boom".into())
+        }
+    }
+
+    let pool = pool().await;
+    truncate(&pool, &[""; 0]).await.unwrap();
+
+    dangerously_recreate(&pool, migrations()).await.unwrap();
+    let err = pending(&pool, FailingSource).await.unwrap_err();
+    assert!(matches!(err, Error::Migration(_)), "{err:?}");
+    let err = migrate(&pool, FailingSource).await.unwrap_err();
+    assert!(matches!(err, Error::Migration(_)), "{err:?}");
+    let err = revert(&pool, FailingSource, 1).await.unwrap_err();
+    assert!(matches!(err, Error::Migration(_)), "{err:?}");
+
+    // Hold the advisory lock briefly so `with_locked_harness` exercises its retry sleep.
+    let mut holder = pool.get().await.unwrap();
+    diesel::sql_query("SELECT pg_advisory_lock(7023471525096122226)")
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        diesel::sql_query("SELECT pg_advisory_unlock(7023471525096122226)")
+            .execute(&mut holder)
+            .await
+            .unwrap();
+    });
+    assert_eq!(migrate(&pool, migrations()).await.unwrap(), 0);
+    releaser.await.unwrap();
+}

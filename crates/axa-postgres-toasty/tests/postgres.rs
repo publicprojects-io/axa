@@ -427,3 +427,30 @@ async fn recreating_drops_views_and_types_and_keeps_what_an_extension_owns() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn truncate_empty_advisory_lock_wait_and_driver_delegates() {
+    let db = fresh().await;
+    assert_eq!(db.driver().max_connections(), None);
+    truncate(&db, &[""; 0]).await.unwrap();
+    dangerously_recreate(&db, &MIGRATIONS).await.unwrap();
+
+    // Hold the advisory lock on a dedicated single-connection pool so `migrate` exercises its retry sleep.
+    let mut cfg = PoolConfig::new(uri());
+    cfg.max_connections = 1;
+    let mut locker = connect(&cfg, toasty::models!(Person)).await.unwrap();
+    toasty::sql::statement("SELECT pg_advisory_lock(7023471525096122226)")
+        .exec(&mut locker)
+        .await
+        .unwrap();
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let _ = toasty::sql::statement("SELECT pg_advisory_unlock(7023471525096122226)")
+            .exec(&mut locker)
+            .await;
+    });
+    assert_eq!(migrate(&db, &MIGRATIONS).await.unwrap(), 0);
+    releaser.await.unwrap();
+    db.driver().reset_db().await.unwrap();
+}
