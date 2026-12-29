@@ -158,7 +158,7 @@ This document outlines the planned development path for axa. See
   rate limits purge by their own windows and hash keys alike on every build, job
   heartbeats are bounded and stop before another worker may take a run, and shutdown
   stops hung jobs
-- Rust 1.98, Diesel 2.4 with `diesel-async` 0.10, and `axum_session` 0.23
+- Rust 1.99, Diesel 2.4 with `diesel-async` 0.10, and `axum_session` 0.23
 
 ### Version 0.16.1
 - **`axa-minijinja-templates`**: MiniJinja (Jinja2) templates, behind the `minijinja`

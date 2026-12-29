@@ -8,7 +8,7 @@ database role cannot alter tables reads the shared rate limit's note below.
 
 | Change | What to do |
 |---|---|
-| Rust 1.98 or newer | `rustup update`. A service's own `rust-version` may stay lower only if it builds no Axa crate |
+| Rust 1.99 or newer | `rustup update`. A service's own `rust-version` may stay lower only if it builds no Axa crate |
 | `axa-test` 0.8 is the one for `axa` 0.17 | Set `axa-test = "0.8"` in `[dev-dependencies]` |
 | `axa::postgres_diesel` and `axa::mysql_diesel` re-export Diesel 2.4, `diesel-async` 0.10, and `diesel_migrations` 2.4, and the MySQL crate `mysql_async` 0.37 | A service that names these crates' types through Axa, or depends on them itself, moves to the same versions and follows their changelogs. One that uses only `Pool`, `connect`, and `migrate` changes nothing |
 | `axa::session` re-exports `axum_session` 0.23 and `axum_session_sqlx` 0.13 | A service that depends on `axum_session` itself moves to 0.23. One that uses only `axa::session` changes nothing |
