@@ -88,7 +88,9 @@
 //! # Lost jobs
 //!
 //! A running job reports in every [`QueueOptions::heartbeat_interval`], so a job
-//! may run for as long as it needs. One not heard from for
+//! may run for as long as it needs. The worker checks that the running attempt
+//! stored the requested heartbeat time. It retries a skipped heartbeat while
+//! the handler runs and stops the handler if the claim is gone. A job unheard for
 //! [`QueueOptions::stale_minutes`] is assumed lost with its worker. It may have done
 //! part of its work, or all of it, or still be running, cut off from the database, so
 //! it is marked `needs_review` and nothing runs it again until a person calls
@@ -455,6 +457,8 @@ const CLAIM: &str = "UPDATE axa_queue
 /// `attempts` identifies this run of the job, so a run that was given up on
 /// finds no row here and changes nothing.
 const HEARTBEAT: &str = "UPDATE axa_queue SET updated_at = now()
+    WHERE id = $1 AND attempts = $2 AND status = 'running' RETURNING now()";
+const LAST_BEAT: &str = "SELECT updated_at FROM axa_queue
     WHERE id = $1 AND attempts = $2 AND status = 'running'";
 const FINISH: &str = "UPDATE axa_queue SET status = $3, error = $4, updated_at = now()
     WHERE id = $1 AND attempts = $2 AND status = 'running' RETURNING status";
@@ -1835,6 +1839,13 @@ impl Ending {
     }
 }
 
+/// What the database kept of a heartbeat.
+enum Heartbeat {
+    Renewed,
+    Skipped,
+    Lost,
+}
+
 /// How a run ended.
 enum Outcome {
     /// The job answered, or failed, timed out, or panicked, with this text.
@@ -2486,6 +2497,29 @@ impl Queue {
         }
     }
 
+    /// Read back the same running attempt after triggers have finished.
+    /// Only a missing claim means we must stop the handler immediately.
+    async fn heartbeat(&self, claim: &Claimed) -> Result<Heartbeat, sqlx::Error> {
+        let mut connection = self.pool.acquire().await?;
+        // RETURNING gives the time we requested, even if a trigger
+        // substituted a different value. A skipped update returns no row.
+        let expected: Option<jiff_sqlx::Timestamp> = sqlx::query_scalar(HEARTBEAT)
+            .bind(claim.id)
+            .bind(claim.attempts)
+            .fetch_optional(&mut *connection)
+            .await?;
+        let last: Option<jiff_sqlx::Timestamp> = sqlx::query_scalar(LAST_BEAT)
+            .bind(claim.id)
+            .bind(claim.attempts)
+            .fetch_optional(&mut *connection)
+            .await?;
+        Ok(match last {
+            Some(stored) if Some(stored) == expected => Heartbeat::Renewed,
+            Some(_) => Heartbeat::Skipped,
+            None => Heartbeat::Lost,
+        })
+    }
+
     /// Run `job` to its end in its own task, reporting in as it goes, so a panic
     /// stops only the job. The job is stopped when its time limit passes, when its
     /// claim is found taken, or when this future is dropped.
@@ -2501,15 +2535,7 @@ impl Queue {
         };
         // A heartbeat is given at most `every` to answer, and runs beside the job, so
         // a database that hangs holds up neither the job's time limit nor giving up.
-        let beat = || {
-            tokio::time::timeout(
-                every,
-                sqlx::query(HEARTBEAT)
-                    .bind(claim.id)
-                    .bind(claim.attempts)
-                    .execute(&self.pool),
-            )
-        };
+        let beat = || tokio::time::timeout(every, self.heartbeat(claim));
         let mut beating = None;
         let Some(mut next_beat) = tokio::time::Instant::now().checked_add(every) else {
             return Outcome::Lost(TIMING.to_string());
@@ -2564,7 +2590,7 @@ impl Queue {
                     };
                     next_beat = next;
                     match answer {
-                        Ok(Ok(done)) if done.rows_affected() == 1 => {
+                        Ok(Ok(Heartbeat::Renewed)) => {
                             last_heard = tokio::time::Instant::now();
                             let Some(at) = last_heard.checked_add(give_up) else {
                                 return Outcome::Lost(TIMING.to_string());
@@ -2572,7 +2598,11 @@ impl Queue {
                             give_up_at = at;
                             failing = false;
                         }
-                        Ok(Ok(_)) => return Outcome::Lost("another worker or recovery took its claim".to_string()),
+                        Ok(Ok(Heartbeat::Lost)) => return Outcome::Lost("another worker or recovery took its claim".to_string()),
+                        Ok(Ok(Heartbeat::Skipped)) => {
+                            tracing::warn!(id = %claim.id, "job heartbeat was not saved");
+                            failing = true;
+                        }
                         Ok(Err(error)) => {
                             tracing::warn!(id = %claim.id, %error, "job heartbeat failed");
                             failing = true;

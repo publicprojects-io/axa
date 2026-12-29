@@ -188,9 +188,9 @@ SQLite Diesel shares named in-memory databases unless the URL requests a private
 
 ### Other optional features
 
-- [axa-postgres-job-queue](crates/axa-postgres-job-queue/README.md) (feature `queue`): A Postgres job queue with atomic batches, verified operator actions, retries for skipped result writes and recurring schedules that advance atomically and recover stale definitions
-- [axa-mysql-job-queue](crates/axa-mysql-job-queue/README.md) (a crate on its own): A MySQL job queue with atomic batches, verified operator actions, retries for skipped result writes and recurring schedules that advance atomically and recover stale definitions
-- [axa-sqlite-job-queue](crates/axa-sqlite-job-queue/README.md) (a crate on its own): A SQLite job queue with atomic batches, verified operator actions, retries for skipped result writes and recurring schedules that advance atomically and recover stale definitions
+- [axa-postgres-job-queue](crates/axa-postgres-job-queue/README.md) (feature `queue`): A Postgres job queue with atomic batches, verified operator actions and heartbeats, retries for skipped result writes and recurring schedules that advance atomically and recover stale definitions
+- [axa-mysql-job-queue](crates/axa-mysql-job-queue/README.md) (a crate on its own): A MySQL job queue with atomic batches, verified operator actions and heartbeats, retries for skipped result writes and recurring schedules that advance atomically and recover stale definitions
+- [axa-sqlite-job-queue](crates/axa-sqlite-job-queue/README.md) (a crate on its own): A SQLite job queue with atomic batches, verified operator actions and heartbeats, retries for skipped result writes and recurring schedules that advance atomically and recover stale definitions
 - [axa-transactional-outbox](crates/axa-transactional-outbox/README.md) (feature `outbox`, and `outbox-encryption` to seal payloads at rest): A Postgres outbox with per-relay claims, verified publishing marks, timed holds, recorded outcomes, atomic payload erasure and a consumer inbox that verifies duplicates
 - [axa-cursor-pagination](crates/axa-cursor-pagination/README.md) (feature `cursor-pagination`): Signed cursor pagination with ASCII next links, no total, and LIKE escaping for Axum services
 - [axa-http-client](crates/axa-http-client/README.md) (feature `http-client`): An outbound HTTP client that refuses private, loopback, link-local, and metadata addresses, after DNS and on every redirect

@@ -1091,8 +1091,11 @@ async fn a_refused_heartbeat_is_retried_while_the_same_handler_runs() {
     sqlx::raw_sql(
         "CREATE SEQUENCE beat_number;
          CREATE FUNCTION refuse_first_beat() RETURNS trigger LANGUAGE plpgsql AS $$
+         DECLARE beat bigint := nextval('beat_number');
          BEGIN
-             IF nextval('beat_number') = 1 THEN RAISE EXCEPTION 'try later'; END IF;
+             IF beat = 1 THEN RAISE EXCEPTION 'try later';
+             ELSIF beat = 2 THEN RETURN NULL;
+             END IF;
              RETURN NEW;
          END $$;
          CREATE TRIGGER refuse_first_beat BEFORE UPDATE ON axa_queue
@@ -1110,7 +1113,7 @@ async fn a_refused_heartbeat_is_retried_while_the_same_handler_runs() {
                 let renewed = sqlx::query_scalar::<_, i64>(
                     "SELECT count(*) FROM axa_queue
                      WHERE status = 'running' AND updated_at > started_at
-                       AND (SELECT last_value FROM beat_number) >= 2",
+                       AND (SELECT last_value FROM beat_number) >= 3",
                 )
                 .fetch_one(&pool)
                 .await
@@ -1138,6 +1141,50 @@ async fn a_refused_heartbeat_is_retried_while_the_same_handler_runs() {
     assert!(result.unwrap().unwrap());
     let job = queue.job(id).await.unwrap().unwrap();
     assert_eq!((job.state, job.attempts), (JobState::Completed, 1_i32));
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn an_unchanged_heartbeat_cannot_keep_a_run_alive() {
+    let mut queue = fresh(QueueOptions {
+        stale_minutes: 1,
+        heartbeat_interval: Duration::from_secs(12),
+        ..quick()
+    })
+    .await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION keep_old_beat() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RETURN OLD; END $$;
+         CREATE TRIGGER keep_old_beat BEFORE UPDATE ON axa_queue
+             FOR EACH ROW WHEN (OLD.status = 'running' AND NEW.status = 'running'
+                 AND OLD.updated_at > OLD.started_at)
+             EXECUTE FUNCTION keep_old_beat()",
+    )
+    .execute(queue.pool())
+    .await
+    .unwrap();
+    queue.handle("Long", |_| std::future::pending::<Result<(), String>>());
+    let id = queue
+        .enqueue("Long", serde_json::Value::Null)
+        .await
+        .unwrap();
+    // The first beat succeeds at 12s. Later beats leave that time in place.
+    // A minute less two beats gives the worker another 36s to report in.
+    let start = tokio::time::Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(60), queue.run_one()).await;
+    let elapsed = start.elapsed();
+    sqlx::raw_sql("DROP TRIGGER keep_old_beat ON axa_queue; DROP FUNCTION keep_old_beat()")
+        .execute(queue.pool())
+        .await
+        .unwrap();
+    assert!(result.expect("stopped before stale recovery").unwrap());
+    assert!(
+        elapsed >= Duration::from_secs(48),
+        "gave up after {elapsed:?}"
+    );
+    let job = queue.job(id).await.unwrap().unwrap();
+    assert_eq!(job.state, JobState::NeedsReview);
+    assert!(job.error.unwrap().contains("could not report in"));
 }
 
 #[tokio::test]

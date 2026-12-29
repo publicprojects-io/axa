@@ -292,11 +292,18 @@ An operator's release or retry takes precedence.
 
 ## Lost jobs
 
-A running job reports in every `heartbeat_interval`. A job not heard from for
-`stale_minutes` is taken for lost with its process. It may have done part of its work,
-or all of it, or still be running, cut off from the database, so it is marked
-`needs_review` with `abandoned by its worker`. This covers a crash, and a process
-stopped before its jobs finished.
+A running job reports in every `heartbeat_interval`. The worker reads back
+`updated_at` on the same running attempt. If a trigger skips the update or
+keeps the old time, the worker tries again while the handler runs. If it
+cannot confirm a heartbeat for `stale_minutes` less two heartbeat intervals,
+it stops the handler and marks the job `needs_review`. It stops the handler
+immediately if the claim is gone.
+
+If a job goes unheard for `stale_minutes`, recovery assumes its worker is lost.
+The job may have done part of its work, or all of it, or still be running,
+cut off from the database. Recovery marks it `needs_review` with
+`abandoned by its worker`. This covers a crash or a process stopped before
+its jobs finished.
 
 Where doing a job's work again is safe, its worker says so, and a lost job is then
 queued again while it has attempts left, and fails after:

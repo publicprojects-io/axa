@@ -446,6 +446,9 @@ stops reading a response is dropped after `SEND_STALL_TIMEOUT_SECONDS`, 60 by de
   An occupied job key still returns `false` on retry.
 - A handler runs only for a job that entered `running`. The worker retries
   skipped result and review writes without repeating the handler.
+- The worker checks the stored heartbeat time on the same running attempt.
+  It retries skipped heartbeats and stops the handler before stale recovery
+  if it cannot confirm a renewal.
 - A job lost with its worker, by a crash or a forced stop, waits in `needs_review`.
   Return `true` from `BackgroundWorker::safe_to_repeat`, or call
   `NewJob::safe_to_repeat`, only for work that may be done again, even while the lost

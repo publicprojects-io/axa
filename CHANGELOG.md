@@ -7,6 +7,9 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Postgres, MySQL and SQLite workers check the heartbeat time stored on
+  the running attempt. A skipped heartbeat now gets another try. Repeated
+  skips stop the handler before stale recovery can take the job.
 - Postgres, MySQL and SQLite queues verify the job and its audit record
   before reporting a cancellation, retry or release from review. A skipped
   change or a mismatch now rolls back both writes and returns an error.

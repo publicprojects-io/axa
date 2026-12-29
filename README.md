@@ -669,7 +669,9 @@ at once, and polling every `poll_interval` covers a delayed job and a dropped li
 A job moves from `queued` to `running` to `completed` or `failed`, keeping its
 error text on the row. A running job reports in every `heartbeat_interval`, so it
 can take as long as it needs, and one not heard from for `stale_minutes` is assumed
-lost with its worker. A job that panics fails, and its loop carries on.
+lost with its worker. The worker reads back each heartbeat time. It retries
+a skipped heartbeat and stops the handler before stale recovery if it
+cannot confirm a renewal. A job that panics fails, and its loop carries on.
 
 A job gets one attempt by default, because a retry repeats its work. Raise
 `max_attempts` for the queue, or override `BackgroundWorker::max_attempts` for jobs
