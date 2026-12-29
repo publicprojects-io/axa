@@ -47,6 +47,13 @@ If `inbox::seen` fails, roll back and leave the event unacknowledged.
 
 ## Job queues
 
+Check that the database role used for `cancel` and `retry` can read both
+`axa_queue` and `axa_job_acts`. On Postgres and MySQL a role used only for
+operator actions may need additional `SELECT` privileges. The queue now
+reads the job and its new act back before releasing the savepoint. A
+mismatch rolls both writes back and returns an error. No new columns are
+required for the check.
+
 For Postgres and SQLite, check the unique indexes on `axa_queue` before
 deployment. On Postgres inspect `pg_indexes` for the service schema. On
 SQLite inspect `sqlite_schema` for indexes whose `tbl_name` is `axa_queue`.

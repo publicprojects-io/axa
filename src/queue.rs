@@ -154,8 +154,10 @@ fn job_id(id: &str) -> Uuid {
 ///
 /// # Errors
 ///
-/// Fails on a database error, and with [`Error::BadRequest`] when `by` or `reason` is
-/// empty, longer than [`MAX_REASON_CHARS`], or has a line break.
+/// Fails on a database error. An inconsistent job or audit write rolls
+/// back the act and returns [`Error::Worker`]. Returns [`Error::BadRequest`]
+/// when `by` or `reason` is empty, longer than [`MAX_REASON_CHARS`], or has
+/// a line break.
 pub async fn cancel(
     transaction: &mut Transaction<'_, Postgres>,
     id: &str,
@@ -172,8 +174,10 @@ pub async fn cancel(
 ///
 /// # Errors
 ///
-/// Fails on a database error, and with [`Error::BadRequest`] when `by` or `reason` is
-/// empty, longer than [`MAX_REASON_CHARS`], or has a line break.
+/// Fails on a database error. An inconsistent job or audit write rolls
+/// back the act and returns [`Error::Worker`]. Returns [`Error::BadRequest`]
+/// when `by` or `reason` is empty, longer than [`MAX_REASON_CHARS`], or has
+/// a line break.
 pub async fn retry(
     transaction: &mut Transaction<'_, Postgres>,
     id: &str,

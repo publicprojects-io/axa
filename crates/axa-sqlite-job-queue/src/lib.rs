@@ -53,9 +53,9 @@
 //! A job row is state: it changes as the job runs, and retention deletes it. What a
 //! person does to a job is a record. [`cancel()`] stops a queued job, and [`retry()`]
 //! queues a failed one again or releases one from review. Each takes the caller's
-//! transaction and a `by` and `reason`, and appends the act to `axa_job_acts` in the
-//! same statement as the change, so the act, the change, and the service's own audit
-//! row commit together or not at all. There is no form that takes a pool. An act that
+//! transaction and a `by` and `reason`, and appends the act to `axa_job_acts`.
+//! The queue checks both the job and its act before releasing a savepoint.
+//! They commit with the service's own audit row. An act that
 //! does not apply, such as cancelling a running job, changes nothing and writes no
 //! act.
 //!
@@ -525,6 +525,21 @@ const REVIEW_PENDING: &str = "SELECT 1 FROM axa_queue
           SELECT 1 FROM axa_job_acts
           WHERE job_id = ?1 AND act IN ('released', 'retried') AND attempts >= ?2
       )";
+/// Recheck the same target after a trigger ignores a write. The first
+/// UPDATE has already taken the write lock, even when no row was returned.
+macro_rules! retry_target {
+    () => {
+        "WHERE id = ?1 AND status = ?2 AND NOT EXISTS (
+        SELECT 1 FROM axa_queue other
+        WHERE other.unique_key = axa_queue.unique_key AND other.name = axa_queue.name
+          AND coalesce(other.tenant, '') = coalesce(axa_queue.tenant, '')
+          AND other.status IN ('queued', 'running')
+    )"
+    };
+}
+const RETRY_PENDING: &str = concat!("SELECT 1 FROM axa_queue ", retry_target!());
+const CANCEL_PENDING: &str = "SELECT 1 FROM axa_queue WHERE id = ?1 AND status = 'queued'";
+
 /// Cancel a job if it is still queued, as the first write of the caller's
 /// transaction.
 const CANCEL: &str = concat!(
@@ -542,13 +557,9 @@ const RETRY_FAILED: &str = concat!(
     ", started_at = NULL, updated_at = ",
     now!(),
     ", max_attempts = attempts + 1
-    WHERE id = ?1 AND status = ?2 AND NOT EXISTS (
-        SELECT 1 FROM axa_queue other
-        WHERE other.unique_key = axa_queue.unique_key AND other.name = axa_queue.name
-          AND coalesce(other.tenant, '') = coalesce(axa_queue.tenant, '')
-          AND other.status IN ('queued', 'running')
-    )
-    RETURNING name, attempts"
+    ",
+    retry_target!(),
+    " RETURNING name, attempts"
 );
 const ACT_KEEP: &str = concat!(
     "INSERT INTO axa_job_acts (job_id, job_name, act, attempts, by, reason, at)
@@ -556,6 +567,16 @@ const ACT_KEEP: &str = concat!(
     now!(),
     ")"
 );
+/// Read the job and the new act together after triggers have run. A row
+/// count or a returned row alone cannot prove the requested change stuck.
+const ACT_CHECK: &str = "SELECT 1 FROM axa_queue q
+    JOIN axa_job_acts a ON a.job_id = q.id AND a.job_name = q.name AND a.attempts = q.attempts
+    WHERE q.id = ?1 AND a.id = ?2 AND a.act = ?3 AND a.by = ?4 AND a.reason = ?5
+      AND q.name = ?6 AND q.attempts = ?7
+      AND ((a.act = 'cancelled' AND q.status = 'cancelled')
+        OR (a.act IN ('retried', 'released') AND q.status = 'queued'
+            AND q.started_at IS NULL AND q.max_attempts = q.attempts + 1
+            AND q.run_at = q.updated_at))";
 const ACTS: &str = "SELECT id, job_id, job_name, act, attempts, by, reason, at
     FROM axa_job_acts WHERE job_id = ?1 ORDER BY id";
 const COUNTS: &str = concat!(
@@ -1264,7 +1285,8 @@ fn check_code(text: &str, what: &'static str) -> Result<()> {
 ///
 /// # Errors
 ///
-/// If the database cannot record the act, the job change rolls back.
+/// A missing or incorrect job change or audit record rolls back this act
+/// and returns an error.
 /// If SQLite ends the entire transaction, start a new one. Also fails
 /// with [`Error::NotACode`] when `by` or `reason` is empty, longer than
 /// [`MAX_REASON_CHARS`], or has a line break, before anything is written.
@@ -1286,7 +1308,8 @@ pub async fn cancel(
 ///
 /// # Errors
 ///
-/// If the database cannot record the act, the job change rolls back.
+/// A missing or incorrect job change or audit record rolls back this act
+/// and returns an error.
 /// If SQLite ends the entire transaction, start a new one. Also fails
 /// with [`Error::NotACode`] when `by` or `reason` is empty, longer than
 /// [`MAX_REASON_CHARS`], or has a line break, before anything is written.
@@ -1334,23 +1357,46 @@ async fn act(
             query = query.bind(*from);
         }
         let Some(row) = query.fetch_optional(&mut *point).await? else {
+            let pending = match from {
+                Some(status) => sqlx::query(RETRY_PENDING).bind(id).bind(*status),
+                None => sqlx::query(CANCEL_PENDING).bind(id),
+            };
+            if pending.fetch_optional(&mut *point).await?.is_some() {
+                point.rollback().await?;
+                return Err(Error::Job("the database skipped the job change".into()));
+            }
             continue;
         };
         let name: String = row.try_get("name")?;
         let attempts: i32 = row.try_get("attempts")?;
         let kept = sqlx::query(ACT_KEEP)
             .bind(id)
-            .bind(name)
+            .bind(&name)
             .bind(*act)
             .bind(attempts)
             .bind(by)
             .bind(reason)
             .execute(&mut *point)
             .await?;
-        if kept.rows_affected() != 1 {
+        if kept.rows_affected() != 1
+            || sqlx::query(ACT_CHECK)
+                .bind(id)
+                .bind(kept.last_insert_rowid())
+                .bind(*act)
+                .bind(by)
+                .bind(reason)
+                .bind(name)
+                .bind(attempts)
+                .fetch_optional(&mut *point)
+                .await?
+                .is_none()
+        {
             point.rollback().await?;
-            return Err(Error::Job("the database did not keep the job's act".into()));
+            return Err(Error::Job(
+                "the job and its act did not match the request".into(),
+            ));
         }
+
         point.commit().await?;
         return Ok(true);
     }

@@ -1453,8 +1453,8 @@ async fn each_act_is_kept_with_who_and_why_and_a_refused_one_is_not() {
     assert!(queue.acts(Uuid::new_v4()).await.unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn a_refused_act_rolls_back_only_its_job_change() {
+/// Even if the caller commits after an error, only the earlier job and its act change.
+async fn rejected_changes(setup: &[&'static str], reason: &str) -> Vec<Result<bool, Error>> {
     let mut queue = fresh(quick()).await;
     let failed = failed_job(&mut queue).await;
     let review = queue
@@ -1475,31 +1475,27 @@ async fn a_refused_act_rolls_back_only_its_job_change() {
         .await
         .unwrap();
 
-    // A duplicate here is an audit write failure, unrelated to an active job key.
-    sqlx::query("CREATE UNIQUE INDEX refuse_reason ON axa_job_acts (reason)")
-        .execute(queue.pool())
-        .await
-        .unwrap();
+    for sql in setup {
+        sqlx::query(*sql).execute(queue.pool()).await.unwrap();
+    }
     let mut tx = queue.pool().begin().await.unwrap();
     assert!(
-        axa_sqlite_job_queue::cancel(&mut tx, first, "ops", "duplicate")
+        axa_sqlite_job_queue::cancel(&mut tx, first, "ops", "first")
             .await
             .unwrap()
     );
+    let mut results = Vec::new();
     for id in [failed, review, queued] {
         let result = if id == queued {
-            axa_sqlite_job_queue::cancel(&mut tx, id, "ops", "duplicate").await
+            axa_sqlite_job_queue::cancel(&mut tx, id, "ops", reason).await
         } else {
-            axa_sqlite_job_queue::retry(&mut tx, id, "ops", "duplicate").await
+            axa_sqlite_job_queue::retry(&mut tx, id, "ops", reason).await
         };
-        assert!(
-            matches!(&result, Err(Error::Database(sqlx::Error::Database(error)))
-            if error.is_unique_violation()),
-            "{result:?}"
-        );
+        results.push(result);
     }
     // Preserve the earlier successful cancellation even when the caller handles the errors.
     tx.commit().await.unwrap();
+
     assert_eq!(state(&queue, first).await, JobState::Cancelled);
     assert_eq!(queue.acts(first).await.unwrap().len(), 1);
     for (id, before) in [
@@ -1509,6 +1505,61 @@ async fn a_refused_act_rolls_back_only_its_job_change() {
     ] {
         assert_eq!(state(&queue, id).await, before);
         assert!(queue.acts(id).await.unwrap().is_empty());
+    }
+    results
+}
+
+async fn inconsistent_act(triggers: &[&'static str]) {
+    for result in rejected_changes(triggers, "requested").await {
+        assert!(matches!(result, Err(Error::Job(_))), "{result:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_retry_must_grant_one_more_attempt() {
+    let mut queue = fresh(quick()).await;
+    let failed = failed_job(&mut queue).await;
+    // Both writes succeed, but the audit trigger spends the extra try.
+    sqlx::query(
+        "CREATE TRIGGER spend_retry AFTER INSERT ON axa_job_acts
+             BEGIN UPDATE axa_queue SET max_attempts = attempts WHERE id = NEW.job_id; END",
+    )
+    .execute(queue.pool())
+    .await
+    .unwrap();
+    let mut tx = queue.pool().begin().await.unwrap();
+    let result = axa_sqlite_job_queue::retry(&mut tx, failed, "ops", "again").await;
+    tx.commit().await.unwrap();
+    assert!(matches!(result, Err(Error::Job(_))), "{result:?}");
+    assert_eq!(state(&queue, failed).await, JobState::Failed);
+    assert!(queue.acts(failed).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_act_cannot_describe_an_unchanged_job() {
+    inconsistent_act(&["CREATE TRIGGER interfere AFTER UPDATE ON axa_queue
+             WHEN OLD.name <> 'First' AND OLD.status <> NEW.status
+             BEGIN UPDATE axa_queue SET status = OLD.status WHERE id = OLD.id; END"])
+    .await;
+}
+
+#[tokio::test]
+async fn a_skipped_job_change_fails_an_applicable_act() {
+    inconsistent_act(&["CREATE TRIGGER interfere BEFORE UPDATE ON axa_queue
+             WHEN OLD.name <> 'First' BEGIN SELECT RAISE(IGNORE); END"])
+    .await;
+}
+
+#[tokio::test]
+async fn a_refused_act_rolls_back_only_its_job_change() {
+    // A duplicate here is an audit write failure, unrelated to an active job key.
+    let setup = ["CREATE UNIQUE INDEX refuse_reason ON axa_job_acts (reason)"];
+    for result in rejected_changes(&setup, "first").await {
+        assert!(
+            matches!(&result, Err(Error::Database(sqlx::Error::Database(error)))
+            if error.is_unique_violation()),
+            "{result:?}"
+        );
     }
 }
 

@@ -51,9 +51,9 @@
 //! A job row is state: it changes as the job runs, and retention deletes it. What a
 //! person does to a job is a record. [`cancel()`] stops a queued job, and [`retry()`]
 //! queues a failed one again or releases one from review. Each takes the caller's
-//! transaction and a `by` and `reason`, and appends the act to `axa_job_acts` in the
-//! same statement as the change, so the act, the change, and the service's own audit
-//! row commit together or not at all. There is no form that takes a pool. An act that
+//! transaction and a `by` and `reason`, and appends the act to `axa_job_acts`.
+//! The queue checks both the job and its act before releasing a savepoint.
+//! They commit with the service's own audit row. An act that
 //! does not apply, such as cancelling a running job, changes nothing and writes no
 //! act.
 //!
@@ -511,23 +511,27 @@ const REVIEW_PENDING: &str = "SELECT 1 FROM axa_queue
 const JOB_LOCK: &str = "SELECT 1 FROM axa_queue WHERE id = $1 FOR UPDATE";
 /// Cancel a queued job and keep the act, in one statement. A job in any other state
 /// changes nothing and writes no act.
-const CANCEL: &str = "WITH changed AS (
-        UPDATE axa_queue SET status = 'cancelled', updated_at = now()
-        WHERE id = $1 AND status = 'queued'
-        RETURNING id, name, attempts
+const CANCEL: &str = "WITH target AS (
+        SELECT id, name, attempts FROM axa_queue
+        WHERE id = $1 AND status = 'queued' FOR UPDATE
+    ), changed AS (
+        UPDATE axa_queue q SET status = 'cancelled', updated_at = now()
+        FROM target WHERE q.id = target.id
+        RETURNING target.id, target.name, target.attempts
     ), kept AS (
         INSERT INTO axa_job_acts (job_id, job_name, act, attempts, by, reason)
         SELECT id, name, 'cancelled', attempts, $2, $3 FROM changed
-        RETURNING 1
+        RETURNING id
     )
-    SELECT EXISTS (SELECT FROM kept) FROM changed";
+    SELECT name, attempts, 'cancelled'::text, (SELECT id FROM kept) FROM target";
 /// A retried job gets one more try. `attempts` keeps rising, as it identifies
 /// each run, so a run given up on still cannot write over the new one. The act is
 /// `released` for a job in review and `retried` for a failed one, and is kept in the
 /// same statement.
 const RETRY_FAILED: &str = "WITH target AS (
-        SELECT id, status FROM axa_queue
-        WHERE id = $1 AND status IN ('failed', 'needs_review')
+        SELECT id, name, attempts,
+            CASE status WHEN 'needs_review' THEN 'released' ELSE 'retried' END AS act
+        FROM axa_queue WHERE id = $1 AND status IN ('failed', 'needs_review')
           AND NOT EXISTS (
               SELECT 1 FROM axa_queue other
               WHERE other.unique_key = axa_queue.unique_key
@@ -541,14 +545,22 @@ const RETRY_FAILED: &str = "WITH target AS (
         SET status = 'queued', run_at = now(), started_at = NULL, updated_at = now(),
             max_attempts = q.attempts + 1
         FROM target WHERE q.id = target.id
-        RETURNING q.id, q.name, q.attempts, target.status AS was
+        RETURNING target.id, target.name, target.attempts, target.act
     ), kept AS (
         INSERT INTO axa_job_acts (job_id, job_name, act, attempts, by, reason)
-        SELECT id, name, CASE was WHEN 'needs_review' THEN 'released' ELSE 'retried' END,
-            attempts, $2, $3
-        FROM changed RETURNING 1
+        SELECT id, name, act, attempts, $2, $3 FROM changed RETURNING id
     )
-    SELECT EXISTS (SELECT FROM kept) FROM changed";
+    SELECT name, attempts, act, (SELECT id FROM kept) FROM target";
+/// Read the job and the new act together after triggers have run. A row
+/// count or a returned row alone cannot prove the requested change stuck.
+const ACT_CHECK: &str = "SELECT 1 FROM axa_queue q
+    JOIN axa_job_acts a ON a.job_id = q.id AND a.job_name = q.name AND a.attempts = q.attempts
+    WHERE q.id = $1 AND a.id = $2 AND a.act = $3 AND a.by = $4 AND a.reason = $5
+      AND q.name = $6 AND q.attempts = $7
+      AND ((a.act = 'cancelled' AND q.status = 'cancelled')
+        OR (a.act IN ('retried', 'released') AND q.status = 'queued'
+            AND q.started_at IS NULL AND q.max_attempts = q.attempts::bigint + 1
+            AND q.run_at = q.updated_at))";
 const ACTS: &str = "SELECT id, job_id, job_name, act, attempts, by, reason, at
     FROM axa_job_acts WHERE job_id = $1 ORDER BY id";
 const COUNTS: &str = "SELECT
@@ -1130,7 +1142,8 @@ fn check_code(text: &str, what: &'static str) -> Result<()> {
 ///
 /// # Errors
 ///
-/// A failure to record the act rolls back the job change and returns an error.
+/// A missing or incorrect job change or audit record rolls back this act
+/// and returns an error.
 /// An empty `by` or `reason`, one longer than [`MAX_REASON_CHARS`], or one with
 /// a line break fails with [`Error::NotACode`] before anything is written.
 pub async fn cancel(
@@ -1151,7 +1164,8 @@ pub async fn cancel(
 ///
 /// # Errors
 ///
-/// A failure to record the act rolls back the job change and returns an error.
+/// A missing or incorrect job change or audit record rolls back this act
+/// and returns an error.
 /// An empty `by` or `reason`, one longer than [`MAX_REASON_CHARS`], or one with
 /// a line break fails with [`Error::NotACode`] before anything is written.
 pub async fn retry(
@@ -1163,8 +1177,8 @@ pub async fn retry(
     act(transaction, RETRY_FAILED, id, by, reason).await
 }
 
-/// The statement returns no row for an inapplicable act, and one boolean for
-/// a changed job. A trigger can suppress the insert without raising an error.
+/// The locked target distinguishes an inapplicable act from an eligible
+/// job whose update or audit insert was skipped. Only the latter is an error.
 async fn act(
     transaction: &mut Transaction<'_, Postgres>,
     statement: &'static str,
@@ -1175,20 +1189,37 @@ async fn act(
     check_code(by, "by")?;
     check_code(reason, "reason")?;
     let mut point = sqlx::Acquire::begin(&mut **transaction).await?;
-    match sqlx::query_scalar::<_, bool>(statement)
+    match sqlx::query_as::<_, (String, i32, String, Option<i64>)>(statement)
         .bind(id)
         .bind(by)
         .bind(reason)
         .fetch_optional(&mut *point)
         .await
     {
-        Ok(Some(false)) => {
-            point.rollback().await?;
-            Err(Error::Job("the database did not keep the job's act".into()))
-        }
-        Ok(kept) => {
+        Ok(None) => {
             point.commit().await?;
-            Ok(kept.is_some())
+            Ok(false)
+        }
+        Ok(Some((name, attempts, act, act_id))) => {
+            if sqlx::query(ACT_CHECK)
+                .bind(id)
+                .bind(act_id)
+                .bind(act)
+                .bind(by)
+                .bind(reason)
+                .bind(name)
+                .bind(attempts)
+                .fetch_optional(&mut *point)
+                .await?
+                .is_none()
+            {
+                point.rollback().await?;
+                return Err(Error::Job(
+                    "the job and its act did not match the request".into(),
+                ));
+            }
+            point.commit().await?;
+            Ok(true)
         }
         // A competing enqueue can win after NOT EXISTS. A conflict on the
         // act itself must reach the caller just like any other write failure.

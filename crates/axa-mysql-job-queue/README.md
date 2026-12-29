@@ -14,7 +14,7 @@ scheduled job commits together with its schedule's next due time or end.
 If the database skips that update, the job rolls back and the schedule
 stays due.
 
-A job row is state, and retention deletes it. A person's act on a job is a record. `cancel` and `retry` take the caller's transaction, a `by`, and a `reason`, and append the act to `axa_job_acts` with the change, so the service's own audit row commits with both. If the database refuses the act, the job change rolls back. That table is only ever inserted into, and its triggers refuse `UPDATE` and `DELETE`. MySQL has no `TRUNCATE` trigger, so give the service's role no `DROP` privilege on it. `Queue::acts` reads a job's acts, which outlive its row.
+A job row is state, and retention deletes it. A person's act on a job is a record. `cancel` and `retry` take the caller's transaction, a `by`, and a `reason`, and append the act to `axa_job_acts` with the change, so the service's own audit row commits with both. The queue reads the stored job and act together before reporting success. If a trigger skips the change or the stored rows disagree with the request, both writes roll back to a savepoint and the operation returns an error. The acts table is only ever inserted into, and its triggers refuse `UPDATE` and `DELETE`. MySQL has no `TRUNCATE` trigger, so give the service's role no `DROP` privilege on it. `Queue::acts` reads a job's acts, which outlive its row.
 
 It needs MySQL 8.4 or later. MariaDB is not supported. Depend on this crate and register closures; it is not yet a feature of `axa`. See the crate documentation for usage.
 

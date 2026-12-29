@@ -331,6 +331,40 @@ async fn a_persons_act_through_axa_is_kept_with_who_and_why() -> TestResult {
 
 #[tokio::test]
 #[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_skipped_queue_change_reaches_the_caller_as_a_worker_error() -> TestResult {
+    let _table = TABLE.lock().await;
+    let queue = queue().await?;
+    let id = queue
+        .enqueue("OtherWorker", serde_json::Value::Null)
+        .await?;
+    let mut tx = queue.pool().begin().await?;
+    sqlx::query(
+        "CREATE FUNCTION pg_temp.skip_operator_change() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RETURN NULL; END $$",
+    )
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "CREATE TRIGGER skip_operator_change BEFORE UPDATE ON axa_queue
+         FOR EACH ROW EXECUTE FUNCTION pg_temp.skip_operator_change()",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let result = cancel(&mut tx, &id, "ops", "duplicate").await;
+    assert!(matches!(result, Err(Error::Worker(_))), "{result:?}");
+    sqlx::query("DROP TRIGGER skip_operator_change ON axa_queue")
+        .execute(&mut *tx)
+        .await?;
+    // The same caller can retry on its open transaction once the cause is gone.
+    assert!(cancel(&mut tx, &id, "ops", "duplicate").await?);
+    tx.commit().await?;
+    assert_eq!(queue.acts(&id).await?.len(), 1);
+    assert_eq!(status_of(&queue, &id).await?.0, "cancelled");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
 async fn a_worker_alone_stops_when_told() -> TestResult {
     let _table = TABLE.lock().await;
     let queue = Arc::new(queue().await?);

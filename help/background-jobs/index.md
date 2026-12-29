@@ -257,9 +257,16 @@ transaction.commit().await?;
 # }
 ```
 
-A savepoint protects the job change. If the database refuses the act, the
-operation returns an error and the job keeps its previous state. A transaction
-that the database itself aborted, as in a deadlock, must be retried in full.
+The queue reads back the job and its new act before reporting success.
+The caller needs permission to read both `axa_queue` and `axa_job_acts`.
+The queue checks the job, attempt count, action, actor and reason. For a
+retry or release, it also checks that the job is ready for one more try.
+
+A savepoint protects both writes. If the database skips an applicable
+change, rewrites the reason or leaves the job in its old state, the
+operation returns an error and rolls back to that savepoint. The caller can
+still commit earlier work. If the database aborted the entire transaction,
+as in a deadlock, retry it in full.
 
 There is no form that takes a pool. An act that does not apply, such as cancelling a
 job already running, answers `false`, changes nothing, and keeps no act. A `retry` of a

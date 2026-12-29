@@ -58,9 +58,9 @@
 //! A job row is state: it changes as the job runs, and retention deletes it. What a
 //! person does to a job is a record. [`cancel()`] stops a queued job, and [`retry()`]
 //! queues a failed one again or releases one from review. Each takes the caller's
-//! transaction and a `by` and `reason`, and appends the act to `axa_job_acts` in the
-//! same statement as the change, so the act, the change, and the service's own audit
-//! row commit together or not at all. There is no form that takes a pool. An act that
+//! transaction and a `by` and `reason`, and appends the act to `axa_job_acts`.
+//! The queue checks both the job and its act before releasing a savepoint.
+//! They commit with the service's own audit row. An act that
 //! does not apply, such as cancelling a running job, changes nothing and writes no
 //! act.
 //!
@@ -625,6 +625,16 @@ const RETRY_FAILED: &str = "UPDATE axa_queue
 const ACT_KEEP: &str = "INSERT INTO axa_job_acts
     (job_id, job_name, act, attempts, `by`, reason, `at`)
     VALUES (?, ?, ?, ?, ?, ?, UTC_TIMESTAMP(6))";
+/// Read the job and the new act together after triggers have run. A row
+/// count or a returned row alone cannot prove the requested change stuck.
+const ACT_CHECK: &str = "SELECT 1 FROM axa_queue q
+    JOIN axa_job_acts a ON a.job_id = q.id AND a.job_name = q.name AND a.attempts = q.attempts
+    WHERE q.id = ? AND a.id = ? AND a.act = ? AND a.`by` = ? AND a.reason = ?
+      AND q.name = ? AND q.attempts = ?
+      AND ((a.act = 'cancelled' AND q.status = 'cancelled')
+        OR (a.act IN ('retried', 'released') AND q.status = 'queued'
+            AND q.started_at IS NULL AND q.max_attempts = q.attempts + 1
+            AND q.run_at = q.updated_at))";
 const ACTS: &str = concat!(
     "SELECT id, job_id, job_name, act, attempts, `by`, reason, ",
     epoch_micros!("`at`"),
@@ -1243,7 +1253,8 @@ fn check_code(text: &str, what: &'static str) -> Result<()> {
 ///
 /// # Errors
 ///
-/// An act that cannot be recorded fails and rolls back its job change.
+/// A missing or incorrect job change or audit record rolls back this act
+/// and returns an error.
 /// A cancellation that meets a worker claiming the same job can fail with a deadlock, SQLSTATE
 /// `40001`, as MySQL may end either side: roll back and try again. It also fails with
 /// [`Error::NotACode`] when `by` or `reason` is empty, longer than
@@ -1266,7 +1277,8 @@ pub async fn cancel(
 ///
 /// # Errors
 ///
-/// An act that cannot be recorded fails and rolls back its job change.
+/// A missing or incorrect job change or audit record rolls back this act
+/// and returns an error.
 /// A retry that meets the run that lost the job, still writing to it, can fail with a deadlock,
 /// SQLSTATE `40001`, as MySQL may end either side: roll back and try again. It also
 /// fails with [`Error::NotACode`] when `by` or `reason` is empty, longer than
@@ -1348,15 +1360,32 @@ async fn act(
         }
         return Err(error.into());
     }
-    sqlx::query(ACT_KEEP)
+    let kept = sqlx::query(ACT_KEEP)
         .bind(id)
-        .bind(name)
+        .bind(&name)
         .bind(act)
         .bind(attempts)
         .bind(by)
         .bind(reason)
         .execute(&mut *point)
         .await?;
+    if sqlx::query(ACT_CHECK)
+        .bind(id)
+        .bind(kept.last_insert_id())
+        .bind(act)
+        .bind(by)
+        .bind(reason)
+        .bind(name)
+        .bind(attempts)
+        .fetch_optional(&mut *point)
+        .await?
+        .is_none()
+    {
+        point.rollback().await?;
+        return Err(Error::Job(
+            "the job and its act did not match the request".into(),
+        ));
+    }
     point.commit().await?;
     Ok(true)
 }

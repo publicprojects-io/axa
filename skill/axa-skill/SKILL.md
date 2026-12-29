@@ -440,8 +440,10 @@ stops reading a response is dropped after `SEND_STALL_TIMEOUT_SECONDS`, 60 by de
   act to the insert-only `axa_job_acts`. Write the service's audit row on the same
   transaction. `by` and `reason` are codes of at most 200 characters with no line
   breaks. `queue.acts(&id)` reads them, after the job's row is gone too.
-  A failed act rolls back the job change. An occupied job key returns
-  `false` on retry. A failure to record the retry returns an error.
+  Give the caller read access to both `axa_queue` and `axa_job_acts`.
+  The queue checks the stored job and act together. A skipped change or
+  mismatch returns an error and rolls back both writes to a savepoint.
+  An occupied job key still returns `false` on retry.
 - A handler runs only for a job that entered `running`. The worker retries
   skipped result and review writes without repeating the handler.
 - A job lost with its worker, by a crash or a forced stop, waits in `needs_review`.

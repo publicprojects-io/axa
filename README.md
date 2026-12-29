@@ -693,8 +693,9 @@ none unless it is given one. `NewJob::unique` queues a job only if none of its t
 tenant, and key is queued or running. `Queue::job` and `counts` say where a job is.
 `queue::cancel` and `queue::retry` change it, as an act of a named person for a
 reason, kept in the insert-only `axa_job_acts` in the caller's transaction, and
-`Queue::acts` reads them back. A failure to record the act rolls back the job
-change. A handler starts only after the job enters `running`. If the database
+`Queue::acts` reads them back. Before reporting success, the queue checks
+that the stored job and act match the request. A mismatch rolls both writes
+back and returns an error. A handler starts only after the job enters `running`. If the database
 skips the result, the worker retries the write while it holds the claim.
 A run that lost its claim is stopped, and its job waits in `needs_review`
 for a person. A scheduled job commits together with the next due time or

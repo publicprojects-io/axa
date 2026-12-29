@@ -7,6 +7,10 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Postgres, MySQL and SQLite queues verify the job and its audit record
+  before reporting a cancellation, retry or release from review. A skipped
+  change or a mismatch now rolls back both writes and returns an error.
+  The caller needs read access to `axa_queue` and `axa_job_acts`.
 - Slow outbox decisions and failed recovery records now get the full
   `hold_interval`. Rerun `SETUP_STATEMENTS` before using `connect_existing`
   to update the hold guard. Time spent waiting for the working row no
