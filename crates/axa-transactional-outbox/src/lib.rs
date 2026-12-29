@@ -1153,6 +1153,10 @@ mod tests {
             Refused::NotATenant.to_string(),
             "the outbox event's tenant is not a tenant id"
         );
+        assert_eq!(
+            Refused::InFlight.to_string(),
+            "the outbox event is being published: erase it again later"
+        );
     }
 
     #[test]

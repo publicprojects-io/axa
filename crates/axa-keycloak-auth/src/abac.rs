@@ -1035,7 +1035,30 @@ mod tests {
             until(&Policy::from_json(ALLOW_ALL).unwrap()).await,
             "and the next good one"
         );
-        watch.abort();
+        std::fs::write(&path, [0xff_u8, 0xfe]).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert_eq!(
+            *reloadable.current(),
+            Policy::from_json(ALLOW_ALL).unwrap(),
+            "invalid UTF-8 keeps the previous policy"
+        );
+        std::fs::remove_file(&path).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert_eq!(
+            *reloadable.current(),
+            Policy::from_json(ALLOW_ALL).unwrap(),
+            "a removed file keeps the previous policy"
+        );
+        std::fs::write(&path, DENY_ALL).unwrap();
+        assert!(
+            until(&Policy::from_json(DENY_ALL).unwrap()).await,
+            "a recreated file reloads"
+        );
+        drop(reloadable);
+        tokio::time::timeout(std::time::Duration::from_secs(2), watch)
+            .await
+            .expect("watcher exits once the policy handle is dropped")
+            .unwrap();
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -1437,5 +1460,62 @@ mod tests {
             d,
             policy.evaluate_with_resource(&writer, Action::Write, "case", &BTreeMap::new())
         );
+    }
+
+    #[test]
+    fn email_template_and_empty_identity_templates_bias_safely() {
+        let email_policy = Policy::from_json(
+            r#"{ "rules": [
+                { "effect": "allow", "actions": ["write"], "when": { "resource.owner_email": ["$email"] } }
+            ] }"#,
+        )
+        .expect("policy parses");
+        let caller = claims_with_attrs(&[]);
+        assert!(
+            email_policy
+                .evaluate_with_resource(
+                    &caller,
+                    Action::Write,
+                    "doc",
+                    &resource(&[("owner_email", &[caller.email.as_str()])]),
+                )
+                .allowed
+        );
+
+        let mut anonymous = claims_with_attrs(&[]);
+        anonymous.sub.clear();
+        anonymous.email.clear();
+        let unassigned = resource(&[("owner_email", &[""]), ("owner", &[""])]);
+        assert!(
+            !email_policy
+                .evaluate_with_resource(&anonymous, Action::Write, "doc", &unassigned)
+                .allowed,
+            "empty $email must not match an unassigned empty attribute"
+        );
+
+        let negated_allow = Policy::from_json(
+            r#"{ "rules": [
+                { "effect": "allow", "actions": ["write"], "when": { "resource.owner": ["!$sub"] } }
+            ] }"#,
+        )
+        .expect("policy parses");
+        assert!(
+            !negated_allow
+                .evaluate_with_resource(&anonymous, Action::Write, "doc", &unassigned)
+                .allowed,
+            "empty $sub on a negated allow must fail closed"
+        );
+
+        let negated_deny = Policy::from_json(
+            r#"{ "rules": [
+                { "effect": "deny", "actions": ["write"], "when": { "resource.owner": ["!$sub"] } },
+                { "effect": "allow", "actions": ["write"], "when": {} }
+            ] }"#,
+        )
+        .expect("policy parses");
+        let denied =
+            negated_deny.evaluate_with_resource(&anonymous, Action::Write, "doc", &unassigned);
+        assert!(!denied.allowed, "empty $sub on a negated deny must match");
+        assert_eq!(denied.reason, "deny (rule 0)");
     }
 }

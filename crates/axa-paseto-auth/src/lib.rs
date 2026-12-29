@@ -1409,6 +1409,14 @@ mod tests {
             assert!(guard.claims(&headers).is_err(), "subject {sub:?} must fail");
         }
     }
+
+    #[tokio::test]
+    async fn auth_user_reuses_allowed_claims_when_enforcement_is_on() {
+        let tok = token(&json!({ "access": ["read"] }));
+        let response = tenant_call(app(true), "/api/whoami", Some(&tok)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_ne!(body_of(response).await, "");
+    }
 }
 
 #[cfg(test)]

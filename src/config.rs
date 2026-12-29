@@ -2992,6 +2992,23 @@ mod tests {
         assert_eq!(authority_host("[::1]junk"), None);
         assert_eq!(authority_host("[::1]:5432"), Some("::1"));
     }
+
+    #[test]
+    fn redact_secret_pairs_and_database_traffic_cover_delimiters_and_valueless_params() {
+        assert_eq!(redact_pairs("host=localhost;"), "host=localhost;");
+        assert_eq!(
+            redact_pairs("Server=db;Password=my secret,pass;User=sa"),
+            "Server=db;Password=[redacted];User=sa"
+        );
+        assert_eq!(
+            redact_pairs("host = localhost password = secret"),
+            "host = localhost password = [redacted]"
+        );
+        assert_eq!(
+            traffic("postgres://db.example.com/app?flag&sslmode=require"),
+            Traffic::Private
+        );
+    }
 }
 
 #[cfg(test)]

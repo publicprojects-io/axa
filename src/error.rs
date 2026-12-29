@@ -1985,4 +1985,27 @@ mod tests {
         let (status, _) = problem_of(Error::from(err)).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     }
+
+    #[tokio::test]
+    async fn error_response_and_adapter_unavailability_edge_branches() {
+        #[cfg(has_sqlx)]
+        assert!(!sqlx_unavailable(&sqlx::Error::RowNotFound));
+
+        #[cfg(has_seaorm)]
+        {
+            assert!(seaorm_sqlx(&sea_orm::DbErr::Custom("other".into())).is_none());
+            assert!(seaorm_unavailable(&sea_orm::DbErr::Conn(
+                sea_orm::RuntimeErr::Internal("down".into()),
+            )));
+        }
+
+        #[cfg(feature = "queue")]
+        {
+            let retry =
+                axa_postgres_job_queue::RetryAfter::new(std::time::Duration::from_secs(5), "busy")
+                    .unwrap();
+            let (status, _) = problem_of(Error::RetryAfter(retry)).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
 }

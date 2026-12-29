@@ -782,6 +782,12 @@ mod tests {
             settings_from_lookup("ORG", &env(&with_realm)).is_err(),
             "bad role map"
         );
+        with_realm.pop();
+        with_realm.push(("ORG_KEYCLOAK_REQUIRE_VERIFIED_EMAIL", "maybe"));
+        assert!(
+            settings_from_lookup("ORG", &env(&with_realm)).is_err(),
+            "bad require_verified_email boolean"
+        );
     }
 
     #[test]
@@ -816,6 +822,8 @@ mod tests {
         assert!(!err.contains("hunter2"), "{err}");
         s.url = "http://127.0.0.2:8080".into();
         assert!(s.validate().is_ok(), "127.0.0.2 loopback http is allowed");
+        s.url = "http:opaque".into();
+        assert!(s.validate().is_err(), "url without a host is refused");
     }
 
     #[test]
@@ -862,5 +870,40 @@ mod tests {
         let client = http_client(&base.parse().unwrap()).unwrap();
         let answer = client.get(format!("{base}/keys")).send().await.unwrap();
         assert_eq!(answer.status().as_u16(), 307);
+    }
+
+    #[test]
+    fn an_empty_subject_is_rejected() {
+        let mut t = token(vec![]);
+        t.subject = "   ".to_string();
+        let err = claims_from_token(&t, &settings()).unwrap_err();
+        assert!(matches!(err, VerifyError::Claim(ref msg) if msg.contains("subject")));
+    }
+
+    #[tokio::test]
+    async fn ready_reports_the_last_fetch_failure_when_the_realm_is_unreachable() {
+        use axum::{Router, http::StatusCode};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().fallback(|| async { StatusCode::INTERNAL_SERVER_ERROR });
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut s = settings();
+        s.url = base;
+        let verifier = KeycloakVerifier::new(s).unwrap();
+        // Trigger a verification attempt so the discovery task runs and records its error.
+        let _ = verifier.verify("not-a-jwt").await;
+        let mut message = String::new();
+        for _ in 0_i32..200_i32 {
+            let err = verifier.ready().unwrap_err().to_string();
+            if !err.contains("have not been fetched yet") {
+                message = err;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_ne!(
+            message, "",
+            "ready() should surface the last discovery failure"
+        );
     }
 }

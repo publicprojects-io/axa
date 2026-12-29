@@ -745,6 +745,14 @@ mod tests {
             bearer_token(&headers).unwrap_err().0,
             StatusCode::UNAUTHORIZED
         );
+        headers.insert(
+            AUTHORIZATION,
+            axum::http::HeaderValue::from_bytes(b"Bearer \xff").unwrap(),
+        );
+        assert_eq!(
+            bearer_token(&headers).unwrap_err().0,
+            StatusCode::UNAUTHORIZED
+        );
         let cfg = config().destructive_post_suffix("/");
         assert_eq!(derive_action(&Method::POST, "/a", &cfg), Action::Write);
         assert!(!cfg.is_public("/swagger-ui/%2e%2e/secret"));

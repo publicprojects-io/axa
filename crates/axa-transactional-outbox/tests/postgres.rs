@@ -5428,3 +5428,171 @@ async fn restarting_an_old_relay_cannot_restore_the_old_time_guards() {
         assert_eq!(outcomes(&pool, &event).await, ["claimed"]);
     }
 }
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_tampered_event_whose_record_fails_waits_and_fails_once_recorded() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(OutboxOptions {
+        hold_interval: Duration::from_millis(50),
+        ..quick()
+    })
+    .await;
+    let event = add(&pool, "tampered").await;
+    tamper(
+        &pool,
+        "axa_outbox_payloads",
+        "axa_outbox_payloads_guard",
+        "UPDATE axa_outbox_payloads SET payload = '{\"key\": \"changed\"}' WHERE event_id = $1",
+        &event,
+    )
+    .await;
+    let batch = outbox
+        .claim(
+            decide::deliver_all,
+            async |_attempt: &Attempt, _conn: &mut PgConnection| {
+                Err(sqlx::Error::Protocol("audit unavailable".into()))
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch.len(), 0);
+    assert_eq!(outcomes(&pool, &event).await, Vec::<String>::new());
+    let recheck: Option<bool> = sqlx::query_scalar(
+        "SELECT recheck_at IS NOT NULL FROM axa_outbox_owed WHERE event_id = $1",
+    )
+    .bind(event.event_id)
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_eq!(recheck, Some(true));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let batch = outbox
+        .claim(decide::deliver_all, record::nothing)
+        .await
+        .unwrap();
+    assert_eq!(batch.len(), 0);
+    assert_eq!(outcomes(&pool, &event).await, ["failed"]);
+    assert_eq!(outbox.stats().await.unwrap().tampered, 1);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn failed_refuses_a_claimed_event_with_zero_attempts() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    let event = add(&pool, "zero").await;
+    let mut claimed = take(&outbox).await.pop().unwrap();
+    claimed.attempts = 0_i32;
+    let mut tx = pool.begin().await.unwrap();
+    let error = outbox
+        .failed(&mut tx, &claimed, "rejected")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, sqlx::Error::Protocol(_)), "{error:?}");
+    tx.rollback().await.unwrap();
+    assert_eq!(outcomes(&pool, &event).await, ["claimed"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_missing_lease_logs_a_heartbeat_warning_without_stopping_the_relay() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(OutboxOptions {
+        heartbeat_interval: Duration::from_millis(30),
+        ..quick()
+    })
+    .await;
+    let event = add(&pool, "lease-gone").await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (stop, stopped) = watch::channel(false);
+    let relay = tokio::spawn({
+        let started = started.clone();
+        let release = release.clone();
+        outbox.run(
+            decide::deliver_all,
+            move |_claimed| {
+                let started = started.clone();
+                let release = release.clone();
+                async move {
+                    started.notify_one();
+                    release.notified().await;
+                    Ok(())
+                }
+            },
+            record::nothing,
+            stopped,
+        )
+    });
+    started.notified().await;
+    // Remove the lease row while the publish is in flight so the next heartbeat
+    // renews zero rows, logs a warning, and lets the publish finish cleanly.
+    sqlx::query("DELETE FROM axa_outbox_leases")
+        .execute(&pool)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    release.notify_one();
+    until("delivered", async || {
+        outcomes(&pool, &event).await == ["claimed", "delivered"]
+    })
+    .await;
+    stop.send(true).unwrap();
+    relay.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_late_rejection_from_a_lost_claim_does_not_overwrite_its_replacement() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(OutboxOptions {
+        max_attempts: 2,
+        ..quick()
+    })
+    .await;
+    let event = add(&pool, "late-reject").await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (stop, stopped) = watch::channel(false);
+    let relay = tokio::spawn({
+        let started = started.clone();
+        let release = release.clone();
+        outbox.run(
+            decide::deliver_all,
+            move |_claimed| {
+                let started = started.clone();
+                let release = release.clone();
+                async move {
+                    started.notify_one();
+                    release.notified().await;
+                    Err(Failure::rejected("too_late"))
+                }
+            },
+            record::nothing,
+            stopped,
+        )
+    });
+    started.notified().await;
+    // Expire the lease and let a second relay recover and hold the replacement claim.
+    sqlx::query("UPDATE axa_outbox_leases SET heard_at = now() - interval '2 hours'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let replacement = Outbox::connect_existing(&uri(), quick()).await.unwrap();
+    let second_batch = take(&replacement).await;
+    assert_eq!(second_batch.len(), 1);
+    assert_eq!(
+        outcomes(&pool, &event).await,
+        ["claimed", "lost", "claimed"]
+    );
+    // Now the original relay's publish rejects late and settles with no attempt written.
+    release.notify_one();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    stop.send(true).unwrap();
+    relay.await.unwrap();
+    assert_eq!(
+        outcomes(&pool, &event).await,
+        ["claimed", "lost", "claimed"]
+    );
+}

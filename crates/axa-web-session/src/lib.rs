@@ -1262,6 +1262,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fresh_ids_deduplicates_and_evicts_oldest_at_capacity() {
+        let mut fresh = FreshIds::default();
+        fresh.insert("dup".to_string());
+        fresh.insert("dup".to_string());
+        assert_eq!(fresh.order.len(), 1);
+        assert!(fresh.take("dup"));
+        assert!(!fresh.take("dup"));
+
+        let mut bounded = FreshIds::default();
+        for n in 0_usize..=MAX_FRESH_IDS {
+            bounded.insert(format!("id-{n}"));
+        }
+        assert_eq!(bounded.order.len(), MAX_FRESH_IDS);
+        assert!(!bounded.take("id-0"));
+        assert!(bounded.take(&format!("id-{MAX_FRESH_IDS}")));
+
+        let generator = FreshIdGenerator::default();
+        assert_eq!(format!("{generator:?}"), "FreshIdGenerator");
+    }
+
+    #[tokio::test]
+    async fn scope_service_clone_debug_and_deadline_passthrough_without_session() {
+        use tower::{Layer as _, Service as _};
+
+        let options = SessionOptions::development();
+        let scope = SessionScope {
+            store: store(Some(Nothing), &options).await.expect("a store"),
+            cookie_name: options.cookie_name.clone(),
+            live: Live::default(),
+        };
+        let scoped = scope.layer("inner");
+        let cloned = scoped.clone();
+        assert!(format!("{cloned:?}").contains("SessionScopeService"));
+
+        let deadline = super::SignInDeadline::<super::SessionNullPool> {
+            lifetime_ms: 90_000,
+            store_every_visitor: false,
+            signed_cookies: false,
+            cookie_name: "session".to_string(),
+            table_name: "sessions".to_string(),
+            fresh_ids: std::sync::Arc::default(),
+            pool: std::marker::PhantomData,
+        };
+        let mut service = deadline.layer(tower::service_fn(|_req: http::Request<()>| async {
+            Ok::<_, std::convert::Infallible>(http::Response::new(()))
+        }));
+        let response = service
+            .call(http::Request::new(()))
+            .await
+            .expect("infallible");
+        assert_eq!(response.status(), http::StatusCode::OK);
+    }
+
+    #[test]
     fn only_the_same_text_is_the_same() {
         assert!(same_text("abc", "abc"));
         assert!(!same_text("abc", "abd"));

@@ -1455,3 +1455,160 @@ async fn a_slow_commit_does_not_start_the_handler() {
     .await;
     assert_eq!(runs.count(), 0);
 }
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_streaming_body_over_the_limit_or_unreadable_is_refused() {
+    struct FailingBody;
+    impl axum::body::HttpBody for FailingBody {
+        type Data = axum::body::Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            std::task::Poll::Ready(Some(Err(std::io::Error::other("stream failed"))))
+        }
+    }
+
+    let pool = pool().await;
+    let runs = Runs::default();
+    let app = app(keys(&pool).max_request_bytes(4), &runs);
+
+    // Unknown-size stream exceeding `max_request_bytes` bypasses the `size_hint`
+    // fast path and hits `to_bytes` length-limit refusal.
+    let too_big = Body::from_stream(Body::from("123456").into_data_stream());
+    let request = Request::post("/things")
+        .header("x-caller", "ana")
+        .header(HEADER, "stream-big")
+        .body(too_big)
+        .unwrap();
+    let refused = send(&app, request).await;
+    assert_problem(
+        refused,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "idempotency_body_too_large",
+    )
+    .await;
+
+    // Stream yielding an I/O error is refused as unreadable.
+    let request = Request::post("/things")
+        .header("x-caller", "ana")
+        .header(HEADER, "stream-err")
+        .body(Body::new(FailingBody))
+        .unwrap();
+    let refused = send(&app, request).await;
+    assert_problem(
+        refused,
+        StatusCode::BAD_REQUEST,
+        "idempotency_body_unreadable",
+    )
+    .await;
+    assert_eq!((runs.count(), rows(&pool).await), (0, 0));
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_lost_claim_stops_heartbeat_polling_and_a_failing_heartbeat_retries() {
+    let pool = pool().await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let keys = keys(&pool)
+        .rerun_abandoned_after(Duration::from_millis(300))
+        .unwrap();
+    let app = Router::new()
+        .route(
+            "/slow",
+            post({
+                let started = started.clone();
+                let release = release.clone();
+                move || {
+                    let started = started.clone();
+                    let release = release.clone();
+                    async move {
+                        started.notify_one();
+                        release.notified().await;
+                        (StatusCode::CREATED, "done")
+                    }
+                }
+            }),
+        )
+        .layer(from_fn_with_state(keys.clone(), idempotent));
+
+    // 1. A deleted claim stops heartbeat polling (`rows_affected() == 0`).
+    let mut first = tokio::spawn({
+        let app = app.clone();
+        async move { send(&app, write("/slow", "ana", Some("lost-beat"), "x")).await }
+    });
+    wait_for_start(&started, &mut first).await;
+    sqlx::query("DELETE FROM axa_idempotency WHERE key = 'lost-beat'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    release.notify_one();
+    assert_eq!(first.await.unwrap().status(), StatusCode::CREATED);
+
+    // 2. A transient heartbeat database error is logged and retried.
+    let mut second = tokio::spawn({
+        let app = app.clone();
+        async move { send(&app, write("/slow", "ana", Some("err-beat"), "x")).await }
+    });
+    wait_for_start(&started, &mut second).await;
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION axa_test_refuse_beat() RETURNS trigger
+         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'heartbeat refused'; END $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER axa_test_refuse_beat BEFORE UPDATE ON axa_idempotency
+         FOR EACH ROW WHEN (NEW.state = 'running')
+         EXECUTE FUNCTION axa_test_refuse_beat()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    sqlx::query("DROP FUNCTION axa_test_refuse_beat() CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    release.notify_one();
+    assert_eq!(second.await.unwrap().status(), StatusCode::CREATED);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_failed_release_still_returns_the_handlers_error() {
+    let pool = pool().await;
+    let app = Router::new()
+        .route(
+            "/fail",
+            post(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+        )
+        .layer(from_fn_with_state(keys(&pool), idempotent));
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION axa_test_refuse_delete() RETURNS trigger
+         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'delete refused'; END $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER axa_test_refuse_delete BEFORE DELETE ON axa_idempotency
+         FOR EACH ROW EXECUTE FUNCTION axa_test_refuse_delete()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let answer = send(&app, write("/fail", "ana", Some("fail-release"), "x")).await;
+    sqlx::query("DROP FUNCTION axa_test_refuse_delete() CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}

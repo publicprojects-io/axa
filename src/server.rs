@@ -2341,4 +2341,15 @@ mod tests {
         );
         drop(taken);
     }
+
+    #[tokio::test]
+    async fn survive_returns_on_ok_and_waits_forever_on_signal_install_error() {
+        survive("SIGTERM", Ok(())).await;
+        let result = tokio::time::timeout(
+            Duration::from_millis(20),
+            survive("SIGTERM", Err(std::io::Error::other("no signal"))),
+        )
+        .await;
+        assert!(result.is_err(), "an install error must stay pending");
+    }
 }

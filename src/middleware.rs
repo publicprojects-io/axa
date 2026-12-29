@@ -2899,6 +2899,38 @@ mod tests {
         assert!(empty.is_end_stream());
         assert_eq!(empty.size_hint().exact(), Some(0));
     }
+
+    #[test]
+    fn cross_site_guard_fails_closed_on_non_utf8_origin_host_and_upgrade_headers() {
+        let allowed = CrossSite {
+            origins: vec!["https://app.example.com".to_string()],
+            any_origin: false,
+            paths: Vec::new(),
+            hsts: false,
+        };
+        let bad_origin = http::Request::post("/api/items")
+            .header(
+                header::ORIGIN,
+                HeaderValue::from_bytes(b"https://a\xff").unwrap(),
+            )
+            .body(Body::empty())
+            .unwrap();
+        assert!(!allowed.allows(&bad_origin));
+
+        let bad_host = http::Request::post("/api/items")
+            .header(header::ORIGIN, "https://app.example.com")
+            .header(header::HOST, HeaderValue::from_bytes(b"a\xff").unwrap())
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            cross_site_refusal(&bad_host, false),
+            Some("origin_mismatch")
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::UPGRADE, HeaderValue::from_bytes(b"\xff").unwrap());
+        assert!(is_websocket_upgrade(&headers));
+    }
 }
 
 #[cfg(test)]
