@@ -3855,4 +3855,36 @@ mod tests {
             .expect("the loop stopped instead of waiting out its gap");
         assert_eq!(rounds.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
+
+    #[test]
+    fn schedule_debug_and_overlong_cron_pattern_are_handled() {
+        let every = Schedule::every(
+            "heartbeat",
+            Duration::from_secs(30),
+            NewJob::new("Ping", serde_json::Value::Null),
+        )
+        .unwrap();
+        let shown = format!("{every:?}");
+        assert!(shown.starts_with("Schedule {"), "{shown}");
+        assert!(shown.contains("heartbeat"), "{shown}");
+        assert!(shown.contains("interval: Some("), "{shown}");
+
+        let cron = Schedule::cron(
+            "nightly",
+            "0 2 * * *",
+            NewJob::new("Sweep", serde_json::Value::Null),
+        )
+        .unwrap();
+        let shown = format!("{cron:?}");
+        assert!(shown.contains("cron: Some(\"0 2 * * *\")"), "{shown}");
+
+        let too_long = "0 ".repeat(130);
+        let err = Schedule::cron(
+            "long",
+            &too_long,
+            NewJob::new("Sweep", serde_json::Value::Null),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Schedule(ref msg) if msg.contains("255")));
+    }
 }

@@ -627,4 +627,17 @@ mod tests {
         assert_eq!(method_label(&made_up), "_OTHER");
         assert_eq!(method_label(&Method::GET), "GET");
     }
+
+    #[test]
+    fn config_from_env_and_disabled_telemetry_are_no_ops() {
+        let env_cfg = Config::from_env("svc", "1.0.0");
+        assert_eq!(env_cfg.service_version, "1.0.0");
+
+        let telemetry = start(&Config::new("svc", "1.0.0")).unwrap();
+        assert!(!telemetry.exporting());
+        assert_eq!(telemetry.layers().len(), 0);
+        let _metrics = telemetry.http_metrics();
+        telemetry.flush();
+        telemetry.shutdown();
+    }
 }
