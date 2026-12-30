@@ -50,7 +50,7 @@
 //! assert_eq!(action, Action::Destructive);
 //! ```
 
-use std::{future::Future, net::IpAddr, sync::Arc};
+use std::{future::Future, net::IpAddr, pin::Pin, sync::Arc};
 
 mod tenant;
 pub use tenant::{
@@ -304,6 +304,26 @@ pub fn bearer_token(headers: &HeaderMap) -> Result<&str, Rejection> {
     Ok(token)
 }
 
+/// Boxed future returned by [`TokenVerifier::verify`].
+pub type VerifyFuture<'a> = Pin<Box<dyn Future<Output = Result<Claims, String>> + Send + 'a>>;
+
+/// An additional bearer-token verifier registered on a [`Guard`], such as an OIDC
+/// JWT verifier.
+///
+/// Verifiers are checked in registration order before PASETO. The first verifier whose
+/// [`matches`](Self::matches) returns `true` owns the token: if its
+/// [`verify`](Self::verify) fails, the request is refused with `401` immediately and
+/// never falls through to another verifier or to PASETO.
+pub trait TokenVerifier: Send + Sync {
+    /// Fast, non-cryptographic routing predicate deciding whether this verifier should
+    /// verify `token` (for example, a non-PASETO JWT whose unverified `iss` equals the
+    /// verifier's configured issuer).
+    fn matches(&self, token: &str) -> bool;
+
+    /// Cryptographically verify `token` and return normalized ABAC [`Claims`].
+    fn verify<'a>(&'a self, token: &'a str) -> VerifyFuture<'a>;
+}
+
 /// A service's guard: its config plus its live verifier and policy.
 ///
 /// The verifier and policy are the reloadable holders, so a rotated key set or
@@ -311,6 +331,7 @@ pub fn bearer_token(headers: &HeaderMap) -> Result<&str, Rejection> {
 pub struct Guard {
     config: GuardConfig,
     verifier: Arc<ReloadableVerifier>,
+    verifiers: Vec<Arc<dyn TokenVerifier>>,
     policy: Arc<ReloadablePolicy>,
     honoured: Vec<String>,
 }
@@ -351,9 +372,22 @@ impl Guard {
         Self {
             config,
             verifier,
+            verifiers: Vec::new(),
             policy,
             honoured: Vec::new(),
         }
+    }
+
+    /// Register an additional async bearer-token verifier, such as an OIDC JWT
+    /// verifier, evaluated under the same policy, obligations, and tenant rules.
+    ///
+    /// Registered verifiers are checked in order before PASETO. The first whose
+    /// [`TokenVerifier::matches`] returns `true` owns the token; a failure from that
+    /// verifier returns `401` without falling through to later verifiers or PASETO.
+    #[must_use]
+    pub fn with_verifier(mut self, verifier: Arc<dyn TokenVerifier>) -> Self {
+        self.verifiers.push(verifier);
+        self
     }
 
     /// Declare the obligations this service carries out, reading them from [`Allowed`].
@@ -375,7 +409,10 @@ impl Guard {
         &self.config
     }
 
-    /// Verify the bearer token in `headers`.
+    /// Verify the bearer token in `headers` using the PASETO verifier synchronously.
+    ///
+    /// Use [`Guard::verify_claims`] when additional async verifiers have been
+    /// registered via [`Guard::with_verifier`].
     ///
     /// # Errors
     ///
@@ -386,6 +423,37 @@ impl Guard {
             tracing::debug!(%error, "bearer token refused");
             invalid_token()
         })?;
+        if claims.sub.trim().is_empty() {
+            tracing::debug!("bearer token refused: empty subject");
+            return Err(invalid_token());
+        }
+        Ok(claims)
+    }
+
+    /// Verify the bearer token in `headers`, dispatching to the first registered
+    /// [`TokenVerifier`] whose [`matches`](TokenVerifier::matches) returns `true`, or
+    /// to the PASETO verifier when none match.
+    ///
+    /// Once a registered verifier matches, a verification failure returns `401`
+    /// immediately without falling through to later verifiers or PASETO.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `401` when the token is missing, does not verify, or has a blank
+    /// subject.
+    pub async fn verify_claims(&self, headers: &HeaderMap) -> Result<Claims, Rejection> {
+        let token = bearer_token(headers)?;
+        let claims = if let Some(verifier) = self.verifiers.iter().find(|v| v.matches(token)) {
+            verifier.verify(token).await.map_err(|error| {
+                tracing::debug!(%error, "bearer token refused by registered verifier");
+                invalid_token()
+            })?
+        } else {
+            self.verifier.current().verify(token).map_err(|error| {
+                tracing::debug!(%error, "bearer token refused");
+                invalid_token()
+            })?
+        };
         if claims.sub.trim().is_empty() {
             tracing::debug!("bearer token refused: empty subject");
             return Err(invalid_token());
@@ -435,22 +503,44 @@ impl Guard {
             .map_err(|refused| refused.logged(None))
     }
 
-    fn check(
+    /// Decide one request asynchronously across PASETO and any verifiers registered
+    /// with [`Guard::with_verifier`]. A refusal is logged, as `auth_refused`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `401` for a missing or bad credential, and `403` when the policy
+    /// denies a valid credential or an obligation is not declared.
+    pub async fn enforce_async(
         &self,
         method: &Method,
         path: &str,
         headers: &HeaderMap,
-    ) -> Result<Option<Allowed>, Refused> {
-        if !self.config.require_auth || self.config.is_public(path) {
-            return Ok(None);
-        }
-        let action = derive_action(method, path, &self.config);
-        let claims = self.claims(headers).map_err(|rejection| Refused {
-            rejection,
-            subject: None,
-            reason: None,
-            action,
-        })?;
+    ) -> Result<(), Rejection> {
+        self.authorize_async(method, path, headers)
+            .await
+            .map(|_| ())
+    }
+
+    /// Decide one request asynchronously across PASETO and any verifiers registered
+    /// with [`Guard::with_verifier`], returning what was allowed or `None` for a public
+    /// path or with enforcement off. A refusal is logged, as `auth_refused`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `401` for a missing or bad credential, and `403` when the policy
+    /// denies a valid credential or an obligation is not declared.
+    pub async fn authorize_async(
+        &self,
+        method: &Method,
+        path: &str,
+        headers: &HeaderMap,
+    ) -> Result<Option<Allowed>, Rejection> {
+        self.check_async(method, path, headers)
+            .await
+            .map_err(|refused| refused.logged(None))
+    }
+
+    fn evaluate_claims(&self, claims: Claims, action: Action) -> Result<Allowed, Refused> {
         let decision = self.decide(&claims, action);
         let refusal = if decision.allowed {
             decision
@@ -469,7 +559,48 @@ impl Guard {
                 action,
             });
         }
-        Ok(Some(Allowed { claims, decision }))
+        Ok(Allowed { claims, decision })
+    }
+
+    fn check(
+        &self,
+        method: &Method,
+        path: &str,
+        headers: &HeaderMap,
+    ) -> Result<Option<Allowed>, Refused> {
+        if !self.config.require_auth || self.config.is_public(path) {
+            return Ok(None);
+        }
+        let action = derive_action(method, path, &self.config);
+        let claims = self.claims(headers).map_err(|rejection| Refused {
+            rejection,
+            subject: None,
+            reason: None,
+            action,
+        })?;
+        self.evaluate_claims(claims, action).map(Some)
+    }
+
+    async fn check_async(
+        &self,
+        method: &Method,
+        path: &str,
+        headers: &HeaderMap,
+    ) -> Result<Option<Allowed>, Refused> {
+        if !self.config.require_auth || self.config.is_public(path) {
+            return Ok(None);
+        }
+        let action = derive_action(method, path, &self.config);
+        let claims = self
+            .verify_claims(headers)
+            .await
+            .map_err(|rejection| Refused {
+                rejection,
+                subject: None,
+                reason: None,
+                action,
+            })?;
+        self.evaluate_claims(claims, action).map(Some)
     }
 }
 
@@ -516,7 +647,8 @@ pub async fn middleware(
     next: Next,
 ) -> Response {
     let decision = guard
-        .check(request.method(), request.uri().path(), request.headers())
+        .check_async(request.method(), request.uri().path(), request.headers())
+        .await
         .map_err(|refused| refused.logged(request.extensions().get::<IpAddr>().copied()));
     match decision {
         Ok(allowed) => {
@@ -539,10 +671,6 @@ pub struct AuthUser(pub Claims);
 impl<S: Send + Sync> FromRequestParts<S> for AuthUser {
     type Rejection = Rejection;
 
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "the trait declares the method async; the lint is newer than the minimum Rust"
-    )]
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
         // Already verified for this request, so there is no need to do it twice.
         if let Some(allowed) = parts.extensions.get::<Allowed>() {
@@ -554,15 +682,19 @@ impl<S: Send + Sync> FromRequestParts<S> for AuthUser {
             .extensions
             .get::<Arc<Guard>>()
             .ok_or_else(invalid_token)?;
-        guard.claims(&parts.headers).map(Self).map_err(|rejection| {
-            Refused {
-                rejection,
-                subject: None,
-                reason: None,
-                action: derive_action(&parts.method, parts.uri.path(), &guard.config),
-            }
-            .logged(parts.extensions.get::<IpAddr>().copied())
-        })
+        guard
+            .verify_claims(&parts.headers)
+            .await
+            .map(Self)
+            .map_err(|rejection| {
+                Refused {
+                    rejection,
+                    subject: None,
+                    reason: None,
+                    action: derive_action(&parts.method, parts.uri.path(), &guard.config),
+                }
+                .logged(parts.extensions.get::<IpAddr>().copied())
+            })
     }
 }
 
@@ -1434,6 +1566,159 @@ mod tests {
         assert!(!cfg.is_public("/docs/%2z"));
         assert!(!cfg.is_public("/docs/%z2"));
         assert!(!cfg.is_public("/docs/%+a"));
+    }
+
+    struct StubVerifier {
+        prefix: &'static str,
+        outcome: Result<Claims, &'static str>,
+    }
+
+    impl TokenVerifier for StubVerifier {
+        fn matches(&self, token: &str) -> bool {
+            token.starts_with(self.prefix)
+        }
+
+        fn verify<'a>(&'a self, _token: &'a str) -> VerifyFuture<'a> {
+            let result = self.outcome.clone().map_err(str::to_string);
+            Box::pin(async move { result })
+        }
+    }
+
+    fn stub_claims(sub: &str, access: &str, tenant: &str) -> Claims {
+        let mut attrs = std::collections::BTreeMap::new();
+        attrs.insert("access".to_string(), vec![access.to_string()]);
+        attrs.insert("tenant".to_string(), vec![tenant.to_string()]);
+        Claims {
+            sub: sub.to_string(),
+            email: "oidc@example.com".to_string(),
+            name: "OIDC User".to_string(),
+            iss: "https://idp.example.org".to_string(),
+            aud: AUDIENCE.to_string(),
+            exp: FAR_FUTURE,
+            iat: IAT,
+            nbf: None,
+            sid: String::new(),
+            scope: Vec::new(),
+            roles: Vec::new(),
+            attrs,
+        }
+    }
+
+    #[tokio::test]
+    async fn registered_verifiers_dispatch_before_paseto_without_fallthrough_and_share_policy() {
+        let g = Arc::new(
+            Guard::new(
+                config(true),
+                verifier(),
+                Arc::new(ReloadablePolicy::new(Policy::default_policy())),
+            )
+            .with_verifier(Arc::new(StubVerifier {
+                prefix: "fail.",
+                outcome: Err("bad signature"),
+            }))
+            .with_verifier(Arc::new(StubVerifier {
+                prefix: "fail.",
+                outcome: Ok(stub_claims("u-2", "admin", "acme")),
+            }))
+            .with_verifier(Arc::new(StubVerifier {
+                prefix: "oidc.",
+                outcome: Ok(stub_claims("u-oidc", "write", "acme")),
+            }))
+            .with_verifier(Arc::new(StubVerifier {
+                prefix: "blank.",
+                outcome: Ok(stub_claims("   ", "admin", "acme")),
+            })),
+        );
+
+        let router = Router::new()
+            .route(
+                "/api/places",
+                get(|tenant: Tenant| async move { tenant.as_str().to_string() })
+                    .post(|| async { "created" }),
+            )
+            .route(
+                "/api/places/1",
+                axum::routing::delete(|| async { "deleted" }),
+            )
+            .route("/api/whoami", get(whoami))
+            .layer(from_fn_with_state(Arc::clone(&g), middleware));
+
+        // OIDC token passes read, write, Tenant, AuthUser, and is denied delete by shared policy.
+        let res = tenant_call(router.clone(), "/api/places", Some("oidc.valid")).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(body_of(res).await, "acme");
+        assert_eq!(
+            status(router.clone(), "POST", "/api/places", Some("oidc.valid")).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status(
+                router.clone(),
+                "DELETE",
+                "/api/places/1",
+                Some("oidc.valid")
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+
+        // Zero fallthrough: "fail." hits first_fail and returns 401 without calling second_catchall.
+        assert_eq!(
+            status(router.clone(), "GET", "/api/places", Some("fail.tok")).await,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Blank subject from registered verifier is still refused as 401.
+        assert_eq!(
+            status(router.clone(), "GET", "/api/places", Some("blank.tok")).await,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // PASETO tokens still work through the same guard.
+        let paseto_tok = token(&json!({ "access": ["write"], "tenant": ["globex"] }));
+        let res = tenant_call(router.clone(), "/api/places", Some(&paseto_tok)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(body_of(res).await, "globex");
+
+        // authorize_async / enforce_async match middleware decisions.
+        let oidc_headers = bearing("oidc.valid");
+        assert!(
+            g.enforce_async(&Method::POST, "/api/places", &oidc_headers)
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            g.enforce_async(&Method::DELETE, "/api/places/1", &oidc_headers)
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert!(
+            g.authorize_async(&Method::GET, "/metrics.prom", &HeaderMap::new())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // AuthUser verifies registered verifier even with enforcement off.
+        let off_guard = Arc::new(
+            Guard::new(
+                config(false),
+                verifier(),
+                Arc::new(ReloadablePolicy::new(Policy::default_policy())),
+            )
+            .with_verifier(Arc::new(StubVerifier {
+                prefix: "oidc.",
+                outcome: Ok(stub_claims("u-oidc", "read", "acme")),
+            })),
+        );
+        let off_router = Router::new()
+            .route("/api/whoami", get(whoami))
+            .layer(from_fn_with_state(off_guard, middleware));
+        let res = tenant_call(off_router, "/api/whoami", Some("oidc.valid")).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(body_of(res).await, "\"oidc@example.com\"");
     }
 }
 
