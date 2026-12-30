@@ -1280,6 +1280,7 @@ AXA_TEST_DB_URL=postgres://... cargo test -p axa-postgres-diesel -- --ignored --
 AXA_TEST_DB_URL=postgres://... cargo test -p axa-postgres-toasty -- --ignored --test-threads=1
 AXA_TEST_DB_URL=postgres://... cargo test -p axa-web-session --all-features -- --ignored --test-threads=1
 AXA_TEST_DB_URL=postgres://... cargo test -p axa-idempotency-key -- --ignored --test-threads=1
+AXA_TEST_DB_URL=postgres://... cargo test -p axa-audit-log -- --ignored --test-threads=1
 AXA_TEST_DB_URL=postgres://... cargo test --features idempotency --test main -- --ignored --test-threads=1 idempotency::
 AXA_TEST_MYSQL_URL=mysql://... cargo test -p axa-mysql-job-queue -- --ignored --test-threads=1
 AXA_TEST_MYSQL_URL=mysql://... cargo test -p axa-mysql-sqlx -- --ignored --test-threads=1

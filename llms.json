@@ -134,6 +134,10 @@
       "crate": "axa-keycloak-auth"
     },
     {
+      "name": "oidc",
+      "crate": "axa-oidc-auth"
+    },
+    {
       "name": "openapi",
       "crate": "axa-openapi-docs"
     },
@@ -162,6 +166,10 @@
       "crate": "axa-api-tokens"
     },
     {
+      "name": "audit-log",
+      "crate": "axa-audit-log"
+    },
+    {
       "name": "storage",
       "crate": "axa-storage-with-apache-arrow-and-aws"
     },
@@ -175,6 +183,10 @@
     },
     {
       "name": "paseto",
+      "crate": "axa-paseto-auth"
+    },
+    {
+      "name": "paseto-key-fetch",
       "crate": "axa-paseto-auth"
     },
     {
@@ -661,6 +673,20 @@
       "description": "Maud compile-time HTML templates with safe escaping and generic errors for Axum services.",
       "feature": "maud",
       "readme": "crates/axa-maud-templates/README.md"
+    },
+    {
+      "name": "axa-oidc-auth",
+      "version": "0.1.0",
+      "description": "OIDC JWT access-token verification with JWKS discovery and role mapping for Axum services.",
+      "feature": "oidc",
+      "readme": "crates/axa-oidc-auth/README.md"
+    },
+    {
+      "name": "axa-audit-log",
+      "version": "0.1.0",
+      "description": "Tamper-evident hash-chained and optionally MAC-keyed append-only Postgres audit log for Axum services.",
+      "feature": "audit-log",
+      "readme": "crates/axa-audit-log/README.md"
     }
   ]
 }

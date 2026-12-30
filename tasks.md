@@ -5,6 +5,22 @@ change carries the spec edit, the code edit, and the test. **Effort** is S, M, o
 dependency** names a crate to raise first (P-6). **Sources** are the studies in
 [`spec/compare/`](spec/compare/index.md) that point to it.
 
+## ESM & PPM Extraction, 30 December 2026
+
+Server-side plumbing extracted from `enterprise-service-management` (ESM) and
+`project-portfolio-management` (PPM) after direct code comparison (owner approved
+`jsonwebtoken 12` with `aws_lc_rs`, zero-new-dep HKDF/HMAC-SHA256 audit MAC,
+`reqwest 0.13` with parsed HTTPS/loopback validation, and separate `axa-oidc-auth`
+crate under P-6).
+
+| Id | Status | Priority | Effort | Work and acceptance criteria |
+|---|---|---|---|---|
+| T-213 | Done, unreleased | High | M | **OIDC access-token verifier (`axa-oidc-auth`, feature `oidc`).** Discovery, JWKS caching and cooldown-gated unknown-`kid` refetch, asymmetric-only alg allow-list, numeric time-claim checks, role-claim + `ROLE_MAP`/`_FILE` mapping into `authentication_verifier::Claims`, `unverified_jwt_issuer`, and `TokenVerifier` impl (`OIDC-1`–`OIDC-4`). |
+| T-214 | Done, unreleased | High | S | **Multi-verifier `Guard` in `axa-paseto-auth`.** Added `TokenVerifier` trait, `Guard::with_verifier`, `verify_claims`, `authorize_async`, `enforce_async`, and async `middleware`/`AuthUser` dispatch with zero fallthrough once a verifier matches (`PST-20`). |
+| T-215 | Done, unreleased | High | M | **`_FILE` secret loading and PASETO key rotation polling.** Lifted `secret_from_lookup` / `secret_from_env` into zero-dependency `axa-environment` (`ENV-7`) with `axa::config::Settings::secret` delegating to it; added `axa-paseto-auth/key-fetch` (`axa` feature `paseto-key-fetch`) with `KeySetSource`, `load_verifier`, and shutdown-aware `spawn_key_refresh` (`PST-21`). |
+| T-216 | Done, unreleased | High | M | **Tenant RLS role transaction wrapper.** Added `begin_with_role` (`set_local_with_role` in Diesel) and `row_security_for_role` across all four Postgres adapters (`axa-postgres-sqlx`, `axa-postgres-seaorm`, `axa-postgres-diesel`, `axa-postgres-toasty`) plus `axa::db::require_row_security_for_role` (`SQX-16`, `SOR-8`, `DSL-10`, `TOA-8`, `DB-9`). |
+| T-217 | Done, unreleased | High | M | **Tamper-evident audit log (`axa-audit-log`, feature `audit-log`).** Hash-chained per-scope Postgres audit log with append-only `BEFORE UPDATE OR DELETE` trigger (P-7), same-transaction `append` with `pg_advisory_xact_lock` (P-9), canonical JSON pre-image (`"a1"`), optional HKDF/HMAC-SHA256 `MacKeyRing` with active/retired key rotation and `_FILE` loading, and `verify_scope` with external `ChainHead` witness checkpoints (`AUD-1`–`AUD-4`). |
+
 ## Queue handoff, 29 December 2026
 
 **Completed, unreleased (stale recovery, schedule archiving, claim/result post-trigger checks, mail nested I/O, and T-197).**

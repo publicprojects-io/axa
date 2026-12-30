@@ -67,10 +67,13 @@ read. It needs Rust 1.99 or newer, on edition 2024.
 | MySQL through sqlx, SeaORM, Diesel, or Toasty | `mysql-sqlx`, `mysql-seaorm`, `mysql-diesel`, `mysql-toasty` |
 | SQLite through sqlx, SeaORM, or Diesel | `sqlite-sqlx`, `sqlite-seaorm`, `sqlite-diesel` |
 | Opaque API tokens kept as SHA-256 hashes, with scopes and expiry | `api-tokens` |
+| Tamper-evident hash-chained and optionally MAC-keyed append-only Postgres audit log | `audit-log` |
 | Zstd response compression and request decompression (builds C zstd) | `zstd` |
 | TLS that prefers the hybrid `X25519MLKEM768`. Not for SQL Server below `Encrypt=strict` | `post-quantum-cryptography` |
 | Keycloak bearer tokens and ABAC | `keycloak` |
-| PASETO bearer tokens and ABAC | `paseto` |
+| OIDC JWT bearer verification with JWKS discovery and role mapping (`axa::oidc`) | `oidc` |
+| PASETO bearer tokens, multi-verifier dispatch, and ABAC | `paseto` |
+| PASETO `_FILE`/HTTPS key-set loading and shutdown-aware rotation polling | `paseto-key-fetch` |
 | Browser sessions | `session` |
 | HTML templates | `maud`, checked by the compiler, with `maud = "0.28"` beside it, or `minijinja` (Jinja2) or `tera`, loaded from files |
 | Redis cache with mandatory expiry and a 32 MiB in-process option | `redis` |

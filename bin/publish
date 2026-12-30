@@ -77,9 +77,10 @@ if [ "$allow_age" = 1 ] && [ "$mode" != local ]; then
   exit 2
 fi
 
-# Every directory under crates/ is a crate of that name. axa-test goes last.
-subcrates=$(find crates -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | grep -v -x -e axa-problem -e axa-test | sort)
-order="axa-problem $subcrates"
+# Every directory under crates/ is a crate of that name. Base crates that other subcrates
+# depend on go first; axa-test goes last.
+subcrates=$(find crates -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | grep -v -x -e axa-environment -e axa-problem -e axa-postgres-sqlx -e axa-paseto-auth -e axa-test | sort)
+order="axa-environment axa-problem axa-postgres-sqlx axa-paseto-auth $subcrates"
 package=$(cargo pkgid -p axa)
 version=$(echo "$package" | sed 's/.*[#@]//')
 tag="v$version"

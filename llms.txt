@@ -177,7 +177,8 @@ SQLite Diesel shares named in-memory databases unless the URL requests a private
 
 ### Authentication
 
-- [axa-paseto-auth](crates/axa-paseto-auth/README.md) (feature `paseto`): PASETO bearer authentication, ABAC enforcement, and a tenant from the verified token, for Axum services
+- [axa-paseto-auth](crates/axa-paseto-auth/README.md) (feature `paseto`, and `paseto-key-fetch` for `_FILE`/HTTPS key-set loading and shutdown-aware rotation polling): PASETO bearer authentication, multi-verifier dispatch, ABAC enforcement, and a tenant from the verified token, for Axum services
+- [axa-oidc-auth](crates/axa-oidc-auth/README.md) (feature `oidc`): OIDC JWT access-token verification with discovery, JWKS caching/refetching, and role-claim mapping for `axa-paseto-auth::Guard`
 - [axa-keycloak-auth](crates/axa-keycloak-auth/README.md) (feature `keycloak`): Keycloak bearer authentication, ABAC enforcement, and a tenant from the verified token, for Axum services, standing alone
 
 ### Templates
@@ -195,6 +196,7 @@ SQLite Diesel shares named in-memory databases unless the URL requests a private
 - [axa-cursor-pagination](crates/axa-cursor-pagination/README.md) (feature `cursor-pagination`): Signed cursor pagination with ASCII next links, no total, and LIKE escaping for Axum services
 - [axa-http-client](crates/axa-http-client/README.md) (feature `http-client`): An outbound HTTP client that refuses private, loopback, link-local, and metadata addresses, after DNS and on every redirect
 - [axa-api-tokens](crates/axa-api-tokens/README.md) (feature `api-tokens`): Opaque API tokens with a prefix, kept only as a SHA-256 hash, with scopes, expiry, and last use.
+- [axa-audit-log](crates/axa-audit-log/README.md) (feature `audit-log`): Tamper-evident hash-chained and optionally HKDF/HMAC-SHA256 keyed append-only Postgres audit log with witness checkpoints
 - [axa-mail](crates/axa-mail/README.md) (feature `mail`): Mail over SMTP, file or memory transports. Production requires TLS. Failed NOOP checks can be retried. Rejected certificates and invalid TLS handshakes require attention
 - [axa-storage-with-apache-arrow-and-aws](crates/axa-storage-with-apache-arrow-and-aws/README.md) (feature `storage`): Object storage for Axum services over Apache Arrow's object_store: local disk, memory, and S3, refusing keys that climb out, with presigned URLs
 - [axa-webhooks](crates/axa-webhooks/README.md) (feature `webhooks`): Standard Webhooks signing and verifying, with HMAC-SHA256 and Ed25519 keys, for Axum services
