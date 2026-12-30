@@ -1,0 +1,35 @@
+[package]
+name = "axa-audit-log"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+authors = ["Joel Parker Henderson <joel@joelparkerhenderson.com>"]
+description = "Tamper-evident hash-chained and optionally MAC-keyed append-only Postgres audit log for Axum services."
+readme = "README.md"
+repository = "https://github.com/publicprojects-io/axa/"
+license = "MIT OR Apache-2.0 OR BSD-3-Clause OR GPL-2.0-only OR GPL-3.0-only OR OGL-UK-3.0 OR CC-BY-SA-4.0"
+keywords = ["axum", "audit", "postgres", "hash-chain", "hmac"]
+categories = ["web-programming::http-server", "database", "cryptography"]
+autotests = false
+
+[[test]]
+name = "postgres"
+path = "tests/postgres.rs"
+
+[dependencies]
+axa-environment = { version = "0.2.2", path = "../axa-environment" }
+axa-postgres-sqlx = { version = "0.2.5", path = "../axa-postgres-sqlx" }
+hkdf = "0.13"
+hmac = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11"
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-aws-lc-rs"] }
+thiserror = "2"
+zeroize = "1.9"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

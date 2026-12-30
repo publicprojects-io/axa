@@ -184,6 +184,8 @@ http-client = ["dep:axa-http-client"]
 webhooks = ["dep:axa-webhooks"]
 # Opaque API tokens kept as a SHA-256 hash, with scopes and expiry, as `axa::api_tokens`.
 api-tokens = ["dep:axa-api-tokens"]
+# Tamper-evident hash-chained and optionally MAC-keyed append-only Postgres audit log, as `axa::audit_log`.
+audit-log = ["dep:axa-audit-log", "dep:sqlx", "sqlx/postgres"]
 # Mail over SMTP, file, or memory transports, as `axa::mail`.
 mail = ["dep:axa-mail"]
 # Object storage on local disk, memory, or S3, as `axa::storage`.
@@ -236,6 +238,7 @@ axa-transactional-outbox = { version = "0.6.0", path = "crates/axa-transactional
 axa-cursor-pagination = { version = "0.1.7", path = "crates/axa-cursor-pagination", optional = true }
 axa-webhooks = { version = "0.1.6", path = "crates/axa-webhooks", optional = true }
 axa-api-tokens = { version = "0.1.2", path = "crates/axa-api-tokens", optional = true }
+axa-audit-log = { version = "0.1.0", path = "crates/axa-audit-log", optional = true }
 axa-http-client = { version = "0.2.5", path = "crates/axa-http-client", optional = true }
 axa-mail = { version = "0.1.8", path = "crates/axa-mail", optional = true }
 axa-storage-with-apache-arrow-and-aws = { version = "0.1.6", path = "crates/axa-storage-with-apache-arrow-and-aws", optional = true }

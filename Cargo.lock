@@ -581,6 +581,7 @@ dependencies = [
  "async-trait",
  "axa-accepts-version-negotiation",
  "axa-api-tokens",
+ "axa-audit-log",
  "axa-cursor-pagination",
  "axa-environment",
  "axa-http-client",
@@ -662,6 +663,23 @@ dependencies = [
  "sha2 0.11.3",
  "thiserror 2.0.24",
  "uuid",
+]
+
+[[package]]
+name = "axa-audit-log"
+version = "0.1.0"
+dependencies = [
+ "axa-environment",
+ "axa-postgres-sqlx",
+ "hkdf",
+ "hmac",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "thiserror 2.0.24",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]
