@@ -1575,7 +1575,9 @@ mod tests {
                         while tick == start {
                             tick = now_ms();
                         }
-                        let future_ts = tick.checked_add(30_000).expect("timestamp");
+                        let Some(future_ts) = tick.checked_add(30_000) else {
+                            panic!("timestamp overflow");
+                        };
                         session.set(SIGNED_IN_KEY, future_ts);
                         session.set("keep", "yes");
                         deadline.apply(&session, true);
