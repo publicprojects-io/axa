@@ -361,6 +361,9 @@ mod tests {
         let again = render(&registry);
         assert_eq!(queue(&again, "polls_total"), polls);
         assert_eq!(queue(&again, "instrumented_total"), "3");
+        let debug = format!("{metrics:?}");
+        assert!(debug.starts_with("TokioMetrics {"), "{debug}");
+        assert!(debug.contains("\"queue\""), "{debug}");
     }
 
     #[tokio::test]

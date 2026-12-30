@@ -249,6 +249,10 @@ async fn the_local_store_keeps_object_stores_names_and_reads_only_files() {
         storage.put(&directory, Bytes::from_static(b"x")).await,
         Err(Error::Store(_))
     ));
+    assert!(matches!(
+        storage.delete(&directory).await,
+        Err(Error::Store(_))
+    ));
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 
     // Nor is anything under a file.
@@ -269,6 +273,52 @@ async fn the_local_store_keeps_object_stores_names_and_reads_only_files() {
         storage.get_limited(&Key::new("socket").unwrap(), 10).await,
         Err(Error::Store(_))
     ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_store_handles_stage_collision_relative_file_url_and_sync_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::local(dir.path()).unwrap();
+
+    // An existing staging file name is skipped rather than failing the write.
+    std::fs::write(dir.path().join("#stage#1"), b"leftover").unwrap();
+    let fresh = Key::new("fresh.txt").unwrap();
+    storage
+        .put(&fresh, Bytes::from_static(b"written"))
+        .await
+        .unwrap();
+    assert_eq!(
+        storage.get_limited(&fresh, 16).await.unwrap().as_deref(),
+        Some(&b"written"[..])
+    );
+
+    // Relative `file://` URLs are rejected, and memory storage cannot presign.
+    assert!(matches!(
+        Storage::from_url("file://relative/path", false),
+        Err(Error::Url)
+    ));
+    assert!(matches!(
+        Storage::memory()
+            .presigned_get(&fresh, Duration::from_secs(60))
+            .await,
+        Err(Error::NotSupported)
+    ));
+
+    // Outside a Tokio runtime, local operations run synchronously without panicking.
+    let root_path = dir.path().to_path_buf();
+    std::thread::spawn(move || {
+        use std::task::{Context, Poll, Waker};
+        let sync_storage = Storage::local(&root_path).unwrap();
+        let fut = std::pin::pin!(sync_storage.head(&fresh));
+        let mut cx = Context::from_waker(Waker::noop());
+        match fut.poll(&mut cx) {
+            Poll::Ready(Ok(Some(meta))) => assert_eq!(meta.size, 7),
+            other => panic!("expected Ready(Ok(Some(_))), got {other:?}"),
+        }
+    })
+    .join()
+    .unwrap();
 }
 
 #[cfg(unix)]

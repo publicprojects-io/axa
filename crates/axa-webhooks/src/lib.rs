@@ -1172,4 +1172,59 @@ mod properties {
             Err(Refusal::MalformedHeader(ID_HEADER))
         );
     }
+
+    #[test]
+    fn verifying_key_debug_ed25519_errors_and_length_limit_source() {
+        #[derive(Debug)]
+        struct Outer(std::io::Error);
+
+        impl fmt::Display for Outer {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("outer body error")
+            }
+        }
+
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        let hmac_key: SigningKey = SECRET.parse().unwrap();
+        assert_eq!(
+            format!("{:?}", hmac_key.verifying_key()),
+            "VerifyingKey(hmac)"
+        );
+        let ed_key: SigningKey = format!("{SECRET_KEY_PREFIX}{}", STANDARD.encode([9; 32]))
+            .parse()
+            .unwrap();
+        let ed_pub: VerifyingKey = ed_key.public_key().unwrap().parse().unwrap();
+        assert_eq!(format!("{ed_pub:?}"), "VerifyingKey(ed25519)");
+
+        assert_eq!(
+            format!("{PUBLIC_KEY_PREFIX}{}", STANDARD.encode([1_u8; 4]))
+                .parse::<VerifyingKey>()
+                .unwrap_err(),
+            KeyError::Length
+        );
+        // Find a 32-byte encoding that is not a valid Ed25519 compressed point.
+        let invalid = (0_u8..=255)
+            .find_map(|b| {
+                let mut raw = [0_u8; 32];
+                raw[0] = b;
+                raw[31] = 0x7f;
+                let encoded = format!("{PUBLIC_KEY_PREFIX}{}", STANDARD.encode(raw));
+                matches!(encoded.parse::<VerifyingKey>(), Err(KeyError::Ed25519)).then_some(encoded)
+            })
+            .expect("some 32-byte value is not on the Ed25519 curve");
+        assert_eq!(
+            invalid.parse::<VerifyingKey>().unwrap_err(),
+            KeyError::Ed25519
+        );
+
+        let wrapped_limit = Outer(std::io::Error::other("length limit exceeded"));
+        assert!(has_length_limit_source(&wrapped_limit));
+        let wrapped_other = Outer(std::io::Error::other("connection reset"));
+        assert!(!has_length_limit_source(&wrapped_other));
+    }
 }

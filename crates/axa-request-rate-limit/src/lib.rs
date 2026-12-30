@@ -1508,4 +1508,34 @@ mod tests {
             .chain(std::iter::repeat_n("10.0.0.7", 150));
         assert_eq!(warnings(&logged_for(addresses).await).len(), 0);
     }
+
+    #[tokio::test]
+    async fn exempt_health_paths_bypass_by_key_and_lock_out_failures() {
+        let one = NonZeroU32::new(1).unwrap();
+        let sixty = NonZeroU32::new(60).unwrap();
+        let keyed = Limiter::new(one, sixty).key(|_| Some("tenant-a"));
+        let by_key_app = Router::new()
+            .route("/_health/live", get(|| async { StatusCode::OK }))
+            .layer(from_fn_with_state(keyed, by_key::<&'static str>));
+        let response = by_key_app
+            .oneshot(Request::get("/_health/live").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key(&LIMIT));
+
+        let lockout = Limiter::new(one, sixty);
+        let lockout_app = Router::new()
+            .route("/_health/live", get(|| async { StatusCode::UNAUTHORIZED }))
+            .layer(from_fn_with_state(lockout, lock_out_failures));
+        for _ in 0_i32..3_i32 {
+            let response = lockout_app
+                .clone()
+                .oneshot(Request::get("/_health/live").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert!(response.extensions().get::<Verdict>().is_none());
+        }
+    }
 }
