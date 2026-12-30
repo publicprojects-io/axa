@@ -1051,4 +1051,23 @@ mod tests {
         );
         assert!(!text.contains("Memory"), "{text}");
     }
+
+    #[test]
+    fn memory_cache_skips_oversized_entries_and_resets_when_full_of_live_entries() {
+        let mut mem = Memory::default();
+        let now = Instant::now();
+        let expires = now + LIVE;
+
+        // An entry larger than MEMORY_LIMIT is silently ignored rather than stored.
+        let oversized = "x".repeat(MEMORY_LIMIT + 1);
+        mem.insert("too-big", oversized, expires, now);
+        assert_eq!(mem.get("too-big", now), None);
+
+        // Filling with live entries past MEMORY_LIMIT clears the table and keeps the newest entry.
+        let chunk = "a".repeat(MEMORY_LIMIT / 2);
+        mem.insert("first", chunk.clone(), expires, now);
+        mem.insert("second", chunk.clone(), expires, now);
+        assert_eq!(mem.get("first", now), None);
+        assert_eq!(mem.get("second", now).as_deref(), Some(chunk.as_str()));
+    }
 }

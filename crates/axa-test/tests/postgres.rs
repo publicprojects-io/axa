@@ -181,3 +181,15 @@ async fn a_failed_migration_leaves_no_template() {
     assert!(!exists(&template).await);
     assert!(!exists(&format!("{template}_partial")).await);
 }
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn test_database_debug_shows_name_and_omits_credentials() {
+    let migrator = migrator("two").await;
+    let db = TestDatabase::new(&migrator).await.unwrap();
+    let shown = format!("{db:?}");
+    assert!(shown.starts_with("TestDatabase {"), "{shown}");
+    assert!(shown.contains(db.name()), "{shown}");
+    assert!(!shown.contains("password"), "{shown}");
+    db.close().await;
+}

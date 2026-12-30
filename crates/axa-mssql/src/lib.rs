@@ -1293,6 +1293,19 @@ SELECT 2;
         assert!(split[0].contains("SELECT 'line1\nGO\nline2';"));
         assert_eq!(split[1].trim(), "SELECT 2;");
     }
+
+    #[test]
+    fn nested_block_comments_and_trailing_check_keyword_are_handled() {
+        let nested =
+            batches("/* outer /* inner\nGO\n*/ still outer\nGO\n*/ SELECT 1;\nGO\nSELECT 2;");
+        assert_eq!(nested.len(), 2, "{nested:?}");
+        assert!(nested[0].contains("SELECT 1;"));
+        assert_eq!(nested[1].trim(), "SELECT 2;");
+
+        assert!(is_check_message("violated CHECK"));
+        assert!(is_check_message("violated CHECK\"ck_x\""));
+        assert!(!is_check_message("violated FOREIGN KEY \"CHECK\""));
+    }
 }
 
 #[cfg(test)]

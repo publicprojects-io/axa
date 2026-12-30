@@ -611,3 +611,28 @@ async fn an_unreachable_server_is_unavailable() {
     let error = ping(&pool).await.unwrap_err();
     assert!(error.is_unavailable(), "{error:?}");
 }
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MSSQL_URL and drops every table in it"]
+async fn closed_pool_migrate_missing_migration_revert_and_bad_truncate_fail_cleanly() {
+    let pool = database().await;
+    dangerously_recreate(&pool, MIGRATIONS).await.unwrap();
+    truncate(&pool, &[""; 0]).await.unwrap();
+
+    // Truncating a missing table surfaces SQL Server's non-547 error directly.
+    assert!(truncate(&pool, &["axa_no_such_table"]).await.is_err());
+
+    // Reverting when an applied version is absent from the supplied slice fails cleanly.
+    let err = revert(&pool, &MIGRATIONS[..1], 1).await.unwrap_err();
+    assert!(
+        matches!(err, Error::Migration(ref m) if m.contains("not in the list")),
+        "{err:?}"
+    );
+
+    // Closing the pool causes with_migration_lock to return the pool's error immediately.
+    pool.close();
+    assert!(matches!(
+        migrate(&pool, MIGRATIONS).await,
+        Err(Error::Pool(_))
+    ));
+}
