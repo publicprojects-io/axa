@@ -8,7 +8,7 @@ real requests to its full router, middleware and all, with no port opened.
 
 ```toml
 [dev-dependencies]
-axa-test = "0.20"
+axa-test = "0.24"
 ```
 
 ```rust,ignore

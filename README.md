@@ -17,7 +17,7 @@ Add it from crates.io:
 
 ```toml
 [dependencies]
-axa = "0.32"
+axa = "0.33"
 ```
 
 ### Always included

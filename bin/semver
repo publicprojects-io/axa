@@ -20,7 +20,7 @@
 set -euf
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P) && cd "$ROOT"
 
-unpublished=""
+unpublished="axa-audit-log axa-oidc-auth"
 
 list=0
 shard=${SHARD:-}

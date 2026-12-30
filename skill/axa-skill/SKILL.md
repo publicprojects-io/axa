@@ -43,12 +43,12 @@ Read these rather than guessing at an API:
 
 ```toml
 [dependencies]
-axa = { version = "0.32", features = ["postgres-sqlx", "queue"] }
+axa = { version = "0.33", features = ["postgres-sqlx", "queue"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [dev-dependencies]
-axa-test = "0.20"
+axa-test = "0.24"
 ```
 
 Turn on only the features a service uses, since each one adds to what an auditor must

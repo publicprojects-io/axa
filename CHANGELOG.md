@@ -5,6 +5,48 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.33.0] - 2026-12-30
+
+This release covers `axa` 0.33.0, `axa-test` 0.24.0, first releases of
+`axa-oidc-auth` 0.1.0 and `axa-audit-log` 0.1.0, and updates to
+`axa-cursor-pagination` 0.1.8, `axa-environment` 0.2.3, `axa-mail` 0.1.9,
+`axa-mysql-diesel` 0.3.5, `axa-mysql-job-queue` 0.6.6, `axa-mysql-seaorm` 0.3.1,
+`axa-mysql-sqlx` 0.2.3, `axa-paseto-auth` 0.8.2, `axa-postgres-diesel` 0.4.6,
+`axa-postgres-job-queue` 0.8.3, `axa-postgres-seaorm` 0.5.1,
+`axa-postgres-sqlx` 0.2.6, `axa-postgres-toasty` 0.4.3, `axa-redis-cache` 0.3.7,
+`axa-request-rate-limit` 0.3.10, `axa-sqlite-diesel` 0.1.2,
+`axa-sqlite-job-queue` 0.4.4, `axa-sqlite-seaorm` 0.2.1, `axa-tracing` 0.1.4,
+`axa-transactional-outbox` 0.6.1, and `axa-web-session` 0.4.2.
+
+### Added
+
+- `axa-oidc-auth` (feature `oidc`, as `axa::oidc`): OIDC JWT access-token
+  verification with discovery, JWKS caching and cooldown-gated unknown-`kid`
+  refetching, asymmetric-only algorithm allow-list (`jsonwebtoken` 12 on
+  `aws-lc-rs`), parsed HTTPS/loopback URL checks, redirect refusal, 1 MiB
+  bounded responses, dotted-path role extraction, `_FILE` `ROLE_MAP` loading,
+  `unverified_jwt_issuer`, and `axa_paseto_auth::TokenVerifier` integration.
+- `axa-paseto-auth`: async `TokenVerifier` trait, `Guard::with_verifier`,
+  `verify_claims`, `authorize_async`, and `enforce_async` for multi-verifier
+  dispatch (PASETO + OIDC) under one policy with zero fallthrough once a
+  verifier matches; optional `key-fetch` feature (`axa` feature
+  `paseto-key-fetch`) for `_PASETO_KEYS` / `_FILE` / HTTPS key-set loading and
+  shutdown-aware `spawn_key_refresh`.
+- `axa-environment`: zero-dependency `secret_from_lookup`, `secret_from_env`,
+  and `SecretError` shared by `axa::config::Settings::secret`,
+  `axa-paseto-auth`, `axa-oidc-auth`, and `axa-audit-log`.
+- `axa-postgres-sqlx`, `axa-postgres-seaorm`, `axa-postgres-diesel`, and
+  `axa-postgres-toasty`: `begin_with_role` (`set_local_with_role` in Diesel)
+  for transaction-local `SET LOCAL ROLE` + `set_config` under forced RLS,
+  `row_security_for_role`, and `axa::db::require_row_security_for_role`.
+- `axa-audit-log` (feature `audit-log`, as `axa::audit_log`): tamper-evident
+  per-scope SHA-256 hash-chained Postgres audit log with append-only
+  `BEFORE UPDATE OR DELETE` triggers, same-transaction `append` under
+  `pg_advisory_xact_lock`, deterministic `canonical_json`, optional
+  domain-separated HKDF-SHA256 / HMAC-SHA256 `MacKeyRing` with active and
+  retired key rotation and `_FILE` loading, and `verify_scope` with external
+  `ChainHead` witness checkpoints.
+
 ### Fixed
 
 - Postgres, MySQL and SQLite queues verify each stale recovery and schedule

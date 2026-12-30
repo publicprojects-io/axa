@@ -17,8 +17,8 @@ name = "postgres"
 path = "tests/postgres.rs"
 
 [dependencies]
-axa-environment = { version = "0.2.2", path = "../axa-environment" }
-axa-postgres-sqlx = { version = "0.2.5", path = "../axa-postgres-sqlx" }
+axa-environment = { version = "0.2.3", path = "../axa-environment" }
+axa-postgres-sqlx = { version = "0.2.6", path = "../axa-postgres-sqlx" }
 hkdf = "0.13"
 hmac = "0.13"
 serde = { version = "1", features = ["derive"] }

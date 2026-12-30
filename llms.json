@@ -1,6 +1,6 @@
 {
   "name": "axa",
-  "version": "0.32.0",
+  "version": "0.33.0",
   "description": "Accessories library for Axum websites, databases, microservices, and more.",
   "repository": "https://github.com/publicprojects-io/axa/",
   "license": "MIT OR Apache-2.0 OR BSD-3-Clause OR GPL-2.0-only OR GPL-3.0-only OR OGL-UK-3.0 OR CC-BY-SA-4.0",
@@ -403,21 +403,21 @@
   "crates": [
     {
       "name": "axa-postgres-diesel",
-      "version": "0.4.5",
+      "version": "0.4.6",
       "description": "Diesel on PostgreSQL: pooling, migrations with read-only readiness checks, and test resets for Axum services, with no C client library.",
       "feature": "postgres-diesel",
       "readme": "crates/axa-postgres-diesel/README.md"
     },
     {
       "name": "axa-postgres-toasty",
-      "version": "0.4.2",
+      "version": "0.4.3",
       "description": "Toasty on PostgreSQL: connections, migrations with short lock attempts, and test resets for Axum services.",
       "feature": "postgres-toasty",
       "readme": "crates/axa-postgres-toasty/README.md"
     },
     {
       "name": "axa-environment",
-      "version": "0.2.2",
+      "version": "0.2.3",
       "description": "Which environment a service runs in, read one way, with no dependencies.",
       "feature": null,
       "readme": "crates/axa-environment/README.md"
@@ -445,35 +445,35 @@
     },
     {
       "name": "axa-transactional-outbox",
-      "version": "0.6.0",
+      "version": "0.6.1",
       "description": "A Postgres outbox with per-relay claims, verified publishing marks, timed holds, recorded outcomes, atomic payload erasure and a consumer inbox that verifies duplicates.",
       "feature": "outbox",
       "readme": "crates/axa-transactional-outbox/README.md"
     },
     {
       "name": "axa-postgres-job-queue",
-      "version": "0.8.2",
+      "version": "0.8.3",
       "description": "A Postgres job queue with atomic batches, verified operator actions, heartbeats, stale recovery and schedule archiving, retries for skipped result writes and recurring schedules that advance atomically and recover stale definitions.",
       "feature": "queue",
       "readme": "crates/axa-postgres-job-queue/README.md"
     },
     {
       "name": "axa-mysql-job-queue",
-      "version": "0.6.5",
+      "version": "0.6.6",
       "description": "A MySQL job queue with atomic batches, verified operator actions, heartbeats, stale recovery and schedule archiving, retries for skipped result writes and recurring schedules that advance atomically and recover stale definitions.",
       "feature": null,
       "readme": "crates/axa-mysql-job-queue/README.md"
     },
     {
       "name": "axa-sqlite-job-queue",
-      "version": "0.4.3",
+      "version": "0.4.4",
       "description": "A SQLite job queue with atomic batches, verified operator actions, heartbeats, stale recovery and schedule archiving, retries for skipped result writes and recurring schedules that advance atomically and recover stale definitions.",
       "feature": null,
       "readme": "crates/axa-sqlite-job-queue/README.md"
     },
     {
       "name": "axa-cursor-pagination",
-      "version": "0.1.7",
+      "version": "0.1.8",
       "description": "Signed cursor pagination with ASCII next links, no total, and LIKE escaping for Axum services.",
       "feature": "cursor-pagination",
       "readme": "crates/axa-cursor-pagination/README.md"
@@ -494,7 +494,7 @@
     },
     {
       "name": "axa-mail",
-      "version": "0.1.8",
+      "version": "0.1.9",
       "description": "Mail over SMTP, file or memory transports. Production requires TLS. Failed NOOP checks can be retried. Rejected certificates and invalid TLS handshakes require attention.",
       "feature": "mail",
       "readme": "crates/axa-mail/README.md"
@@ -515,7 +515,7 @@
     },
     {
       "name": "axa-paseto-auth",
-      "version": "0.8.1",
+      "version": "0.8.2",
       "description": "PASETO bearer authentication and ABAC enforcement for Axum services.",
       "feature": "paseto",
       "readme": "crates/axa-paseto-auth/README.md"
@@ -536,35 +536,35 @@
     },
     {
       "name": "axa-redis-cache",
-      "version": "0.3.6",
+      "version": "0.3.7",
       "description": "A Redis cache with mandatory expiry and a bounded in-process alternative.",
       "feature": "redis",
       "readme": "crates/axa-redis-cache/README.md"
     },
     {
       "name": "axa-postgres-seaorm",
-      "version": "0.5.0",
+      "version": "0.5.1",
       "description": "SeaORM on PostgreSQL: connections, migrations with read-only readiness checks, schema helpers, and test resets for Axum services, with an easy path from Loco.",
       "feature": "postgres-seaorm",
       "readme": "crates/axa-postgres-seaorm/README.md"
     },
     {
       "name": "axa-web-session",
-      "version": "0.4.1",
+      "version": "0.4.2",
       "description": "Web sessions over axum_session with cookie rotation at sign-in and concurrent request handling.",
       "feature": "session",
       "readme": "crates/axa-web-session/README.md"
     },
     {
       "name": "axa-postgres-sqlx",
-      "version": "0.2.5",
+      "version": "0.2.6",
       "description": "PostgreSQL pooling, migrations with short lock attempts, and test resets over sqlx for Axum services.",
       "feature": "postgres-sqlx",
       "readme": "crates/axa-postgres-sqlx/README.md"
     },
     {
       "name": "axa-test",
-      "version": "0.23.0",
+      "version": "0.24.0",
       "description": "Request-level test helpers for Axa services, built on axum-test, with boots from given settings, one test in a process of its own, captured logs, the memory mailer's outbox behind its `mail` feature, and a Postgres database per test behind its `postgres-sqlx` feature.",
       "feature": null,
       "readme": "crates/axa-test/README.md"
@@ -585,7 +585,7 @@
     },
     {
       "name": "axa-tracing",
-      "version": "0.1.3",
+      "version": "0.1.4",
       "description": "Redaction, request tracking, slow span timing and asynchronous diagnostics over tracing for Axum services.",
       "feature": "tracing",
       "readme": "crates/axa-tracing/README.md"
@@ -599,7 +599,7 @@
     },
     {
       "name": "axa-request-rate-limit",
-      "version": "0.3.9",
+      "version": "0.3.10",
       "description": "Failed-login lockout and per-client or per-key request limits with portable client address keys.",
       "feature": "ratelimit",
       "readme": "crates/axa-request-rate-limit/README.md"
@@ -613,21 +613,21 @@
     },
     {
       "name": "axa-mysql-sqlx",
-      "version": "0.2.2",
+      "version": "0.2.3",
       "description": "MySQL pooling, migrations on dedicated connections, and test resets over sqlx for Axum services.",
       "feature": "mysql-sqlx",
       "readme": "crates/axa-mysql-sqlx/README.md"
     },
     {
       "name": "axa-mysql-seaorm",
-      "version": "0.3.0",
+      "version": "0.3.1",
       "description": "SeaORM connections, migrations with read-only readiness checks, schema helpers, and test resets for Axum services on MySQL.",
       "feature": "mysql-seaorm",
       "readme": "crates/axa-mysql-seaorm/README.md"
     },
     {
       "name": "axa-mysql-diesel",
-      "version": "0.3.4",
+      "version": "0.3.5",
       "description": "Diesel pooling, migrations with read-only readiness checks, and test resets for Axum services on MySQL, with no C client library.",
       "feature": "mysql-diesel",
       "readme": "crates/axa-mysql-diesel/README.md"
@@ -655,14 +655,14 @@
     },
     {
       "name": "axa-sqlite-seaorm",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "description": "SeaORM connections, migrations with read-only readiness checks, schema helpers, and test resets on SQLite for Axum services, with an easy path from Loco.",
       "feature": "sqlite-seaorm",
       "readme": "crates/axa-sqlite-seaorm/README.md"
     },
     {
       "name": "axa-sqlite-diesel",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "description": "Diesel pooling with shared named memory databases, migrations with read-only readiness checks, and test resets for Axum services on SQLite.",
       "feature": "sqlite-diesel",
       "readme": "crates/axa-sqlite-diesel/README.md"

@@ -18,8 +18,8 @@ post-quantum-cryptography = ["rustls/prefer-post-quantum"]
 
 [dependencies]
 authentication-verifier = "0.10.0"
-axa-environment = { version = "0.2.2", path = "../axa-environment" }
-axa-paseto-auth = { version = "0.8.1", path = "../axa-paseto-auth" }
+axa-environment = { version = "0.2.3", path = "../axa-environment" }
+axa-paseto-auth = { version = "0.8.2", path = "../axa-paseto-auth" }
 base64 = "0.23"
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }

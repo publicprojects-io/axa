@@ -1,6 +1,6 @@
 [package]
 name = "axa-paseto-auth"
-version = "0.8.1"
+version = "0.8.2"
 edition = "2024"
 rust-version.workspace = true
 authors = ["Joel Parker Henderson <joel@joelparkerhenderson.com>"]
@@ -18,7 +18,7 @@ post-quantum-cryptography = ["rustls?/prefer-post-quantum"]
 
 [dependencies]
 authentication-verifier = "0.10.0"
-axa-environment = { version = "0.2.2", path = "../axa-environment", optional = true }
+axa-environment = { version = "0.2.3", path = "../axa-environment", optional = true }
 axa-problem = { version = "0.2.1", path = "../axa-problem" }
 axum = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"], optional = true }
