@@ -248,6 +248,87 @@ async fn settings_last_for_their_transaction_and_row_security_is_checked() {
     }
 }
 
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL as a superuser, and changes its schema"]
+async fn begin_with_role_switches_role_and_settings_locally_and_row_security_for_role_checks_it() {
+    use axa_postgres_toasty::{begin_with_role, row_security_for_role};
+    let uri = std::env::var("AXA_TEST_DB_URL").expect("AXA_TEST_DB_URL");
+    let mut config = PoolConfig::new(uri);
+    config.max_connections = 1;
+    let mut db = connect(&config, toasty::models!(Person)).await.unwrap();
+
+    assert!(
+        begin_with_role(&mut db, "BadRole", &[("app.tenant", "acme")])
+            .await
+            .is_err()
+    );
+    assert!(
+        begin_with_role(&mut db, "axa_toasty_role_app", &[("role", "postgres")])
+            .await
+            .is_err()
+    );
+    assert!(
+        row_security_for_role(&db, "BadRole", &["toasty_role_items"])
+            .await
+            .is_err()
+    );
+
+    for statement in [
+        "DROP TABLE IF EXISTS toasty_role_items",
+        "CREATE TABLE toasty_role_items (tenant_id TEXT NOT NULL)",
+        "ALTER TABLE toasty_role_items ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE toasty_role_items FORCE ROW LEVEL SECURITY",
+        "DROP ROLE IF EXISTS axa_toasty_role_app",
+        "CREATE ROLE axa_toasty_role_app NOLOGIN",
+    ] {
+        toasty::sql::statement(statement)
+            .exec(&mut db)
+            .await
+            .unwrap();
+    }
+
+    let check = row_security_for_role(&db, "axa_toasty_role_app", &["toasty_role_items"])
+        .await
+        .unwrap();
+    assert_eq!(check.role, "axa_toasty_role_app");
+    assert!(check.holds(), "{check:?}");
+    assert!(
+        row_security_for_role(&db, "no_such_toasty_role", &["toasty_role_items"])
+            .await
+            .is_err()
+    );
+
+    let mut tx = begin_with_role(&mut db, "axa_toasty_role_app", &[("app.tenant", "acme")])
+        .await
+        .unwrap();
+    assert_eq!(tenant_on(&mut tx).await, "acme");
+    let rows = toasty::sql::query("SELECT current_user::text")
+        .column_types([toasty::stmt::Type::String])
+        .exec(&mut tx)
+        .await
+        .unwrap();
+    let in_tx = match rows.first() {
+        Some(toasty::stmt::Value::Record(r)) => match r.fields.first() {
+            Some(toasty::stmt::Value::String(s)) => s.clone(),
+            other => panic!("unexpected field: {other:?}"),
+        },
+        other => panic!("unexpected row: {other:?}"),
+    };
+    assert_eq!(in_tx, "axa_toasty_role_app");
+    tx.commit().await.unwrap();
+    assert_eq!(tenant_on(&mut db).await, "");
+
+    for statement in [
+        "DROP TABLE toasty_role_items",
+        "DROP ROLE axa_toasty_role_app",
+    ] {
+        toasty::sql::statement(statement)
+            .exec(&mut db)
+            .await
+            .unwrap();
+    }
+}
+
 #[test]
 fn only_custom_settings_can_be_set() {
     use axa_postgres_toasty::is_custom_setting;

@@ -530,6 +530,55 @@ pub async fn begin_with(
     Ok(tx)
 }
 
+/// Quote a Postgres role name for `SET LOCAL ROLE`, refusing anything longer than 63
+/// bytes (Postgres's `NAMEDATALEN - 1`, above which names silently truncate) or not
+/// accepted by [`quote_identifier`].
+fn quote_role(role: &str) -> Option<String> {
+    (role.len() <= 63).then(|| quote_identifier(role)).flatten()
+}
+
+/// Open a transaction switched to `role` with `SET LOCAL ROLE` and each `(name, value)`
+/// set via `set_config($1, $2, true)`, all scoped to the transaction alone.
+///
+/// Use this when the pool connects as a table owner or privileged role and drops to a
+/// non-bypassing application role per request so forced row-level security applies.
+/// Both the role and every custom setting reset automatically when the transaction
+/// commits or rolls back, so a pooled connection never leaks a tenant or role into the
+/// next request. Call [`row_security_for_role`] at boot to verify `role` cannot bypass
+/// policies and every table forces them.
+///
+/// # Errors
+///
+/// [`sqlx::Error::InvalidArgument`] when `role` is not a plain lower-case identifier up
+/// to 63 bytes or any setting name is refused by [`is_custom_setting`], before anything
+/// is sent, and any error from beginning the transaction, switching roles, or setting a
+/// value.
+pub async fn begin_with_role(
+    pool: &PgPool,
+    role: &str,
+    settings: &[(&str, &str)],
+) -> Result<sqlx::Transaction<'static, Postgres>, sqlx::Error> {
+    let quoted = quote_role(role)
+        .ok_or_else(|| sqlx::Error::InvalidArgument(format!("invalid role name: {role}")))?;
+    if let Some((name, _)) = settings.iter().find(|(name, _)| !is_custom_setting(name)) {
+        return Err(sqlx::Error::InvalidArgument(format!(
+            "not a custom setting: {name}"
+        )));
+    }
+    let mut tx = pool.begin().await?;
+    sqlx::query(AssertSqlSafe(format!("SET LOCAL ROLE {quoted}")))
+        .execute(&mut *tx)
+        .await?;
+    for (name, value) in settings {
+        sqlx::query("SELECT set_config($1, $2, true)")
+            .bind(name)
+            .bind(value)
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(tx)
+}
+
 /// Whether row-level security can keep rows apart for the role a pool connects as.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowSecurity {
@@ -589,6 +638,66 @@ pub async fn row_security<S: AsRef<str>>(
     Ok(RowSecurity {
         role: role.get("role"),
         bypasses: role.get("bypasses"),
+        unprotected,
+    })
+}
+
+/// Ask Postgres whether row-level security applies to `role` (assumed per transaction
+/// via [`begin_with_role`]), whether the pool's login role may `SET LOCAL ROLE` to it,
+/// and whether each of `tables` has row-level security enabled and forced.
+///
+/// # Errors
+///
+/// [`sqlx::Error::InvalidArgument`] when `role` is not a plain lower-case identifier up
+/// to 63 bytes, [`sqlx::Error::Configuration`] when `role` does not exist or the pool's
+/// login role cannot assume it, or any database error from the queries.
+pub async fn row_security_for_role<S: AsRef<str>>(
+    pool: &PgPool,
+    role: &str,
+    tables: &[S],
+) -> Result<RowSecurity, sqlx::Error> {
+    if quote_role(role).is_none() {
+        return Err(sqlx::Error::InvalidArgument(format!(
+            "invalid role name: {role}"
+        )));
+    }
+    let Some(found) = sqlx::query(
+        "SELECT rolname::text AS role,
+                rolsuper OR rolbypassrls AS bypasses,
+                pg_has_role(current_user, oid, 'MEMBER') AS can_set
+         FROM pg_roles WHERE rolname = $1",
+    )
+    .bind(role)
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Err(sqlx::Error::Configuration(
+            format!("role does not exist: {role}").into(),
+        ));
+    };
+    let can_set: bool = found.get("can_set");
+    if !can_set {
+        return Err(sqlx::Error::Configuration(
+            format!("current role cannot SET ROLE to {role}").into(),
+        ));
+    }
+    let mut unprotected = Vec::new();
+    for table in tables {
+        let table = table.as_ref();
+        let forced: Option<bool> = sqlx::query_scalar(
+            "SELECT relrowsecurity AND relforcerowsecurity FROM pg_class
+             WHERE oid = to_regclass($1)",
+        )
+        .bind(table)
+        .fetch_optional(pool)
+        .await?;
+        if forced != Some(true) {
+            unprotected.push(table.to_string());
+        }
+    }
+    Ok(RowSecurity {
+        role: found.get("role"),
+        bypasses: found.get("bypasses"),
         unprotected,
     })
 }

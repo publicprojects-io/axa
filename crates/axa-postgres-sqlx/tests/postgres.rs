@@ -343,6 +343,108 @@ async fn row_security_holds_only_for_a_role_without_bypass_on_a_forced_table() {
 }
 
 #[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL as a superuser, and changes its schema"]
+async fn begin_with_role_switches_role_and_settings_locally_and_row_security_for_role_checks_it() {
+    use axa_postgres_sqlx::{begin_with_role, row_security_for_role};
+    let uri = std::env::var("AXA_TEST_DB_URL").expect("AXA_TEST_DB_URL");
+    let mut config = PoolConfig::new(uri);
+    config.min_connections = 0;
+    config.max_connections = 1;
+    let pool = connect(&config).await.unwrap();
+
+    let bad_role = begin_with_role(&pool, "bad; DROP TABLE x", &[("app.tenant", "acme")])
+        .await
+        .unwrap_err();
+    assert!(matches!(bad_role, sqlx::Error::InvalidArgument(_)));
+    let long_role = "a".repeat(64);
+    assert!(matches!(
+        begin_with_role(&pool, &long_role, &[]).await.unwrap_err(),
+        sqlx::Error::InvalidArgument(_)
+    ));
+    assert!(matches!(
+        begin_with_role(&pool, "axa_rls_role_app", &[("role", "postgres")])
+            .await
+            .unwrap_err(),
+        sqlx::Error::InvalidArgument(_)
+    ));
+    assert!(matches!(
+        row_security_for_role(&pool, "BadRole", &["rls_role_items"])
+            .await
+            .unwrap_err(),
+        sqlx::Error::InvalidArgument(_)
+    ));
+
+    for statement in [
+        "DROP TABLE IF EXISTS rls_role_items",
+        "CREATE TABLE rls_role_items (tenant_id TEXT NOT NULL, name TEXT NOT NULL)",
+        "ALTER TABLE rls_role_items ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE rls_role_items FORCE ROW LEVEL SECURITY",
+        "DROP ROLE IF EXISTS axa_rls_role_app",
+        "CREATE ROLE axa_rls_role_app NOLOGIN",
+        "GRANT SELECT, INSERT ON rls_role_items TO axa_rls_role_app",
+        "CREATE POLICY tenant_iso ON rls_role_items
+            USING (tenant_id = current_setting('app.tenant', true))
+            WITH CHECK (tenant_id = current_setting('app.tenant', true))",
+        "INSERT INTO rls_role_items VALUES ('acme', 'a1'), ('globex', 'g1')",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+
+    let check = row_security_for_role(&pool, "axa_rls_role_app", &["rls_role_items"])
+        .await
+        .unwrap();
+    assert_eq!(check.role, "axa_rls_role_app");
+    assert!(!check.bypasses);
+    assert!(check.holds(), "{check:?}");
+
+    let missing = row_security_for_role(&pool, "no_such_axa_role", &["rls_role_items"])
+        .await
+        .unwrap_err();
+    assert!(missing.to_string().contains("does not exist"), "{missing}");
+
+    let before_role: String = sqlx::query_scalar("SELECT current_user::text")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let mut tx = begin_with_role(&pool, "axa_rls_role_app", &[("app.tenant", "acme")])
+        .await
+        .unwrap();
+    let in_tx_role: String = sqlx::query_scalar("SELECT current_user::text")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(in_tx_role, "axa_rls_role_app");
+    let visible: Vec<String> = sqlx::query_scalar("SELECT name FROM rls_role_items ORDER BY name")
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(visible, ["a1"]);
+    tx.commit().await.unwrap();
+
+    // Role and custom setting both reset on commit.
+    let after_role: String = sqlx::query_scalar("SELECT current_user::text")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(after_role, before_role);
+    let after_tenant: String =
+        sqlx::query_scalar("SELECT COALESCE(current_setting('app.tenant', true), '')")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(after_tenant, "");
+
+    sqlx::query("DROP TABLE rls_role_items")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DROP ROLE axa_rls_role_app")
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 #[ignore = "needs AXA_TEST_DB_URL"]
 async fn only_the_stale_plan_code_with_its_message_is_a_stale_plan() {
     use axa_postgres_sqlx::is_stale_plan;

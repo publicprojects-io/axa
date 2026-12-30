@@ -412,6 +412,80 @@ async fn settings_last_for_their_transaction_and_row_security_is_checked() {
         .unwrap();
 }
 
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL as a superuser, and changes its schema"]
+async fn begin_with_role_switches_role_and_settings_locally_and_row_security_for_role_checks_it() {
+    use axa_postgres_seaorm::{begin_with_role, row_security_for_role};
+    let uri = std::env::var("AXA_TEST_DB_URL").expect("AXA_TEST_DB_URL");
+    let mut config = PoolConfig::new(uri);
+    config.min_connections = 1;
+    config.max_connections = 1;
+    let db = connect(&config).await.unwrap();
+
+    assert!(
+        begin_with_role(&db, "BadRole", &[("app.tenant", "acme")])
+            .await
+            .is_err()
+    );
+    assert!(
+        begin_with_role(&db, "axa_sea_role_app", &[("role", "postgres")])
+            .await
+            .is_err()
+    );
+    assert!(
+        row_security_for_role(&db, "BadRole", &["sea_role_items"])
+            .await
+            .is_err()
+    );
+
+    for statement in [
+        "DROP TABLE IF EXISTS sea_role_items",
+        "CREATE TABLE sea_role_items (tenant_id TEXT NOT NULL)",
+        "ALTER TABLE sea_role_items ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE sea_role_items FORCE ROW LEVEL SECURITY",
+        "DROP ROLE IF EXISTS axa_sea_role_app",
+        "CREATE ROLE axa_sea_role_app NOLOGIN",
+    ] {
+        db.execute_unprepared(statement).await.unwrap();
+    }
+
+    let check = row_security_for_role(&db, "axa_sea_role_app", &["sea_role_items"])
+        .await
+        .unwrap();
+    assert_eq!(check.role, "axa_sea_role_app");
+    assert!(check.holds(), "{check:?}");
+    assert!(
+        row_security_for_role(&db, "no_such_sea_role", &["sea_role_items"])
+            .await
+            .is_err()
+    );
+
+    let tx = begin_with_role(&db, "axa_sea_role_app", &[("app.tenant", "acme")])
+        .await
+        .unwrap();
+    assert_eq!(tenant_on(&tx).await, "acme");
+    let in_tx = tx
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT current_user::text AS role",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<String>("", "role")
+        .unwrap();
+    assert_eq!(in_tx, "axa_sea_role_app");
+    tx.commit().await.unwrap();
+    assert_eq!(tenant_on(&db).await, "");
+
+    db.execute_unprepared("DROP TABLE sea_role_items")
+        .await
+        .unwrap();
+    db.execute_unprepared("DROP ROLE axa_sea_role_app")
+        .await
+        .unwrap();
+}
+
 #[test]
 fn only_custom_settings_can_be_set() {
     use axa_postgres_seaorm::is_custom_setting;

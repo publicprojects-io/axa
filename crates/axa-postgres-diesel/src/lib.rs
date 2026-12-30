@@ -717,6 +717,60 @@ pub async fn set_local(
     Ok(())
 }
 
+/// Quote a Postgres role name for `SET LOCAL ROLE`, refusing anything longer than 63
+/// bytes or not accepted by [`quote_identifier`].
+fn quote_role(role: &str) -> Option<String> {
+    (role.len() <= 63).then(|| quote_identifier(role)).flatten()
+}
+
+/// Switch to `role` with `SET LOCAL ROLE` and set each `(name, value)` via
+/// `set_config($1, $2, true)` for the rest of the open transaction only.
+///
+/// Call this first inside `connection.transaction(...)` when the pool connects as a
+/// privileged role and drops to a non-bypassing application role per request. Both the
+/// role and every custom setting reset automatically on commit or rollback. Call
+/// [`row_security_for_role`] at boot to verify `role`.
+///
+/// # Errors
+///
+/// [`QueryError::NotInTransaction`] with no transaction open, or
+/// [`QueryError::QueryBuilderError`] when `role` is not a plain lower-case identifier
+/// up to 63 bytes or any setting name is refused by [`is_custom_setting`], both before
+/// anything is sent. Then any error from switching roles or setting a value.
+pub async fn set_local_with_role(
+    connection: &mut AsyncPgConnection,
+    role: &str,
+    settings: &[(&str, &str)],
+) -> Result<(), QueryError> {
+    let depth =
+        <AsyncPgConnection as AsyncConnection>::TransactionManager::transaction_manager_status_mut(
+            connection,
+        )
+        .transaction_depth()?;
+    if depth.is_none() {
+        return Err(QueryError::NotInTransaction);
+    }
+    let quoted = quote_role(role).ok_or_else(|| {
+        QueryError::QueryBuilderError(format!("invalid role name: {role}").into())
+    })?;
+    if let Some((name, _)) = settings.iter().find(|(name, _)| !is_custom_setting(name)) {
+        return Err(QueryError::QueryBuilderError(
+            format!("not a custom setting: {name}").into(),
+        ));
+    }
+    diesel::sql_query(format!("SET LOCAL ROLE {quoted}"))
+        .execute(connection)
+        .await?;
+    for (name, value) in settings {
+        diesel::sql_query("SELECT set_config($1, $2, true)")
+            .bind::<Text, _>(*name)
+            .bind::<Text, _>(*value)
+            .execute(connection)
+            .await?;
+    }
+    Ok(())
+}
+
 /// Whether row-level security can keep rows apart for the role a pool connects as.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowSecurity {
@@ -785,6 +839,74 @@ pub async fn row_security<S: AsRef<str>>(pool: &Pool, tables: &[S]) -> Result<Ro
     Ok(RowSecurity {
         role: role.role,
         bypasses: role.bypasses,
+        unprotected,
+    })
+}
+
+/// A named target role, whether it bypasses RLS, and whether `current_user` can assume it.
+#[derive(QueryableByName)]
+struct TargetRole {
+    #[diesel(sql_type = Text)]
+    role: String,
+    #[diesel(sql_type = Bool)]
+    bypasses: bool,
+    #[diesel(sql_type = Bool)]
+    can_set: bool,
+}
+
+/// Ask Postgres whether row-level security applies to `role` (assumed per transaction
+/// via [`set_local_with_role`]), whether the pool's login role may `SET LOCAL ROLE` to
+/// it, and whether each of `tables` has row-level security enabled and forced.
+///
+/// # Errors
+///
+/// [`Error::InvalidIdentifier`] when `role` is invalid, [`Error::Query`] when `role`
+/// does not exist or cannot be assumed by the pool's login role, or any database error.
+pub async fn row_security_for_role<S: AsRef<str>>(
+    pool: &Pool,
+    role: &str,
+    tables: &[S],
+) -> Result<RowSecurity, Error> {
+    if quote_role(role).is_none() {
+        return Err(Error::InvalidIdentifier(role.to_string()));
+    }
+    let mut connection = pool.get().await?;
+    let found: Vec<TargetRole> = diesel::sql_query(
+        "SELECT rolname::text AS role,
+                rolsuper OR rolbypassrls AS bypasses,
+                pg_has_role(current_user, oid, 'MEMBER') AS can_set
+         FROM pg_roles WHERE rolname = $1",
+    )
+    .bind::<Text, _>(role)
+    .load(&mut connection)
+    .await?;
+    let Some(found) = found.into_iter().next() else {
+        return Err(Error::Query(QueryError::QueryBuilderError(
+            format!("role does not exist: {role}").into(),
+        )));
+    };
+    if !found.can_set {
+        return Err(Error::Query(QueryError::QueryBuilderError(
+            format!("current role cannot SET ROLE to {role}").into(),
+        )));
+    }
+    let mut unprotected = Vec::new();
+    for table in tables {
+        let table = table.as_ref();
+        let forced: Vec<Forced> = diesel::sql_query(
+            "SELECT relrowsecurity AND relforcerowsecurity AS forced FROM pg_class
+             WHERE oid = to_regclass($1)",
+        )
+        .bind::<Text, _>(table)
+        .load(&mut connection)
+        .await?;
+        if !<[Forced]>::first(&forced).is_some_and(|row| row.forced) {
+            unprotected.push(table.to_string());
+        }
+    }
+    Ok(RowSecurity {
+        role: found.role,
+        bypasses: found.bypasses,
         unprotected,
     })
 }

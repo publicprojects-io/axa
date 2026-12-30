@@ -265,6 +265,101 @@ async fn settings_last_for_their_transaction_and_row_security_is_checked() {
     run("DROP ROLE axa_diesel_rls_app").await;
 }
 
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL as a superuser, and changes its schema"]
+async fn set_local_with_role_switches_role_and_settings_locally_and_row_security_for_role_checks_it()
+ {
+    use axa_postgres_diesel::{
+        diesel::result::Error as QueryError, diesel_async::AsyncConnection, row_security_for_role,
+        set_local_with_role,
+    };
+    let uri = std::env::var("AXA_TEST_DB_URL").expect("AXA_TEST_DB_URL");
+    let mut config = PoolConfig::new(uri);
+    config.max_connections = 1;
+    let pool = connect(&config).await.unwrap();
+    {
+        let mut connection = pool.get().await.unwrap();
+        let outside = set_local_with_role(
+            &mut connection,
+            "axa_diesel_role_app",
+            &[("app.tenant", "acme")],
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(outside, QueryError::NotInTransaction));
+
+        let bad_role = connection
+            .transaction(async |connection| {
+                set_local_with_role(connection, "BadRole", &[("app.tenant", "acme")]).await
+            })
+            .await
+            .unwrap_err();
+        assert!(bad_role.to_string().contains("invalid role name"));
+
+        for statement in [
+            "DROP TABLE IF EXISTS diesel_role_items",
+            "CREATE TABLE diesel_role_items (tenant_id TEXT NOT NULL)",
+            "ALTER TABLE diesel_role_items ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE diesel_role_items FORCE ROW LEVEL SECURITY",
+            "DROP ROLE IF EXISTS axa_diesel_role_app",
+            "CREATE ROLE axa_diesel_role_app NOLOGIN",
+        ] {
+            diesel::sql_query(statement)
+                .execute(&mut connection)
+                .await
+                .unwrap();
+        }
+
+        let (role, tenant) = connection
+            .transaction(async |connection| {
+                set_local_with_role(connection, "axa_diesel_role_app", &[("app.tenant", "acme")])
+                    .await?;
+                let role: Tenant = diesel::sql_query("SELECT current_user::text AS tenant")
+                    .get_result(connection)
+                    .await?;
+                let tenant: Tenant = diesel::sql_query(READ_TENANT)
+                    .get_result(connection)
+                    .await?;
+                Ok::<_, QueryError>((role.tenant, tenant.tenant))
+            })
+            .await
+            .unwrap();
+        assert_eq!(role, "axa_diesel_role_app");
+        assert_eq!(tenant, "acme");
+        let after: Tenant = diesel::sql_query(READ_TENANT)
+            .get_result(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(after.tenant, "");
+    }
+    assert!(
+        row_security_for_role(&pool, "BadRole", &["diesel_role_items"])
+            .await
+            .is_err()
+    );
+    assert!(
+        row_security_for_role(&pool, "no_such_diesel_role", &["diesel_role_items"])
+            .await
+            .is_err()
+    );
+    let check = row_security_for_role(&pool, "axa_diesel_role_app", &["diesel_role_items"])
+        .await
+        .unwrap();
+    assert_eq!(check.role, "axa_diesel_role_app");
+    assert!(check.holds(), "{check:?}");
+
+    let mut connection = pool.get().await.unwrap();
+    for statement in [
+        "DROP TABLE diesel_role_items",
+        "DROP ROLE axa_diesel_role_app",
+    ] {
+        diesel::sql_query(statement)
+            .execute(&mut connection)
+            .await
+            .unwrap();
+    }
+}
+
 #[test]
 fn only_custom_settings_can_be_set() {
     use axa_postgres_diesel::is_custom_setting;

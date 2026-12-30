@@ -333,6 +333,46 @@ pub async fn require_row_security<S: AsRef<str>>(
     enforce_row_security(&found.role, found.bypasses, &found.unprotected, environment)
 }
 
+/// Like [`require_row_security`], but checks a target `role` that requests assume per
+/// transaction via `SET LOCAL ROLE` (`begin_with_role` / `set_local_with_role`).
+///
+/// Refuses to serve when `role` is invalid, missing, cannot be assumed by the pool's
+/// login role, is a superuser or has `BYPASSRLS`, or when any table in `tables` lacks
+/// row-level security or `FORCE ROW LEVEL SECURITY`. In development and test, bypass
+/// and unprotected-table findings warn and continue, while an invalid, missing, or
+/// unassumable role always returns an error.
+///
+/// # Errors
+///
+/// In a production-like environment, when row-level security does not hold for `role`.
+/// In any environment, when `role` is invalid, missing, cannot be assumed by the pool's
+/// login role, or when the database cannot be asked.
+#[cfg(any(
+    axa_db = "postgres_sqlx",
+    axa_db = "postgres_seaorm",
+    axa_db = "postgres_diesel",
+    axa_db = "postgres_toasty"
+))]
+pub async fn require_row_security_for_role<S: AsRef<str>>(
+    pool: &crate::context::Db,
+    role: &str,
+    tables: &[S],
+    environment: &crate::Environment,
+) -> Result<()> {
+    #[cfg(axa_db = "postgres_sqlx")]
+    let found = axa_postgres_sqlx::row_security_for_role(pool, role, tables).await?;
+    #[cfg(axa_db = "postgres_seaorm")]
+    let found = axa_postgres_seaorm::row_security_for_role(pool, role, tables).await?;
+    #[cfg(axa_db = "postgres_diesel")]
+    let found = axa_postgres_diesel::row_security_for_role(pool, role, tables).await?;
+    #[cfg(axa_db = "postgres_toasty")]
+    let found = axa_postgres_toasty::row_security_for_role(pool, role, tables).await?;
+    if found.holds() {
+        return Ok(());
+    }
+    enforce_row_security(&found.role, found.bypasses, &found.unprotected, environment)
+}
+
 #[cfg(any(
     axa_db = "postgres_sqlx",
     axa_db = "postgres_seaorm",
@@ -439,6 +479,26 @@ mod debug_tests {
             super::require_row_security(&pool, &["todos"], &crate::Environment::Production)
                 .await
                 .is_err()
+        );
+        assert!(
+            super::require_row_security_for_role(
+                &pool,
+                "BadRole",
+                &["todos"],
+                &crate::Environment::Development,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            super::require_row_security_for_role(
+                &pool,
+                "app_role",
+                &["todos"],
+                &crate::Environment::Production,
+            )
+            .await
+            .is_err()
         );
     }
 }
