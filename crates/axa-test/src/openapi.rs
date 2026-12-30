@@ -566,4 +566,19 @@ mod tests {
     fn an_openapi_3_0_document_is_refused() {
         let _ = Conformance::new(json!({ "openapi": "3.0.3", "paths": {} }));
     }
+
+    #[test]
+    fn half_braced_segments_match_only_literally() {
+        let document = json!({
+            "openapi": "3.1.0",
+            "paths": {
+                "/{open": { "get": { "responses": { "204": { "description": "ok" } } } },
+                "/close}": { "get": { "responses": { "204": { "description": "ok" } } } }
+            }
+        });
+        let conformance = Conformance::new(document);
+        assert_eq!(conformance.check("GET", "/{open", 204, None, b""), Ok(()));
+        assert_eq!(conformance.check("GET", "/close}", 204, None, b""), Ok(()));
+        assert!(conformance.check("GET", "/other", 204, None, b"").is_err());
+    }
 }

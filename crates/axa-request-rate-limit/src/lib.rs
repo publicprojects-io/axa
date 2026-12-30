@@ -1501,8 +1501,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_public_client_is_not_warned_about() {
-        let logged = logged_for(std::iter::repeat_n("203.0.113.9", 150)).await;
-        assert_eq!(warnings(&logged).len(), 0);
+        for addr in ["203.0.113.9", "100.63.0.1", "100.128.0.1", "1.64.0.1"] {
+            let logged = logged_for(std::iter::repeat_n(addr, 150)).await;
+            assert_eq!(warnings(&logged).len(), 0, "{addr}: {logged:?}");
+        }
         let addresses = ["203.0.113.9"]
             .into_iter()
             .chain(std::iter::repeat_n("10.0.0.7", 150));

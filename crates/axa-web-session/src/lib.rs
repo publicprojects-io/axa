@@ -1429,4 +1429,288 @@ mod tests {
         }
         assert_eq!(kept(), 0);
     }
+
+    #[test]
+    fn named_cookies_and_postgres_table_sql_match_exact_names() {
+        let mut headers = http::HeaderMap::new();
+        assert_eq!(named_cookies(&headers, "sid"), None);
+
+        headers.append(
+            http::header::COOKIE,
+            http::HeaderValue::from_static("other=1; sid=first"),
+        );
+        headers.append(
+            http::header::COOKIE,
+            http::HeaderValue::from_static("sid =second; extra=3"),
+        );
+        assert_eq!(
+            named_cookies(&headers, "sid"),
+            Some("first;second".to_string())
+        );
+        assert_eq!(named_cookies(&headers, "missing"), None);
+
+        #[cfg(feature = "postgres")]
+        {
+            let ddl = postgres_table_sql("sessions");
+            assert!(ddl.contains("CREATE TABLE IF NOT EXISTS sessions"), "{ddl}");
+        }
+    }
+
+    #[test]
+    fn deadline_service_poll_ready_delegates_to_inner_service() {
+        use std::task::{Context, Poll, Waker};
+        use tower::{Layer as _, Service as _};
+
+        #[derive(Clone)]
+        struct PendingService;
+        impl Service<http::Request<()>> for PendingService {
+            type Response = http::Response<()>;
+            type Error = Infallible;
+            type Future = std::future::Pending<Result<Self::Response, Self::Error>>;
+
+            fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                Poll::Pending
+            }
+
+            fn call(&mut self, _: http::Request<()>) -> Self::Future {
+                std::future::pending()
+            }
+        }
+
+        let deadline = SignInDeadline::<SessionNullPool> {
+            lifetime_ms: 90_000,
+            store_every_visitor: false,
+            signed_cookies: false,
+            cookie_name: "session".to_string(),
+            table_name: "sessions".to_string(),
+            fresh_ids: Arc::default(),
+            pool: PhantomData,
+        };
+        let mut service = deadline.layer(PendingService);
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(matches!(service.poll_ready(&mut cx), Poll::Pending));
+    }
+
+    #[derive(Debug, Clone)]
+    struct CountingPool(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl DatabasePool for CountingPool {
+        async fn initiate(&self, _: &str) -> Result<(), DatabaseError> {
+            Ok(())
+        }
+        async fn count(&self, _: &str) -> Result<i64, DatabaseError> {
+            Ok(0)
+        }
+        async fn store(&self, _: &str, _: &str, _: i64, _: &str) -> Result<(), DatabaseError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn load(&self, _: &str, _: &str) -> Result<Option<String>, DatabaseError> {
+            Ok(None)
+        }
+        async fn delete_one_by_id(&self, _: &str, _: &str) -> Result<(), DatabaseError> {
+            Ok(())
+        }
+        async fn exists(&self, _: &str, _: &str) -> Result<bool, DatabaseError> {
+            Ok(false)
+        }
+        async fn delete_by_expiry(&self, _: &str) -> Result<Vec<String>, DatabaseError> {
+            Ok(Vec::new())
+        }
+        async fn delete_all(&self, _: &str) -> Result<(), DatabaseError> {
+            Ok(())
+        }
+        async fn get_ids(&self, _: &str) -> Result<Vec<String>, DatabaseError> {
+            Ok(Vec::new())
+        }
+        fn auto_handles_expiry(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn is_marked_and_clock_skew_boundary_enforce_exact_predicates() {
+        use tower::{Layer as _, ServiceExt as _};
+
+        let mem_store = store::<SessionNullPool>(None, &SessionOptions::development())
+            .await
+            .expect("memory store");
+        let boundary_deadline = SignInDeadline::<SessionNullPool> {
+            lifetime_ms: 90_000,
+            store_every_visitor: false,
+            signed_cookies: false,
+            cookie_name: "session".to_string(),
+            table_name: "sessions".to_string(),
+            fresh_ids: Arc::default(),
+            pool: PhantomData,
+        };
+        let check_service = SessionLayer::new(mem_store).layer(tower::service_fn(
+            move |req: http::Request<axum::body::Body>| {
+                let deadline = boundary_deadline.clone();
+                async move {
+                    let session = req
+                        .extensions()
+                        .get::<Session<SessionNullPool>>()
+                        .cloned()
+                        .expect("session");
+                    assert!(!is_marked(&session));
+                    session.set(KEPT_KEY, true);
+                    assert!(is_marked(&session));
+                    session.remove(KEPT_KEY);
+                    session.set(SIGNED_IN_KEY, 1_u64);
+                    assert!(is_marked(&session));
+                    session.remove(SIGNED_IN_KEY);
+                    session.set(CSRF_KEY, "tok");
+                    assert!(is_marked(&session));
+                    session.remove(CSRF_KEY);
+                    assert!(!is_marked(&session));
+
+                    // Exact 30_000 ms future clock-skew boundary must NOT expire.
+                    let mut verified_boundary = false;
+                    for _ in 0_i32..10_i32 {
+                        let start = now_ms();
+                        let mut tick = start;
+                        while tick == start {
+                            tick = now_ms();
+                        }
+                        let future_ts = tick.checked_add(30_000).expect("timestamp");
+                        session.set(SIGNED_IN_KEY, future_ts);
+                        session.set("keep", "yes");
+                        deadline.apply(&session, true);
+                        if now_ms() == tick {
+                            assert_eq!(
+                                session.get::<String>("keep").as_deref(),
+                                Some("yes"),
+                                "exact 30_000 ms skew boundary must stay valid"
+                            );
+                            verified_boundary = true;
+                            break;
+                        }
+                    }
+                    assert!(verified_boundary, "did not observe same-ms boundary");
+                    Ok::<_, Infallible>(http::Response::new(axum::body::Body::empty()))
+                }
+            },
+        ));
+        check_service
+            .oneshot(http::Request::new(axum::body::Body::empty()))
+            .await
+            .expect("infallible");
+    }
+
+    #[tokio::test]
+    async fn apply_unsigned_cookie_and_memory_kept_mark_enforce_storage() {
+        use std::sync::atomic::AtomicUsize;
+        use tower::{Layer as _, ServiceExt as _};
+
+        let run_apply = |signed_cookies: bool| async move {
+            let writes = Arc::new(AtomicUsize::new(0));
+            let db_store = store(
+                Some(CountingPool(Arc::clone(&writes))),
+                &SessionOptions::development(),
+            )
+            .await
+            .expect("counting store");
+            let fresh_ids: Arc<Mutex<FreshIds>> = Arc::default();
+            let deadline = SignInDeadline::<CountingPool> {
+                lifetime_ms: 90_000,
+                store_every_visitor: false,
+                signed_cookies,
+                cookie_name: "session".to_string(),
+                table_name: "sessions".to_string(),
+                fresh_ids: Arc::clone(&fresh_ids),
+                pool: PhantomData,
+            };
+            let service = SessionLayer::new(db_store).layer(tower::service_fn(
+                move |req: http::Request<axum::body::Body>| {
+                    let deadline = deadline.clone();
+                    let fresh_ids = Arc::clone(&fresh_ids);
+                    async move {
+                        let session = req
+                            .extensions()
+                            .get::<Session<CountingPool>>()
+                            .cloned()
+                            .expect("session");
+                        fresh_ids
+                            .lock()
+                            .expect("lock")
+                            .insert(session.get_session_id());
+                        session.set_store(true);
+                        deadline.apply(&session, true);
+                        Ok::<_, Infallible>(http::Response::new(axum::body::Body::empty()))
+                    }
+                },
+            ));
+            let _ = service
+                .oneshot(http::Request::new(axum::body::Body::empty()))
+                .await
+                .expect("infallible");
+            writes.load(Ordering::SeqCst)
+        };
+        assert_eq!(
+            run_apply(true).await,
+            0,
+            "signed fresh session with sent cookie must not write to store"
+        );
+        assert_eq!(
+            run_apply(false).await,
+            1,
+            "unsigned fresh session with sent cookie keeps storage enabled"
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_direct_set_store_marks_session_as_kept() {
+        use tower::{Layer as _, ServiceExt as _};
+
+        let options = SessionOptions::development();
+        let mem_store = store::<SessionNullPool>(None, &options)
+            .await
+            .expect("memory store");
+        let app = layer(mem_store, &options).layer(tower::service_fn(
+            |req: http::Request<axum::body::Body>| async move {
+                let session = req
+                    .extensions()
+                    .get::<Session<SessionNullPool>>()
+                    .cloned()
+                    .expect("session");
+                let already_kept = session.get::<bool>(KEPT_KEY).unwrap_or(false);
+                if !already_kept {
+                    session.set_store(true);
+                    session.set("direct", 1_i32);
+                }
+                let mut res = http::Response::new(axum::body::Body::empty());
+                res.headers_mut().insert(
+                    http::header::HeaderName::from_static("x-kept"),
+                    http::HeaderValue::from_static(if already_kept { "yes" } else { "no" }),
+                );
+                Ok::<_, Infallible>(res)
+            },
+        ));
+        let first = app
+            .clone()
+            .oneshot(http::Request::new(axum::body::Body::empty()))
+            .await
+            .expect("first");
+        assert_eq!(first.headers().get("x-kept").expect("x-kept"), "no");
+        let cookie = first
+            .headers()
+            .get(http::header::SET_COOKIE)
+            .expect("set-cookie")
+            .to_str()
+            .expect("utf8")
+            .split(';')
+            .next()
+            .expect("pair")
+            .to_string();
+        let mut second_req = http::Request::new(axum::body::Body::empty());
+        second_req.headers_mut().insert(
+            http::header::COOKIE,
+            http::HeaderValue::from_str(&cookie).expect("header"),
+        );
+        let second = app.oneshot(second_req).await.expect("second");
+        assert_eq!(second.headers().get("x-kept").expect("x-kept"), "yes");
+    }
 }
