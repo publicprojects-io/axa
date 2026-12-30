@@ -169,6 +169,7 @@ queue = ["dep:sqlx", "sqlx/postgres", "dep:axa-postgres-job-queue"]
 # Each of these re-exports a subcrate under the same name.
 idempotency = ["dep:axa-idempotency-key", "dep:sqlx", "sqlx/postgres"]
 keycloak = ["dep:axa-keycloak-auth"]
+oidc = ["dep:axa-oidc-auth", "paseto"]
 openapi = ["dep:axa-openapi-docs"]
 opentelemetry = ["dep:axa-opentelemetry"]
 # Needs `queue` for what it sits beside: sqlx errors as `axa::Error`, and `server::run`.
@@ -188,6 +189,8 @@ mail = ["dep:axa-mail"]
 # Object storage on local disk, memory, or S3, as `axa::storage`.
 storage = ["dep:axa-storage-with-apache-arrow-and-aws"]
 paseto = ["dep:axa-paseto-auth"]
+# Load PASETO keys from env/_FILE or HTTPS URL and poll for rotations with shutdown.
+paseto-key-fetch = ["paseto", "axa-paseto-auth/key-fetch"]
 # `axa::error` answers with `axa-problem`, so this adds
 # nothing, and stays so that a service naming it still builds.
 problem = []
@@ -213,6 +216,8 @@ post-quantum-cryptography = [
   "rustls/prefer-post-quantum",
   "axa-http-client?/post-quantum-cryptography",
   "axa-mysql-diesel?/post-quantum-cryptography",
+  "axa-oidc-auth?/post-quantum-cryptography",
+  "axa-paseto-auth?/post-quantum-cryptography",
   "axa-postgres-diesel?/post-quantum-cryptography",
   "axa-redis-cache?/post-quantum-cryptography",
   "axa-request-rate-limit?/post-quantum-cryptography",
@@ -235,6 +240,7 @@ axa-http-client = { version = "0.2.5", path = "crates/axa-http-client", optional
 axa-mail = { version = "0.1.8", path = "crates/axa-mail", optional = true }
 axa-storage-with-apache-arrow-and-aws = { version = "0.1.6", path = "crates/axa-storage-with-apache-arrow-and-aws", optional = true }
 axa-keycloak-auth = { version = "0.5.8", path = "crates/axa-keycloak-auth", optional = true }
+axa-oidc-auth = { version = "0.1.0", path = "crates/axa-oidc-auth", optional = true }
 axa-paseto-auth = { version = "0.8.1", path = "crates/axa-paseto-auth", optional = true }
 axa-problem = { version = "0.2.2", path = "crates/axa-problem" }
 axa-prometheus-metrics = { version = "0.1.5", path = "crates/axa-prometheus-metrics", optional = true }

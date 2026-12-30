@@ -9,11 +9,24 @@ readme = "README.md"
 repository = "https://github.com/publicprojects-io/axa/"
 license = "MIT OR Apache-2.0 OR BSD-3-Clause OR GPL-2.0-only OR GPL-3.0-only OR OGL-UK-3.0 OR CC-BY-SA-4.0"
 
+[features]
+default = []
+# Load PASETO keys from env/_FILE or an HTTPS URL and poll for rotations with shutdown support.
+key-fetch = ["dep:axa-environment", "dep:reqwest", "dep:rustls", "dep:serde_json", "dep:tokio", "dep:url"]
+# TLS key exchange prefers the hybrid `X25519MLKEM768`, offering it first.
+post-quantum-cryptography = ["rustls?/prefer-post-quantum"]
+
 [dependencies]
 authentication-verifier = "0.10.0"
+axa-environment = { version = "0.2.2", path = "../axa-environment", optional = true }
 axa-problem = { version = "0.2.1", path = "../axa-problem" }
 axum = "0.8"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"], optional = true }
+serde_json = { version = "1.0.157", optional = true }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"], optional = true }
 tracing = "0.1"
+url = { version = "2", optional = true }
 
 [dev-dependencies]
 base64 = "0.23"
@@ -22,7 +35,7 @@ proptest = { version = "1.12", default-features = false, features = ["std"] }
 rusty_paseto = { version = "0.10", default-features = false, features = ["v4_public", "serde_json"] }
 serde_json = "1.0.157"
 sha2 = "0.11"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tower = { version = "0.5", features = ["util"] }
 tracing-subscriber = { version = "0.3", features = ["fmt", "registry"] }
 

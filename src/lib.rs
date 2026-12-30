@@ -76,7 +76,9 @@
 //! | `webhooks` | Standard Webhooks signing and verifying, HMAC-SHA256 and Ed25519, as `axa::webhooks` |
 //! | `api-tokens` | Opaque API tokens kept only as a SHA-256 hash, with scopes, expiry, and last use, as `axa::api_tokens` |
 //! | `keycloak` | Keycloak bearer authentication and ABAC enforcement, as `axa::keycloak` |
+//! | `oidc` | OIDC JWT bearer verification with JWKS discovery and role mapping, as `axa::oidc` |
 //! | `paseto` | PASETO bearer authentication and ABAC enforcement, as `axa::paseto` |
+//! | `paseto-key-fetch` | `paseto`, with `_FILE`/HTTPS key-set loading and shutdown-aware rotation polling |
 //! | `problem` | Nothing: RFC 9457 problem details are always `axa::problem`, as [`Error`] answers with them |
 //! | `prometheus` | Prometheus text exposition, as `axa::prometheus` |
 //! | `prometheus-tokio` | `prometheus`, with `runtime::TokioMetrics`: Tokio runtime and task metrics |
@@ -175,6 +177,8 @@ pub use axa_mysql_seaorm::{query, schema};
 pub use axa_mysql_sqlx as mysql_sqlx;
 #[cfg(feature = "mysql-toasty")]
 pub use axa_mysql_toasty as mysql_toasty;
+#[cfg(feature = "oidc")]
+pub use axa_oidc_auth as oidc;
 #[cfg(feature = "openapi")]
 pub use axa_openapi_docs as openapi;
 #[cfg(feature = "opentelemetry")]

@@ -52,6 +52,8 @@
 
 use std::{future::Future, net::IpAddr, pin::Pin, sync::Arc};
 
+#[cfg(feature = "key-fetch")]
+pub mod key_fetch;
 mod tenant;
 pub use tenant::{
     DEFAULT_TENANT_ATTRIBUTE, MAX_TENANT_ID_LEN, SuspendedCheck, Tenant, TenantRejection,

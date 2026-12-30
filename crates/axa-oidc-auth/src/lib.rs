@@ -1,0 +1,1013 @@
+//! OIDC JWT access-token verification with discovery, JWKS caching/refetching, and
+//! role-claim mapping into [`authentication_verifier::Claims`].
+//!
+//! Register an [`OidcVerifier`] on [`axa_paseto_auth::Guard::with_verifier`] so one
+//! middleware, one ABAC policy, and the standard `AuthUser`, `Allowed`, and `Tenant`
+//! extractors cover both PASETO and OIDC bearer tokens.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    time::{Duration, Instant},
+};
+
+use authentication_verifier::Claims;
+use axa_environment::secret_from_lookup;
+use axa_paseto_auth::{TokenVerifier, VerifyFuture, parse_bool};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use jsonwebtoken::{
+    Algorithm, DecodingKey, Validation,
+    jwk::{AlgorithmParameters, JwkSet},
+};
+use serde::Deserialize;
+use serde_json::Value;
+use thiserror::Error;
+use tokio::sync::Mutex;
+use url::{Host, Url};
+
+/// Default JWT claim read for caller roles when `{PREFIX}_OIDC_ROLES_CLAIM` is unset.
+pub const DEFAULT_ROLES_CLAIM: &str = "roles";
+
+/// Maximum bytes read from an OIDC discovery document or JWKS endpoint (1 MiB).
+pub const MAX_BODY_BYTES: usize = 1_048_576;
+
+/// Default minimum wait between JWKS refetches triggered by an unknown `kid`.
+pub const DEFAULT_JWKS_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// Default HTTP timeout for discovery and JWKS fetches.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Clock skew leeway for `exp` and `nbf`, in seconds.
+pub const LEEWAY_SECONDS: u64 = 60;
+
+/// Asymmetric signing algorithms accepted for OIDC access tokens.
+/// Symmetric (`HS*`) and `none` are refused unconditionally.
+const ALGORITHMS: &[Algorithm] = &[
+    Algorithm::RS256,
+    Algorithm::RS384,
+    Algorithm::RS512,
+    Algorithm::PS256,
+    Algorithm::PS384,
+    Algorithm::PS512,
+    Algorithm::ES256,
+    Algorithm::ES384,
+    Algorithm::EdDSA,
+];
+
+/// Errors produced when configuring, discovering, or verifying with [`OidcVerifier`].
+#[derive(Debug, Error)]
+pub enum OidcError {
+    /// Invalid or incomplete OIDC configuration.
+    #[error("oidc configuration error: {0}")]
+    Config(String),
+    /// Discovery or JWKS HTTP fetch failed, exceeded size limits, or returned invalid data.
+    #[error("oidc discovery error: {0}")]
+    Discovery(String),
+    /// Bearer token failed verification or claim checks.
+    #[error("oidc token rejected: {0}")]
+    Token(String),
+}
+
+/// Configuration for one OIDC identity provider.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OidcSettings {
+    /// Expected `iss` claim and discovery base URL (`https://...`, or `http://` on loopback).
+    pub issuer: String,
+    /// Accepted `aud` values (must be non-empty).
+    pub audiences: Vec<String>,
+    /// Dotted claim path carrying caller roles (defaults to `"roles"`).
+    pub roles_claim: String,
+    /// Map from provider role name to ABAC attribute name → values.
+    pub role_map: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    /// Whether `email_verified` must be boolean `true` when `email` is present/required.
+    pub require_verified_email: bool,
+    /// Minimum wait between unknown-`kid` JWKS refetches.
+    pub jwks_refresh_cooldown: Duration,
+    /// HTTP timeout for discovery and JWKS fetches.
+    pub request_timeout: Duration,
+}
+
+impl fmt::Debug for OidcSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OidcSettings")
+            .field("issuer", &self.issuer)
+            .field("audiences", &self.audiences)
+            .field("roles_claim", &self.roles_claim)
+            .field("role_map_entries", &self.role_map.len())
+            .field("require_verified_email", &self.require_verified_email)
+            .field("jwks_refresh_cooldown", &self.jwks_refresh_cooldown)
+            .field("request_timeout", &self.request_timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OidcSettings {
+    /// Build settings with defaults (`roles_claim = "roles"`, `require_verified_email = true`,
+    /// 30s refresh cooldown, 10s HTTP timeout).
+    ///
+    /// # Errors
+    ///
+    /// Fails closed when `issuer` is not a valid HTTPS (or loopback HTTP) URL without
+    /// embedded credentials, or when `audiences` is empty.
+    pub fn new(issuer: impl Into<String>, audiences: Vec<String>) -> Result<Self, OidcError> {
+        let issuer = issuer.into().trim().to_string();
+        validate_url(&issuer)?;
+        let audiences: Vec<String> = audiences
+            .into_iter()
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
+            .collect();
+        if audiences.is_empty() {
+            return Err(OidcError::Config(
+                "at least one OIDC audience is required".to_string(),
+            ));
+        }
+        Ok(Self {
+            issuer,
+            audiences,
+            roles_claim: DEFAULT_ROLES_CLAIM.to_string(),
+            role_map: BTreeMap::new(),
+            require_verified_email: true,
+            jwks_refresh_cooldown: DEFAULT_JWKS_REFRESH_COOLDOWN,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+        })
+    }
+
+    /// Read `{prefix}_OIDC_*` variables through `lookup`.
+    ///
+    /// Variables read:
+    /// - `{prefix}_OIDC_ISSUER`
+    /// - `{prefix}_OIDC_AUDIENCES` (comma-separated, required when issuer is set)
+    /// - `{prefix}_OIDC_ROLES_CLAIM` (optional, default `"roles"`)
+    /// - `{prefix}_OIDC_ROLE_MAP` or `{prefix}_OIDC_ROLE_MAP_FILE` (optional JSON)
+    /// - `{prefix}_OIDC_REQUIRE_VERIFIED_EMAIL` (optional bool, default `true`)
+    ///
+    /// Returns `Ok(None)` only when none of these variables are set. Any partial or
+    /// invalid configuration fails closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OidcError::Config`] on partial or invalid settings.
+    pub fn from_lookup(
+        prefix: &str,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<Self>, OidcError> {
+        let var = |suffix: &str| format!("{prefix}_OIDC_{suffix}");
+        let non_blank = |key: &str| lookup(key).filter(|v| !v.trim().is_empty());
+
+        let issuer_key = var("ISSUER");
+        let audiences_key = var("AUDIENCES");
+        let roles_key = var("ROLES_CLAIM");
+        let role_map_key = var("ROLE_MAP");
+        let verified_key = var("REQUIRE_VERIFIED_EMAIL");
+
+        let issuer = non_blank(&issuer_key);
+        let audiences_raw = non_blank(&audiences_key);
+        let roles_raw = non_blank(&roles_key);
+        let verified_raw = non_blank(&verified_key);
+        let role_map_raw = secret_from_lookup(&role_map_key, &lookup)
+            .map_err(|error| OidcError::Config(error.to_string()))?;
+
+        let Some(issuer) = issuer else {
+            if audiences_raw.is_some()
+                || roles_raw.is_some()
+                || role_map_raw.is_some()
+                || verified_raw.is_some()
+            {
+                return Err(OidcError::Config(format!(
+                    "{issuer_key} is required when other {prefix}_OIDC_* settings are set"
+                )));
+            }
+            return Ok(None);
+        };
+
+        let audiences: Vec<String> = audiences_raw
+            .as_deref()
+            .unwrap_or("")
+            .split(',')
+            .map(|item| item.trim().to_string())
+            .filter(|item| !item.is_empty())
+            .collect();
+        if audiences.is_empty() {
+            return Err(OidcError::Config(format!(
+                "{audiences_key} is required when {issuer_key} is set"
+            )));
+        }
+
+        let mut settings = Self::new(issuer, audiences)?;
+        if let Some(claim) = roles_raw {
+            settings.roles_claim = claim.trim().to_string();
+        }
+        if let Some(json) = role_map_raw {
+            settings.role_map = serde_json::from_str(&json).map_err(|error| {
+                OidcError::Config(format!("{role_map_key} is not valid JSON: {error}"))
+            })?;
+        }
+        if let Some(raw) = verified_raw {
+            settings.require_verified_email = parse_bool(&raw).ok_or_else(|| {
+                OidcError::Config(format!("{verified_key} is not a valid boolean"))
+            })?;
+        }
+        Ok(Some(settings))
+    }
+
+    /// Read `{prefix}_OIDC_*` variables from the process environment.
+    ///
+    /// Non-UTF-8 environment variables fail closed rather than reading as unset.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OidcError::Config`] on non-UTF-8, partial, or invalid settings.
+    pub fn from_env(prefix: &str) -> Result<Option<Self>, OidcError> {
+        let suffixes = [
+            "ISSUER",
+            "AUDIENCES",
+            "ROLES_CLAIM",
+            "ROLE_MAP",
+            "ROLE_MAP_FILE",
+            "REQUIRE_VERIFIED_EMAIL",
+        ];
+        let mut values = BTreeMap::new();
+        for suffix in suffixes {
+            let key = format!("{prefix}_OIDC_{suffix}");
+            if let Some(raw) = std::env::var_os(&key) {
+                let text = raw
+                    .into_string()
+                    .map_err(|_| OidcError::Config(format!("{key} is not valid UTF-8")))?;
+                values.insert(key, text);
+            }
+        }
+        Self::from_lookup(prefix, |key| values.get(key).cloned())
+    }
+}
+
+/// Validate that `raw` is a syntactically valid `https://` URL (or `http://` targeting
+/// an exact loopback host: `localhost`, `127.0.0.1`, or `::1`), with no embedded
+/// username, password, query, or fragment.
+fn validate_url(raw: &str) -> Result<Url, OidcError> {
+    let parsed =
+        Url::parse(raw).map_err(|_| OidcError::Config("URL could not be parsed".to_string()))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(OidcError::Config(
+            "URL must not contain user or password credentials".to_string(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(OidcError::Config(
+            "URL must not contain a query string or fragment".to_string(),
+        ));
+    }
+    let allowed_scheme = match parsed.scheme() {
+        "https" => parsed.host().is_some(),
+        "http" => is_loopback_host(parsed.host().as_ref()),
+        _ => false,
+    };
+    if !allowed_scheme {
+        return Err(OidcError::Config(
+            "URL must use https (http is allowed only for loopback hosts)".to_string(),
+        ));
+    }
+    Ok(parsed)
+}
+
+fn is_loopback_host(host: Option<&Host<&str>>) -> bool {
+    match host {
+        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// Validate a discovered `jwks_uri` (may carry a query string, must still be HTTPS or
+/// loopback HTTP without credentials).
+fn validate_jwks_url(raw: &str) -> Result<Url, OidcError> {
+    let parsed = Url::parse(raw)
+        .map_err(|_| OidcError::Discovery("jwks_uri could not be parsed".to_string()))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(OidcError::Discovery(
+            "jwks_uri must not contain user or password credentials".to_string(),
+        ));
+    }
+    let allowed_scheme = match parsed.scheme() {
+        "https" => parsed.host().is_some(),
+        "http" => is_loopback_host(parsed.host().as_ref()),
+        _ => false,
+    };
+    if !allowed_scheme {
+        return Err(OidcError::Discovery(
+            "jwks_uri must use https (http is allowed only for loopback hosts)".to_string(),
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Extract the unverified `iss` string from a 3-segment JWT payload.
+///
+/// Used only to route a non-PASETO bearer token to a configured [`OidcVerifier`].
+/// Never trust the returned string as identity; cryptographic verification still
+/// validates `iss` against the configured issuer.
+#[must_use]
+pub fn unverified_jwt_issuer(token: &str) -> Option<String> {
+    if token.starts_with("v4.") {
+        return None;
+    }
+    let mut parts = token.split('.');
+    let header = parts.next()?;
+    let payload = parts.next()?;
+    let sig = parts.next()?;
+    if header.is_empty() || payload.is_empty() || sig.is_empty() || parts.next().is_some() {
+        return None;
+    }
+    let bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()?
+        .get("iss")?
+        .as_str()
+        .map(str::to_string)
+}
+
+#[derive(Deserialize)]
+struct DiscoveryDocument {
+    issuer: String,
+    jwks_uri: String,
+}
+
+#[derive(Default)]
+struct KeyState {
+    keys: Option<JwkSet>,
+    fetched: Option<Instant>,
+}
+
+/// Verifies access tokens from one OIDC identity provider using its discovery document
+/// and JWKS endpoint.
+pub struct OidcVerifier {
+    settings: OidcSettings,
+    state: Mutex<KeyState>,
+    http: Option<reqwest::Client>,
+}
+
+impl fmt::Debug for OidcVerifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OidcVerifier")
+            .field("settings", &self.settings)
+            .finish_non_exhaustive()
+    }
+}
+
+fn install_tls_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
+fn build_http_client(timeout: Duration) -> Result<reqwest::Client, OidcError> {
+    install_tls_provider();
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+        .map_err(|error| OidcError::Config(format!("could not build HTTP client: {error}")))
+}
+
+async fn fetch_bounded_json<T: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    url: Url,
+    label: &str,
+) -> Result<T, OidcError> {
+    let mut response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| OidcError::Discovery(format!("{label} request failed: {error}")))?;
+    if !response.status().is_success() {
+        return Err(OidcError::Discovery(format!(
+            "{label} returned HTTP {}",
+            response.status().as_u16()
+        )));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| OidcError::Discovery(format!("failed reading {label}: {error}")))?
+    {
+        let next_len = body
+            .len()
+            .checked_add(chunk.len())
+            .ok_or_else(|| OidcError::Discovery(format!("{label} exceeded size limit")))?;
+        if next_len > MAX_BODY_BYTES {
+            return Err(OidcError::Discovery(format!(
+                "{label} exceeded {MAX_BODY_BYTES} byte limit"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body)
+        .map_err(|error| OidcError::Discovery(format!("invalid {label} JSON: {error}")))
+}
+
+impl OidcVerifier {
+    /// Build a verifier whose keys are fetched lazily on first verification (or via
+    /// [`OidcVerifier::ready`]).
+    ///
+    /// # Errors
+    ///
+    /// Fails if `settings` are invalid or the HTTP client cannot be constructed.
+    pub fn new(settings: OidcSettings) -> Result<Self, OidcError> {
+        validate_url(&settings.issuer)?;
+        if settings.audiences.is_empty() {
+            return Err(OidcError::Config(
+                "at least one OIDC audience is required".to_string(),
+            ));
+        }
+        let http = build_http_client(settings.request_timeout)?;
+        Ok(Self {
+            settings,
+            state: Mutex::new(KeyState::default()),
+            http: Some(http),
+        })
+    }
+
+    /// Build a verifier and eagerly fetch the provider's discovery document and JWKS,
+    /// failing closed at boot if the provider is unreachable or misconfigured.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OidcError::Config`] or [`OidcError::Discovery`].
+    pub async fn discover(settings: OidcSettings) -> Result<Self, OidcError> {
+        let verifier = Self::new(settings)?;
+        let Some(http) = verifier.http.as_ref() else {
+            return Ok(verifier);
+        };
+        let keys = verifier.fetch_keys(http).await?;
+        {
+            let mut state = verifier.state.lock().await;
+            state.keys = Some(keys);
+            state.fetched = Some(Instant::now());
+        }
+        Ok(verifier)
+    }
+
+    /// Build a verifier backed by a fixed [`JwkSet`] that makes no network calls
+    /// (for offline unit tests).
+    ///
+    /// # Errors
+    ///
+    /// Fails if `settings` are invalid.
+    pub fn with_keys(settings: OidcSettings, keys: JwkSet) -> Result<Self, OidcError> {
+        validate_url(&settings.issuer)?;
+        if settings.audiences.is_empty() {
+            return Err(OidcError::Config(
+                "at least one OIDC audience is required".to_string(),
+            ));
+        }
+        Ok(Self {
+            settings,
+            state: Mutex::new(KeyState {
+                keys: Some(keys),
+                fetched: Some(Instant::now()),
+            }),
+            http: None,
+        })
+    }
+
+    /// Configured issuer URL.
+    #[must_use]
+    pub fn issuer(&self) -> &str {
+        &self.settings.issuer
+    }
+
+    /// Check that the provider's discovery document and JWKS are reachable and valid.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OidcError::Discovery`] when discovery or JWKS fetch fails.
+    pub async fn ready(&self) -> Result<(), OidcError> {
+        let Some(http) = self.http.as_ref() else {
+            return Ok(());
+        };
+        let keys = self.fetch_keys(http).await?;
+        let mut state = self.state.lock().await;
+        state.keys = Some(keys);
+        state.fetched = Some(Instant::now());
+        Ok(())
+    }
+
+    async fn fetch_keys(&self, http: &reqwest::Client) -> Result<JwkSet, OidcError> {
+        let discovery_raw = format!(
+            "{}/.well-known/openid-configuration",
+            self.settings.issuer.trim_end_matches('/')
+        );
+        let discovery_url = validate_jwks_url(&discovery_raw)?;
+        let doc: DiscoveryDocument =
+            fetch_bounded_json(http, discovery_url, "OIDC discovery document").await?;
+        if doc.issuer != self.settings.issuer {
+            return Err(OidcError::Discovery(
+                "discovery document issuer does not match configured issuer".to_string(),
+            ));
+        }
+        let jwks_url = validate_jwks_url(&doc.jwks_uri)?;
+        fetch_bounded_json(http, jwks_url, "OIDC JWKS").await
+    }
+
+    async fn refresh_if_needed(&self, kid: Option<&str>) {
+        let Some(http) = self.http.as_ref() else {
+            return;
+        };
+        let mut state = self.state.lock().await;
+        let has_key = state.keys.as_ref().is_some_and(|keys| match kid {
+            Some(kid) => keys.find(kid).is_some(),
+            None => keys.keys.len() == 1,
+        });
+        if has_key {
+            return;
+        }
+        if state
+            .fetched
+            .is_some_and(|when| when.elapsed() < self.settings.jwks_refresh_cooldown)
+        {
+            return;
+        }
+        state.fetched = Some(Instant::now());
+        match self.fetch_keys(http).await {
+            Ok(keys) => state.keys = Some(keys),
+            Err(error) => {
+                tracing::error!(
+                    issuer = %self.settings.issuer,
+                    %error,
+                    "oidc_jwks_refresh_failed"
+                );
+            }
+        }
+    }
+
+    /// Cryptographically verify a JWT bearer token and map its claims into
+    /// [`authentication_verifier::Claims`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OidcError::Token`] for any malformed, unsupported-algorithm,
+    /// unsigned, wrong-key, wrong-issuer/audience, expired/not-yet-valid, or
+    /// unverified-email token.
+    pub async fn verify(&self, token: &str) -> Result<Claims, OidcError> {
+        let header = jsonwebtoken::decode_header(token)
+            .map_err(|error| OidcError::Token(format!("malformed token: {error}")))?;
+        if !ALGORITHMS.contains(&header.alg) {
+            return Err(OidcError::Token(format!(
+                "algorithm {:?} is not accepted",
+                header.alg
+            )));
+        }
+        self.refresh_if_needed(header.kid.as_deref()).await;
+        let key = {
+            let state = self.state.lock().await;
+            let keys = state
+                .keys
+                .as_ref()
+                .ok_or_else(|| OidcError::Token("provider keys are not available".to_string()))?;
+            let jwk = match header.kid.as_deref() {
+                Some(kid) => keys.find(kid),
+                None if keys.keys.len() == 1 => keys.keys.first(),
+                None => None,
+            }
+            .ok_or_else(|| OidcError::Token("no key matches the token".to_string()))?;
+            if matches!(jwk.algorithm, AlgorithmParameters::OctetKey(_)) {
+                return Err(OidcError::Token(
+                    "symmetric keys are not accepted".to_string(),
+                ));
+            }
+            DecodingKey::from_jwk(jwk)
+                .map_err(|error| OidcError::Token(format!("unusable JWK: {error}")))?
+        };
+
+        let mut validation = Validation::new(header.alg);
+        validation.set_issuer(&[&self.settings.issuer]);
+        validation.set_audience(&self.settings.audiences);
+        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+        validation.validate_nbf = true;
+        validation.leeway = LEEWAY_SECONDS;
+
+        let data = jsonwebtoken::decode::<Value>(token, &key, &validation)
+            .map_err(|error| OidcError::Token(format!("signature or claims rejected: {error}")))?;
+        time_claims_are_numbers(&data.claims)?;
+        claims_from(&data.claims, &self.settings)
+    }
+}
+
+impl TokenVerifier for OidcVerifier {
+    fn matches(&self, token: &str) -> bool {
+        unverified_jwt_issuer(token).as_deref() == Some(self.settings.issuer.as_str())
+    }
+
+    fn verify<'a>(&'a self, token: &'a str) -> VerifyFuture<'a> {
+        Box::pin(async move {
+            OidcVerifier::verify(self, token)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    }
+}
+
+/// Defense-in-depth check that present `exp`, `nbf`, and `iat` claims are JSON numbers.
+fn time_claims_are_numbers(claims: &Value) -> Result<(), OidcError> {
+    for name in ["exp", "nbf", "iat"] {
+        if let Some(value) = claims.get(name)
+            && !value.is_number()
+        {
+            return Err(OidcError::Token(format!("claim '{name}' is not a number")));
+        }
+    }
+    Ok(())
+}
+
+/// Read roles from a dotted claim path (array of strings or whitespace-separated string).
+fn extract_roles(claims: &Value, path: &str) -> Vec<String> {
+    let mut cursor = claims;
+    for segment in path.split('.') {
+        let Some(next) = cursor.get(segment) else {
+            return Vec::new();
+        };
+        cursor = next;
+    }
+    match cursor {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Value::String(text) => text.split_whitespace().map(str::to_string).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn claims_from(claims: &Value, settings: &OidcSettings) -> Result<Claims, OidcError> {
+    let text = |key: &str| {
+        claims
+            .get(key)
+            .and_then(Value::as_str)
+            .map_or("", str::trim)
+            .to_string()
+    };
+
+    let sub = text("sub");
+    if sub.is_empty() {
+        return Err(OidcError::Token("subject is empty".to_string()));
+    }
+
+    if settings.require_verified_email
+        && claims.get("email_verified").and_then(Value::as_bool) != Some(true)
+    {
+        return Err(OidcError::Token("email is not verified".to_string()));
+    }
+
+    let email = text("email");
+    let mut attrs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for role in extract_roles(claims, &settings.roles_claim) {
+        if let Some(mapped) = settings.role_map.get(&role) {
+            for (attr, values) in mapped {
+                attrs
+                    .entry(attr.clone())
+                    .or_default()
+                    .extend(values.iter().cloned());
+            }
+        }
+    }
+
+    let carried: Vec<String> = match claims.get("aud") {
+        Some(Value::String(aud)) => vec![aud.clone()],
+        Some(Value::Array(list)) => list
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let aud = settings
+        .audiences
+        .iter()
+        .find(|aud| carried.contains(aud))
+        .or_else(|| settings.audiences.first())
+        .cloned()
+        .unwrap_or_else(String::new);
+
+    let number = |key: &str| claims.get(key).and_then(Value::as_i64);
+    let name = [text("name"), text("preferred_username")]
+        .into_iter()
+        .find(|value| !value.is_empty())
+        .unwrap_or_else(String::new);
+    let sid = [text("sid"), text("jti")]
+        .into_iter()
+        .find(|value| !value.is_empty())
+        .unwrap_or_else(String::new);
+
+    Ok(Claims {
+        sub,
+        email,
+        name,
+        iss: text("iss"),
+        aud,
+        exp: number("exp").unwrap_or(0_i64),
+        iat: number("iat").unwrap_or(0_i64),
+        nbf: number("nbf"),
+        sid,
+        scope: Vec::new(),
+        roles: Vec::new(),
+        attrs: attrs
+            .into_iter()
+            .map(|(k, v)| (k, v.into_iter().collect()))
+            .collect(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use axum::{Json, Router, http::StatusCode, routing::get};
+    use jsonwebtoken::{EncodingKey, Header};
+    use serde_json::json;
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    /// Throwaway P-256 PKCS#8 DER key for unit tests only.
+    const TEST_EC_PKCS8_DER: &[u8] = &[
+        0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d,
+        0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x6d, 0x30,
+        0x6b, 0x02, 0x01, 0x01, 0x04, 0x20, 0x9b, 0xab, 0xa9, 0x80, 0xaa, 0x6b, 0x11, 0xda, 0x2c,
+        0xa4, 0xcc, 0x79, 0x15, 0x43, 0x2d, 0x17, 0x6b, 0xf1, 0x76, 0x5b, 0x15, 0xdd, 0xc1, 0x46,
+        0x7e, 0x79, 0xfe, 0x7c, 0xdb, 0xc2, 0xa0, 0xfd, 0xa1, 0x44, 0x03, 0x42, 0x00, 0x04, 0x62,
+        0x7c, 0x1e, 0x0b, 0x2a, 0x00, 0x3c, 0xec, 0xe8, 0x88, 0x5f, 0x19, 0x94, 0x6d, 0x98, 0x49,
+        0xcf, 0xb6, 0x2e, 0x09, 0xc0, 0xa6, 0x19, 0xcf, 0xe0, 0xb4, 0x88, 0x53, 0xca, 0x5f, 0x82,
+        0x64, 0x94, 0x4d, 0xbc, 0x80, 0x3a, 0x2c, 0xb6, 0xf7, 0x3d, 0xf2, 0x87, 0x15, 0xb5, 0xc3,
+        0xb6, 0xbd, 0xdf, 0xa1, 0x53, 0xaa, 0x5a, 0xc6, 0xee, 0x9d, 0xc8, 0x1c, 0x31, 0x79, 0xbe,
+        0xfe, 0xf7, 0x7b,
+    ];
+    const ISS: &str = "https://id.example.org/federation";
+    const FAR_FUTURE: i64 = 4_102_444_800;
+
+    fn jwks_value() -> Value {
+        json!({ "keys": [{
+            "kty": "EC", "crv": "P-256", "kid": "k1", "use": "sig", "alg": "ES256",
+            "x": "YnweCyoAPOzoiF8ZlG2YSc-2LgnAphnP4LSIU8pfgmQ",
+            "y": "lE28gDostvc98ocVtcO2vd-hU6paxu6dyBwxeb7-93s",
+        }]})
+    }
+
+    fn jwks() -> JwkSet {
+        serde_json::from_value(jwks_value()).unwrap()
+    }
+
+    fn settings() -> OidcSettings {
+        OidcSettings::from_lookup("APP", |key| match key {
+            "APP_OIDC_ISSUER" => Some(ISS.to_string()),
+            "APP_OIDC_AUDIENCES" => Some("svc-a, svc-b".to_string()),
+            "APP_OIDC_ROLES_CLAIM" => Some("realm_access.roles".to_string()),
+            "APP_OIDC_ROLE_MAP" => Some(
+                r#"{"editor":{"access":["write"],"tenant":["acme"]},"admin":{"access":["admin"]}}"#
+                    .to_string(),
+            ),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap()
+    }
+
+    fn mint(claims: &Value, kid: Option<&str>) -> String {
+        let mut header = Header::new(Algorithm::ES256);
+        header.kid = kid.map(str::to_string);
+        let key = EncodingKey::from_ec_der(TEST_EC_PKCS8_DER);
+        jsonwebtoken::encode(&header, claims, &key).unwrap()
+    }
+
+    #[test]
+    fn from_lookup_fails_closed_on_partial_or_invalid_settings_and_accepts_role_map_file() {
+        assert!(
+            OidcSettings::from_lookup("APP", |_| None)
+                .unwrap()
+                .is_none()
+        );
+
+        // Partial config without ISSUER fails closed.
+        assert!(
+            OidcSettings::from_lookup("APP", |k| {
+                (k == "APP_OIDC_AUDIENCES").then(|| "svc".to_string())
+            })
+            .is_err()
+        );
+        // Issuer without audiences fails closed.
+        assert!(
+            OidcSettings::from_lookup("APP", |k| {
+                (k == "APP_OIDC_ISSUER").then(|| ISS.to_string())
+            })
+            .is_err()
+        );
+        // Non-HTTPS non-loopback issuer and embedded credentials fail closed.
+        for bad_url in [
+            "http://id.example.org/realm",
+            "http://localhost.evil.com/realm",
+            "https://user:s3cr3t_pw@id.example.org/realm",
+            "https://id.example.org/realm?foo=bar",
+            "ftp://id.example.org/realm",
+        ] {
+            let err = OidcSettings::new(bad_url, vec!["svc".to_string()]).unwrap_err();
+            assert!(!err.to_string().contains("s3cr3t_pw"), "{err}");
+        }
+        // Loopback HTTP is allowed for local development/tests.
+        assert!(OidcSettings::new("http://127.0.0.1:8080/realm", vec!["svc".to_string()]).is_ok());
+        assert!(OidcSettings::new("http://localhost:8080/realm", vec!["svc".to_string()]).is_ok());
+        assert!(OidcSettings::new("http://[::1]:8080/realm", vec!["svc".to_string()]).is_ok());
+
+        // Invalid boolean fails closed.
+        assert!(
+            OidcSettings::from_lookup("APP", |k| match k {
+                "APP_OIDC_ISSUER" => Some(ISS.to_string()),
+                "APP_OIDC_AUDIENCES" => Some("svc".to_string()),
+                "APP_OIDC_REQUIRE_VERIFIED_EMAIL" => Some("maybe".to_string()),
+                _ => None,
+            })
+            .is_err()
+        );
+
+        // Role map loaded via _FILE.
+        let dir = std::env::temp_dir().join(format!("axa-oidc-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let map_file = dir.join("role_map.json");
+        std::fs::write(&map_file, r#"{"ops":{"access":["admin"]}}"#).unwrap();
+        let path = map_file.to_str().unwrap().to_string();
+        let loaded = OidcSettings::from_lookup("APP", |k| match k {
+            "APP_OIDC_ISSUER" => Some(ISS.to_string()),
+            "APP_OIDC_AUDIENCES" => Some("svc".to_string()),
+            "APP_OIDC_ROLE_MAP_FILE" => Some(path.clone()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        assert!(loaded.role_map.contains_key("ops"));
+        let debug = format!("{loaded:?}");
+        assert!(!debug.contains("ops"), "{debug}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unverified_jwt_issuer_ignores_paseto_and_malformed_tokens() {
+        let tok = mint(
+            &json!({"iss": ISS, "sub": "u1", "aud": "svc-a", "exp": FAR_FUTURE}),
+            Some("k1"),
+        );
+        assert_eq!(unverified_jwt_issuer(&tok).as_deref(), Some(ISS));
+        assert_eq!(unverified_jwt_issuer("v4.public.abc"), None);
+        assert_eq!(unverified_jwt_issuer("not-a-jwt"), None);
+        assert_eq!(unverified_jwt_issuer("a.b.c.d"), None);
+    }
+
+    #[tokio::test]
+    async fn verifier_maps_roles_and_rejects_bad_algorithms_keys_and_claims() {
+        let verifier = OidcVerifier::with_keys(settings(), jwks()).unwrap();
+        let good = mint(
+            &json!({
+                "iss": ISS,
+                "sub": "user-1",
+                "aud": "svc-a",
+                "exp": FAR_FUTURE,
+                "iat": 1_700_000_000_i64,
+                "email": "alice@example.com",
+                "email_verified": true,
+                "preferred_username": "alice",
+                "realm_access": { "roles": ["editor", "unmapped"] },
+            }),
+            Some("k1"),
+        );
+        let claims = verifier.verify(&good).await.unwrap();
+        assert_eq!(claims.sub, "user-1");
+        assert_eq!(claims.email, "alice@example.com");
+        assert_eq!(claims.name, "alice");
+        assert_eq!(claims.attrs.get("access"), Some(&vec!["write".to_string()]));
+        assert_eq!(claims.attrs.get("tenant"), Some(&vec!["acme".to_string()]));
+        assert!(TokenVerifier::matches(&verifier, &good));
+
+        // Unverified email refused when require_verified_email is true.
+        let unverified = mint(
+            &json!({
+                "iss": ISS,
+                "sub": "user-1",
+                "aud": "svc-a",
+                "exp": FAR_FUTURE,
+                "email": "alice@example.com",
+                "email_verified": false,
+            }),
+            Some("k1"),
+        );
+        assert!(verifier.verify(&unverified).await.is_err());
+
+        // Symmetric HS256 token refused unconditionally.
+        let hs = jsonwebtoken::encode(
+            &Header::new(Algorithm::HS256),
+            &json!({"iss": ISS, "sub": "u1", "aud": "svc-a", "exp": FAR_FUTURE}),
+            &EncodingKey::from_secret(b"secret").unwrap(),
+        )
+        .unwrap();
+        assert!(verifier.verify(&hs).await.is_err());
+
+        // Wrong audience refused.
+        let wrong_aud = mint(
+            &json!({
+                "iss": ISS,
+                "sub": "u1",
+                "aud": "other-svc",
+                "exp": FAR_FUTURE,
+                "email_verified": true,
+            }),
+            Some("k1"),
+        );
+        assert!(verifier.verify(&wrong_aud).await.is_err());
+
+        // Non-numeric time claim helper check.
+        assert!(time_claims_are_numbers(&json!({"exp": "9999999999"})).is_err());
+        assert!(
+            time_claims_are_numbers(&json!({"exp": 1_i64, "nbf": 0_i64, "iat": 0_i64})).is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_and_cooldown_jwks_refresh_work_over_loopback_http() {
+        let jwks_hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let issuer = format!("http://{addr}/realm");
+        let jwks_uri = format!("http://{addr}/jwks");
+
+        let hits = Arc::clone(&jwks_hits);
+        let issuer_for_route = issuer.clone();
+        let jwks_for_route = jwks_uri.clone();
+        let app = Router::new()
+            .route(
+                "/realm/.well-known/openid-configuration",
+                get(move || {
+                    let issuer = issuer_for_route.clone();
+                    let jwks_uri = jwks_for_route.clone();
+                    async move { Json(json!({ "issuer": issuer, "jwks_uri": jwks_uri })) }
+                }),
+            )
+            .route(
+                "/jwks",
+                get(move || {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Json(jwks_value())
+                    }
+                }),
+            )
+            .route(
+                "/redirect/.well-known/openid-configuration",
+                get(|| async { (StatusCode::FOUND, [("location", "/jwks")]) }),
+            );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = OidcSettings::new(issuer.clone(), vec!["svc".to_string()]).unwrap();
+        cfg.jwks_refresh_cooldown = Duration::from_secs(60);
+        let verifier = OidcVerifier::discover(cfg).await.unwrap();
+        assert_eq!(jwks_hits.load(Ordering::SeqCst), 1);
+
+        let good = mint(
+            &json!({
+                "iss": issuer,
+                "sub": "u-live",
+                "aud": "svc",
+                "exp": FAR_FUTURE,
+                "email_verified": true,
+            }),
+            Some("k1"),
+        );
+        let claims = verifier.verify(&good).await.unwrap();
+        assert_eq!(claims.sub, "u-live");
+
+        // Unknown kid within cooldown does not hammer JWKS endpoint.
+        let unknown_kid = mint(
+            &json!({
+                "iss": issuer,
+                "sub": "u-live",
+                "aud": "svc",
+                "exp": FAR_FUTURE,
+                "email_verified": true,
+            }),
+            Some("unknown"),
+        );
+        assert!(verifier.verify(&unknown_kid).await.is_err());
+        assert_eq!(jwks_hits.load(Ordering::SeqCst), 1);
+
+        // Redirects on discovery are refused.
+        let redirect_cfg =
+            OidcSettings::new(format!("http://{addr}/redirect"), vec!["svc".to_string()]).unwrap();
+        assert!(OidcVerifier::discover(redirect_cfg).await.is_err());
+
+        server.abort();
+    }
+}
