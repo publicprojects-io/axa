@@ -1988,15 +1988,99 @@ mod tests {
 
     #[tokio::test]
     async fn error_response_and_adapter_unavailability_edge_branches() {
-        #[cfg(has_sqlx)]
-        assert!(!sqlx_unavailable(&sqlx::Error::RowNotFound));
+        use axum::{Form, body::Body, extract::FromRequest, http::Request};
 
-        #[cfg(has_seaorm)]
+        // `FormRejection::InvalidFormContentType` maps to 415 Unsupported Media Type.
+        let bad_form_req = Request::post("/")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let form_err =
+            Form::<std::collections::HashMap<String, String>>::from_request(bad_form_req, &())
+                .await
+                .unwrap_err();
+        let (status, body) = problem_of(Error::from(form_err)).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(
+            body["detail"],
+            "Send the form as application/x-www-form-urlencoded"
+        );
+
+        #[cfg(has_sqlx)]
         {
-            assert!(seaorm_sqlx(&sea_orm::DbErr::Custom("other".into())).is_none());
-            assert!(seaorm_unavailable(&sea_orm::DbErr::Conn(
-                sea_orm::RuntimeErr::Internal("down".into()),
-            )));
+            #[derive(Debug)]
+            struct StubSqlxDbErr(&'static str);
+            impl std::fmt::Display for StubSqlxDbErr {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str(self.0)
+                }
+            }
+            impl std::error::Error for StubSqlxDbErr {}
+            impl sqlx::error::DatabaseError for StubSqlxDbErr {
+                fn message(&self) -> &str {
+                    self.0
+                }
+                fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+                    Some(std::borrow::Cow::Borrowed(self.0))
+                }
+                fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+                    self
+                }
+                fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+                    self
+                }
+                fn into_error(
+                    self: Box<Self>,
+                ) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+                    self
+                }
+                fn kind(&self) -> sqlx::error::ErrorKind {
+                    match self.0 {
+                        "23505" => sqlx::error::ErrorKind::UniqueViolation,
+                        _ => sqlx::error::ErrorKind::Other,
+                    }
+                }
+            }
+
+            assert!(!sqlx_unavailable(&sqlx::Error::RowNotFound));
+
+            // A real SQLite read-only error triggers the `sqlx::Error::Database` unavailability arm.
+            #[cfg(has_sqlx_sqlite)]
+            {
+                let ro = sqlx::sqlite::SqlitePoolOptions::new()
+                    .connect_with(
+                        sqlx::sqlite::SqliteConnectOptions::new()
+                            .in_memory(true)
+                            .read_only(true),
+                    )
+                    .await
+                    .unwrap();
+                let ro_err = sqlx::query("CREATE TABLE axa_ro_test (x INT)")
+                    .execute(&ro)
+                    .await
+                    .unwrap_err();
+                assert!(sqlx_unavailable(&ro_err), "{ro_err:?}");
+            }
+
+            #[cfg(has_seaorm)]
+            {
+                assert!(seaorm_sqlx(&sea_orm::DbErr::Custom("other".into())).is_none());
+                assert!(!seaorm_unavailable(&sea_orm::DbErr::Custom("other".into())));
+                assert!(seaorm_unavailable(&sea_orm::DbErr::Conn(
+                    sea_orm::RuntimeErr::Internal("down".into()),
+                )));
+                let exec_unavail = sea_orm::DbErr::Exec(sea_orm::RuntimeErr::SqlxError(
+                    std::sync::Arc::new(sqlx::Error::PoolTimedOut),
+                ));
+                assert!(seaorm_sqlx(&exec_unavail).is_some());
+                assert!(seaorm_unavailable(&exec_unavail));
+
+                let query_dup = sea_orm::DbErr::Query(sea_orm::RuntimeErr::SqlxError(
+                    std::sync::Arc::new(sqlx::Error::Database(Box::new(StubSqlxDbErr("23505")))),
+                ));
+                let (status, _) = problem_of(Error::DB(query_dup)).await;
+                assert_eq!(status, StatusCode::CONFLICT);
+            }
         }
 
         #[cfg(feature = "queue")]
@@ -2006,6 +2090,63 @@ mod tests {
                     .unwrap();
             let (status, _) = problem_of(Error::RetryAfter(retry)).await;
             assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
+
+    #[cfg(has_diesel)]
+    #[tokio::test]
+    async fn diesel_constraint_violations_map_to_problem_statuses() {
+        use diesel_crates::diesel::result::{
+            DatabaseErrorInformation, DatabaseErrorKind, Error as QueryError,
+        };
+
+        struct StubDieselInfo;
+        impl DatabaseErrorInformation for StubDieselInfo {
+            fn message(&self) -> &'static str {
+                "constraint"
+            }
+            fn details(&self) -> Option<&'static str> {
+                None
+            }
+            fn hint(&self) -> Option<&'static str> {
+                None
+            }
+            fn table_name(&self) -> Option<&'static str> {
+                None
+            }
+            fn column_name(&self) -> Option<&'static str> {
+                None
+            }
+            fn constraint_name(&self) -> Option<&'static str> {
+                None
+            }
+            fn statement_position(&self) -> Option<i32> {
+                None
+            }
+        }
+
+        for (kind, expected_status) in [
+            (DatabaseErrorKind::UniqueViolation, StatusCode::CONFLICT),
+            (DatabaseErrorKind::ForeignKeyViolation, StatusCode::CONFLICT),
+            (
+                DatabaseErrorKind::CheckViolation,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                DatabaseErrorKind::NotNullViolation,
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                DatabaseErrorKind::Unknown,
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ] {
+            let err = Error::Diesel(DieselError::Query(QueryError::DatabaseError(
+                kind,
+                Box::new(StubDieselInfo),
+            )));
+            let (status, _) = problem_of(err).await;
+            assert_eq!(status, expected_status, "{kind:?}");
         }
     }
 }

@@ -123,6 +123,7 @@ mod tests {
         store.insert(2_u32);
         assert_eq!(store.get::<u32>(), Some(2));
         assert!(store.contains::<u32>());
+        assert_eq!(format!("{store:?}"), "Store");
     }
 
     // With a database in the context, a test cannot build one.

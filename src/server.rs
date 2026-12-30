@@ -2352,4 +2352,81 @@ mod tests {
         .await;
         assert!(result.is_err(), "an install error must stay pending");
     }
+
+    #[tokio::test]
+    async fn tracker_tracked_body_and_abort_on_drop_preserve_contracts() {
+        use std::task::Poll;
+        use tokio::io::{AsyncReadExt as _, AsyncWrite as _, AsyncWriteExt as _};
+
+        // 1) `Tracker::wrote(Ok(0))` does not clear an active send-stall deadline; `Ok(1)` does.
+        let limits = Limits::from(&Server {
+            send_stall_timeout_seconds: 5,
+            ..local()
+        });
+        let tracker = Tracker::new(limits);
+        let mut rx = tracker.phase.subscribe();
+        tracker.serving();
+        let _ = rx.borrow_and_update();
+        tracker.blocked();
+        assert!(rx.has_changed().unwrap());
+        let Phase::Serving(first_deadline) = *rx.borrow_and_update() else {
+            panic!("expected Serving phase");
+        };
+        assert!(first_deadline.is_some());
+        // A later `blocked()` must not modify the earlier deadline.
+        tracker.blocked();
+        assert!(!rx.has_changed().unwrap());
+        tracker.wrote(&Poll::Ready(Ok(0)));
+        assert_eq!(
+            match *rx.borrow() {
+                Phase::Serving(deadline) => deadline,
+                _ => panic!("expected Serving phase"),
+            },
+            first_deadline
+        );
+        tracker.wrote(&Poll::Ready(Ok(1)));
+        assert!(matches!(*rx.borrow(), Phase::Serving(None)));
+
+        // 2) `Tracked` delegates `is_write_vectored` and `poll_shutdown` to its `TcpStream`.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, server_accept) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let client = client.unwrap();
+        let (mut peer, _) = server_accept.unwrap();
+        let sem = Arc::new(Semaphore::new(1));
+        let mut wrapped = Tracked {
+            stream: client,
+            tracker: tracker.clone(),
+            _slot: sem.acquire_owned().await.unwrap(),
+        };
+        assert!(wrapped.is_write_vectored());
+        wrapped.shutdown().await.unwrap();
+        let mut buf = [0_u8; 8];
+        let n = tokio::time::timeout(Duration::from_millis(200), peer.read(&mut buf))
+            .await
+            .expect("peer should see EOF after shutdown")
+            .unwrap();
+        assert_eq!(n, 0);
+
+        // 3) `TrackedBody::size_hint` forwards the inner body's hint.
+        let body = TrackedBody {
+            body: Body::from("hello"),
+            _finished: Finished(tracker),
+        };
+        assert_eq!(body.size_hint().exact(), Some(5));
+
+        // 4) `AbortOnDrop` aborts its spawned task when dropped.
+        let (tx, rx_drop) = tokio::sync::oneshot::channel::<()>();
+        let guard = AbortOnDrop(tokio::spawn(async move {
+            let _tx = tx;
+            std::future::pending::<()>().await;
+        }));
+        drop(guard);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), rx_drop)
+                .await
+                .expect("AbortOnDrop should cancel its task promptly")
+                .is_err()
+        );
+    }
 }

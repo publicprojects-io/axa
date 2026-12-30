@@ -3008,6 +3008,11 @@ mod tests {
             traffic("postgres://db.example.com/app?flag&sslmode=require"),
             Traffic::Private
         );
+        // `u8::from_str_radix` accepts a leading `+`, so `%+a` must be rejected by both hex guards.
+        assert_eq!(decode_query_component("%+a"), None);
+        assert_eq!(decode_query_component("%20").as_deref(), Some(" "));
+        assert!(process_var("PATH").is_some_and(|path| !path.is_empty()));
+        assert_eq!(process_var("AXA_DEFINITELY_UNSET_VAR_XYZ"), None);
     }
 }
 
