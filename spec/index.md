@@ -90,6 +90,7 @@ fixed once and an auditor reads it once.
 | ENV-4 | With no name, a debug build is development and a release build is production, so a release binary started with no variables fails closed. The build is read from `cfg!(debug_assertions)`. | `a_debug_build_with_no_name_is_development`, `a_release_build_with_no_name_is_production`, `parsing_a_blank_name_follows_the_build`, and `with_no_name_this_build_decides`, which CI runs in a debug build and a release build |
 | ENV-5 | A name means the same in every build. | `a_name_means_the_same_in_every_build` |
 | ENV-6 | The lookup lives in `axa-environment`, which has no dependencies, and `axa` re-exports it, so a migration's guard cannot read the environment in a different order from its service. It is not optional. | `this_crate_has_no_dependencies`, `axa_reads_the_environment_through_the_lighter_crate` |
+| ENV-7 | `secret_from_lookup` and `secret_from_env` in `axa-environment` read `NAME` or `{NAME}_FILE` under the rules of CFG-29, stripping a single trailing `\r\n` or `\n`, treating blank values and blank files as unset, refusing both set or unreadable or non-UTF-8 values without quoting the secret or path. `axa::config::Settings::secret` delegates to it. | `secret_from_lookup_reads_direct_or_file_and_never_quotes_values`, `a_secret_may_come_from_a_file`, `a_secret_set_twice_or_unreadable_is_refused` |
 
 ### 4.2 Configuration
 

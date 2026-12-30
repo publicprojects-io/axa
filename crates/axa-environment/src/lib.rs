@@ -136,6 +136,126 @@ fn as_text(value: &std::ffi::OsStr) -> String {
     value.to_string_lossy().into_owned()
 }
 
+/// Why reading a secret from `NAME` or `NAME_FILE` failed.
+///
+/// The error names only the variable and never quotes a value or path, which may hold
+/// the secret itself when set under the wrong name.
+#[derive(Debug)]
+pub enum SecretError {
+    /// Both `NAME` and `NAME_FILE` were set to non-blank values.
+    BothSet {
+        /// The direct environment variable name.
+        var: String,
+        /// The file-path environment variable name (`{var}_FILE`).
+        file_var: String,
+    },
+    /// The file named by `NAME_FILE` could not be read.
+    Unreadable {
+        /// The file-path environment variable name (`{var}_FILE`).
+        file_var: String,
+        /// The underlying I/O error.
+        source: std::io::Error,
+    },
+    /// Either `NAME` or `NAME_FILE` was set in the process environment to non-UTF-8 bytes.
+    NotUtf8 {
+        /// The variable holding non-UTF-8 bytes.
+        var: String,
+    },
+}
+
+impl fmt::Display for SecretError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BothSet { var, file_var } => {
+                write!(f, "{var} and {file_var} are both set: set one")
+            }
+            Self::Unreadable { file_var, source } => {
+                write!(f, "the file {file_var} names cannot be read: {source}")
+            }
+            Self::NotUtf8 { var } => write!(f, "{var} is not valid UTF-8"),
+        }
+    }
+}
+
+impl std::error::Error for SecretError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Unreadable { source, .. } => Some(source),
+            Self::BothSet { .. } | Self::NotUtf8 { .. } => None,
+        }
+    }
+}
+
+/// Read `name`, or the file `{name}_FILE` names, through `lookup`.
+///
+/// Blank values count as unset. A single trailing `\r\n` or `\n` is dropped from the
+/// file's contents, and a file containing only whitespace counts as unset.
+///
+/// # Errors
+///
+/// [`SecretError::BothSet`] when both variables hold non-blank values, or
+/// [`SecretError::Unreadable`] when the file cannot be read.
+pub fn secret_from_lookup(
+    name: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Option<String>, SecretError> {
+    let file_name = format!("{name}_FILE");
+    let direct = lookup(name).filter(|value| !value.trim().is_empty());
+    let file = lookup(&file_name).filter(|value| !value.trim().is_empty());
+    match (direct, file) {
+        (Some(_), Some(_)) => Err(SecretError::BothSet {
+            var: name.to_string(),
+            file_var: file_name,
+        }),
+        (Some(value), None) => Ok(Some(value)),
+        (None, Some(path)) => match std::fs::read_to_string(path.trim()) {
+            Ok(text) => {
+                let text = text.strip_suffix('\n').unwrap_or(&text);
+                let text = text.strip_suffix('\r').unwrap_or(text);
+                Ok((!text.trim().is_empty()).then(|| text.to_string()))
+            }
+            Err(source) => Err(SecretError::Unreadable {
+                file_var: file_name,
+                source,
+            }),
+        },
+        (None, None) => Ok(None),
+    }
+}
+
+/// Read `name`, or the file `{name}_FILE` names, from the process environment, with the
+/// same rules as [`secret_from_lookup`]. A non-UTF-8 value fails closed as
+/// [`SecretError::NotUtf8`] rather than reading as unset.
+///
+/// # Errors
+///
+/// [`SecretError::NotUtf8`], [`SecretError::BothSet`], or [`SecretError::Unreadable`].
+pub fn secret_from_env(name: &str) -> Result<Option<String>, SecretError> {
+    let file_name = format!("{name}_FILE");
+    let read_os = |var: &str| -> Result<Option<String>, SecretError> {
+        match std::env::var_os(var) {
+            None => Ok(None),
+            Some(raw) => raw
+                .into_string()
+                .map(Some)
+                .map_err(|_| SecretError::NotUtf8 {
+                    var: var.to_string(),
+                }),
+        }
+    };
+    let direct = read_os(name)?;
+    let file = read_os(&file_name)?;
+    secret_from_lookup(name, |var| {
+        if var == name {
+            direct.clone()
+        } else if var == file_name {
+            file.clone()
+        } else {
+            None
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,5 +425,73 @@ mod tests {
                 "{name:?}: {said}"
             );
         }
+    }
+
+    #[test]
+    fn secret_from_lookup_reads_direct_or_file_and_never_quotes_values() {
+        let dir = std::env::temp_dir().join(format!("axa-env-secret-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let lf = dir.join("secret_lf");
+        let crlf = dir.join("secret_crlf");
+        let blank = dir.join("secret_blank");
+        std::fs::write(&lf, "s3cr3t\n").expect("write lf");
+        std::fs::write(&crlf, "line1\nline2\r\n").expect("write crlf");
+        std::fs::write(&blank, "   \n").expect("write blank");
+        let lf_path = lf.to_str().expect("utf8").to_string();
+        let crlf_path = crlf.to_str().expect("utf8").to_string();
+        let blank_path = blank.to_str().expect("utf8").to_string();
+
+        assert_eq!(secret_from_lookup("KEY", lookup(&[])).expect("unset"), None);
+        assert_eq!(
+            secret_from_lookup("KEY", lookup(&[("KEY", "  ")])).expect("blank"),
+            None
+        );
+        assert_eq!(
+            secret_from_lookup("KEY", lookup(&[("KEY", "direct")])).expect("direct"),
+            Some("direct".to_string())
+        );
+        assert_eq!(
+            secret_from_lookup("KEY", |var| (var == "KEY_FILE").then(|| lf_path.clone()))
+                .expect("lf"),
+            Some("s3cr3t".to_string())
+        );
+        assert_eq!(
+            secret_from_lookup("KEY", |var| (var == "KEY_FILE").then(|| crlf_path.clone()))
+                .expect("crlf"),
+            Some("line1\nline2".to_string())
+        );
+        assert_eq!(
+            secret_from_lookup("KEY", |var| (var == "KEY_FILE").then(|| blank_path.clone()))
+                .expect("blank file"),
+            None
+        );
+
+        let both = secret_from_lookup("KEY", |var| match var {
+            "KEY" => Some("super-secret-value".to_string()),
+            "KEY_FILE" => Some(lf_path.clone()),
+            _ => None,
+        })
+        .expect_err("both set");
+        assert!(matches!(both, SecretError::BothSet { .. }));
+        assert_eq!(both.to_string(), "KEY and KEY_FILE are both set: set one");
+        assert!(!both.to_string().contains("super-secret-value"));
+        assert!(std::error::Error::source(&both).is_none());
+
+        let missing = secret_from_lookup("KEY", |var| {
+            (var == "KEY_FILE").then(|| "/nonexistent/super-secret-put-here".to_string())
+        })
+        .expect_err("missing");
+        assert!(matches!(missing, SecretError::Unreadable { .. }));
+        assert!(missing.to_string().contains("KEY_FILE"));
+        assert!(!missing.to_string().contains("super-secret-put-here"));
+        assert!(std::error::Error::source(&missing).is_some());
+
+        let not_utf8 = SecretError::NotUtf8 {
+            var: "KEY".to_string(),
+        };
+        assert_eq!(not_utf8.to_string(), "KEY is not valid UTF-8");
+        assert!(std::error::Error::source(&not_utf8).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

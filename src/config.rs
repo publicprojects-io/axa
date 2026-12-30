@@ -759,29 +759,14 @@ impl<F: Fn(&str) -> Option<String>> Settings<F> {
     /// be read, is a problem, and gives `None`. The problem names the variable and not
     /// its value, which may be the secret, set under the wrong name.
     pub fn secret(&self, name: &str) -> Option<String> {
-        let file_name = format!("{name}_FILE");
-        match (self.optional(name), self.optional(&file_name)) {
-            (Some(_), Some(_)) => {
-                self.problem(format!("{name} and {file_name} are both set: set one"));
+        match axa_environment::secret_from_lookup(name, |var| self.optional(var)) {
+            Ok(value) => value,
+            Err(error) => {
+                // Never quotes the path or value, which may be the secret itself when
+                // someone sets the wrong one of the two names.
+                self.problem(error.to_string());
                 None
             }
-            (Some(value), None) => Some(value),
-            (None, Some(path)) => match std::fs::read_to_string(path.trim()) {
-                Ok(text) => {
-                    let text = text.strip_suffix('\n').unwrap_or(&text);
-                    let text = text.strip_suffix('\r').unwrap_or(text);
-                    (!text.trim().is_empty()).then(|| text.to_string())
-                }
-                Err(error) => {
-                    // Not its value, which is the secret itself when someone sets
-                    // the wrong one of the two names.
-                    self.problem(format!(
-                        "the file {file_name} names cannot be read: {error}"
-                    ));
-                    None
-                }
-            },
-            (None, None) => None,
         }
     }
 
