@@ -432,4 +432,20 @@ async fn recreate_drops_views_handles_empty_schema_and_delegates_driver() {
     // Calling dangerously_recreate again on an already-empty schema exercises the no-drop path.
     dangerously_recreate(&db, &empty).await.unwrap();
     db.driver().reset_db().await.unwrap();
+
+    // `ping` fails when the pool cannot obtain a connection rather than returning `Ok(())`.
+    let mut single = connect(
+        &PoolConfig {
+            max_connections: 1,
+            connect_timeout_ms: 200,
+            ..PoolConfig::new(uri())
+        },
+        toasty::models!(Person),
+    )
+    .await
+    .unwrap();
+    let single_clone = single.clone();
+    let held = single.transaction().await.unwrap();
+    assert!(ping(&single_clone).await.is_err());
+    drop(held);
 }

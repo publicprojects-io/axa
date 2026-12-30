@@ -619,8 +619,15 @@ async fn closed_pool_migrate_missing_migration_revert_and_bad_truncate_fail_clea
     dangerously_recreate(&pool, MIGRATIONS).await.unwrap();
     truncate(&pool, &[""; 0]).await.unwrap();
 
-    // Truncating a missing table surfaces SQL Server's non-547 error directly.
-    assert!(truncate(&pool, &["axa_no_such_table"]).await.is_err());
+    // Truncating a missing table surfaces SQL Server's non-547 error on the first table directly
+    // rather than deferring it to a retry pass like a foreign-key constraint conflict.
+    let err = truncate(&pool, &["axa_no_such_first", "axa_no_such_second"])
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("axa_no_such_first"),
+        "expected immediate error for first missing table, got: {err}"
+    );
 
     // Reverting when an applied version is absent from the supplied slice fails cleanly.
     let err = revert(&pool, &MIGRATIONS[..1], 1).await.unwrap_err();

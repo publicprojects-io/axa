@@ -833,4 +833,73 @@ mod tests {
         assert_eq!(encoded_mode.mode, SslMode::Disabled);
         assert!(parse_uri("mysql://db/app?require%5fssl=false").is_err());
     }
+
+    #[tokio::test]
+    async fn preferred_ssl_retries_cleartext_on_no_ssl_handshake_while_required_does_not() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        use std::time::Duration;
+
+        // Minimal MySQL v10 initial handshake packet with CLIENT_SSL (0x0800) cleared.
+        let mut payload = Vec::new();
+        payload.push(0x0a);
+        payload.extend_from_slice(b"8.4.0\0");
+        payload.extend_from_slice(&1_u32.to_le_bytes());
+        payload.extend_from_slice(&[b'a'; 8]);
+        payload.push(0x00);
+        payload.extend_from_slice(&0x0001_u16.to_le_bytes());
+        payload.push(0x21);
+        payload.extend_from_slice(&0x0002_u16.to_le_bytes());
+        payload.extend_from_slice(&0x0000_u16.to_le_bytes());
+        payload.push(0x00);
+        payload.extend_from_slice(&[0_u8; 10]);
+        payload.extend_from_slice(&[b'b'; 12]);
+        payload.push(0x00);
+        let len = u8::try_from(payload.len()).unwrap();
+        let mut packet = vec![len, 0, 0, 0];
+        packet.extend_from_slice(&payload);
+
+        let run_case = |mode_param: &'static str| {
+            let packet = packet.clone();
+            async move {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = listener.local_addr().unwrap().port();
+                listener.set_nonblocking(true).unwrap();
+                let accepts = Arc::new(AtomicUsize::new(0));
+                let stop = Arc::new(AtomicBool::new(false));
+                let server_accepts = Arc::clone(&accepts);
+                let server_stop = Arc::clone(&stop);
+                let handle = std::thread::spawn(move || {
+                    while !server_stop.load(Ordering::SeqCst) {
+                        match listener.accept() {
+                            Ok((mut stream, _)) => {
+                                server_accepts.fetch_add(1, Ordering::SeqCst);
+                                let _ = stream.write_all(&packet);
+                                let _ = stream.flush();
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+                let target =
+                    parse_uri(&format!("mysql://user:pw@127.0.0.1:{port}/db?{mode_param}"))
+                        .unwrap();
+                let _ = establish(target).await;
+                stop.store(true, Ordering::SeqCst);
+                handle.join().unwrap();
+                accepts.load(Ordering::SeqCst)
+            }
+        };
+
+        assert_eq!(run_case("ssl-mode=PREFERRED").await, 2);
+        assert_eq!(run_case("ssl-mode=REQUIRED").await, 1);
+    }
 }

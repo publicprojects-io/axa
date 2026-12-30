@@ -1302,6 +1302,30 @@ SELECT 2;
         assert!(nested[0].contains("SELECT 1;"));
         assert_eq!(nested[1].trim(), "SELECT 2;");
 
+        // Double-quoted identifiers (including escaped `""`) hide `GO` inside them,
+        // single `-` and `/` do not start comments, `--` hides quotes on the rest of
+        // the line, and single `/` or `*` inside block comments do not change depth.
+        let quoted = batches("SELECT \"a\"\"b\nGO\nc\";\nGO\nSELECT 2;");
+        assert_eq!(quoted.len(), 2, "{quoted:?}");
+        assert!(quoted[0].contains("\"a\"\"b\nGO\nc\""));
+        assert_eq!(quoted[1].trim(), "SELECT 2;");
+
+        let line_comment = batches("-- 'unterminated quote\nGO\nSELECT 2;");
+        assert_eq!(line_comment.len(), 2, "{line_comment:?}");
+        assert_eq!(line_comment[1].trim(), "SELECT 2;");
+
+        let minus_then_quote = batches("SELECT 1 - 1, 'a\nGO\nb';\nGO\nSELECT 2;");
+        assert_eq!(minus_then_quote.len(), 2, "{minus_then_quote:?}");
+        assert!(minus_then_quote[0].contains("'a\nGO\nb'"));
+
+        let slash_outside = batches("SELECT 6 / 2;\nGO\nSELECT 2;");
+        assert_eq!(slash_outside.len(), 2, "{slash_outside:?}");
+
+        let slash_and_star_inside = batches("/* a / b * c\nGO\n*/ SELECT 1;\nGO\nSELECT 2;");
+        assert_eq!(slash_and_star_inside.len(), 2, "{slash_and_star_inside:?}");
+        assert!(slash_and_star_inside[0].contains("SELECT 1;"));
+        assert_eq!(slash_and_star_inside[1].trim(), "SELECT 2;");
+
         assert!(is_check_message("violated CHECK"));
         assert!(is_check_message("violated CHECK\"ck_x\""));
         assert!(!is_check_message("violated FOREIGN KEY \"CHECK\""));
