@@ -10,9 +10,8 @@
 # their types, and a change to `axa` itself checks only it. With no BASE, or one that is
 # not in this clone, every published crate is checked, which takes about 6 minutes.
 #
-# All 40 workspace crates and `axa`'s `sqlite-*` features are published on crates.io
-# as of `0.26.0`. A crate published for the first time needs no change here; one held
-# back needs its name in `unpublished`.
+# All 42 workspace crates are published on crates.io as of `0.33.0`. A crate published
+# for the first time needs no change here; one held back needs its name in `unpublished`.
 #
 # Usage: bin/semver [--list] [--shard K/N] [BASE]
 #   --list         print what would be checked, and check nothing
@@ -20,7 +19,7 @@
 set -euf
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P) && cd "$ROOT"
 
-unpublished="axa-audit-log axa-oidc-auth"
+unpublished=""
 
 list=0
 shard=${SHARD:-}
