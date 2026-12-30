@@ -88,7 +88,10 @@ in Diesel (DSL-6), called inside the service's own transaction, as Diesel's are 
 Each refuses any name that is not a custom dotted setting, so it cannot set `role` or
 `search_path`. In `axa-postgres-sqlx`, a function that opens a
 transaction and runs `SELECT set_config($1, $2, true)` for each pair, so each value is
-bound and lasts until the transaction ends. The policies stay in the service's own
+bound and lasts until the transaction ends. In 0.33.0 (T-216), all four Postgres crates
+added `begin_with_role` (`set_local_with_role` in Diesel: SQX-16, SOR-8, DSL-10, TOA-8)
+for services whose pool connects as an owner/migrator role and drops privileges per
+transaction via `SET LOCAL ROLE` before binding `set_config($1, $2, true)`. The policies stay in the service's own
 migrations, so this adds no query layer. SeaORM and Diesel follow with the same shape.
 MySQL and SQLite have no row-level security, so their crates have no TN-2 or TN-3, and a
 service on either keeps the first fence only: the tenant in every query.
@@ -96,6 +99,10 @@ service on either keeps the first fence only: the tenant in every query.
 **TN-3, the boot check.** Done in 0.13.0 with any Postgres database feature, as T-45:
 `axa::db::require_row_security`, DB-9, over each crate's `row_security`. `SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname =
 current_user`, and `relforcerowsecurity` from `pg_class` for each table the service names.
+In 0.33.0 (T-216), `axa::db::require_row_security_for_role` and each crate's
+`row_security_for_role` added the same check for a target role assumed per transaction
+with `begin_with_role`, verifying `pg_has_role(current_user, role, 'USAGE')` as well as
+`!rolsuper && !rolbypassrls` and `relforcerowsecurity`.
 Production refuses to boot when either fails. Development warns, so that a local
 superuser still works, but `axa-test` can run the isolation tests as a role the policies
 apply to.
@@ -158,10 +165,17 @@ starving the rest.
 
 ## Open questions
 
-- Keycloak can put a user's organizations in a token. Whether TN-1 should read that claim
-  as well as `attrs`, and in what shape, needs checking against Keycloak's documentation.
-- Whether TN-3 should also refuse a connection through a pooler in statement mode, which
-  Postgres cannot see from its side.
+- Keycloak 26+ can emit an `organization` claim (object keyed by org alias or array of
+  org aliases depending on mapper configuration). Because role and claim shapes vary by
+  realm, `axa-oidc-auth` and `axa-keycloak-auth` already allow mapping role names into
+  `attrs["tenant"]`; supporting structured `organization` claims directly without
+  weakening PST-13's single-tenant invariant is tracked in [T-228](../../tasks.md).
+- A transaction-breaking connection pooler in statement mode (`pool_mode = statement` in
+  PgBouncer) runs `SET LOCAL` / `set_config(..., true)` and subsequent queries on
+  different backend connections or aborts multi-statement transactions. Detecting this at
+  boot in `row_security` / `row_security_for_role` by verifying that a transaction-local
+  canary GUC survives a second round-trip inside one `BEGIN ... ROLLBACK` block is
+  tracked in [T-222](../../tasks.md).
 
 ## Sources
 
