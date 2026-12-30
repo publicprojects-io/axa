@@ -29,6 +29,7 @@ thiserror = "2"
 zeroize = "1.9"
 
 [dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [lints]

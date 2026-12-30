@@ -81,6 +81,20 @@ where
     W: BackgroundWorker<A>,
     A: Serialize + DeserializeOwned + Send + Sync + 'static,
 {
+    job_for::<W, A, crate::context::Db>(args)
+}
+
+/// As [`job`], for a worker parameterized over an explicit [`AppContext<D>`] database
+/// type `D`.
+///
+/// # Errors
+///
+/// Fails when the arguments cannot be encoded.
+pub fn job_for<W, A, D>(args: &A) -> Result<NewJob>
+where
+    W: BackgroundWorker<A, D>,
+    A: Serialize + DeserializeOwned + Send + Sync + 'static,
+{
     let mut job =
         NewJob::new(W::class_name(), serde_json::to_value(args)?).max_attempts(W::max_attempts());
     if W::safe_to_repeat() {
@@ -114,7 +128,22 @@ where
     A: Serialize + DeserializeOwned + Send + Sync + 'static,
     E: PgExecutor<'e>,
 {
-    enqueue_job_on(executor, &job::<W, A>(args)?).await
+    enqueue_on_for::<W, A, crate::context::Db, E>(executor, args).await
+}
+
+/// As [`enqueue_on`], for a worker parameterized over an explicit [`AppContext<D>`]
+/// database type `D`.
+///
+/// # Errors
+///
+/// Fails when the arguments cannot be encoded, or on a database error.
+pub async fn enqueue_on_for<'e, W, A, D, E>(executor: E, args: &A) -> Result<String>
+where
+    W: BackgroundWorker<A, D>,
+    A: Serialize + DeserializeOwned + Send + Sync + 'static,
+    E: PgExecutor<'e>,
+{
+    enqueue_job_on(executor, &job_for::<W, A, D>(args)?).await
 }
 
 /// Add `job` on `executor`, usually the caller's transaction, and return its id.
@@ -275,11 +304,21 @@ impl Queue {
         A: Serialize + DeserializeOwned + Send + Sync + 'static,
         W: BackgroundWorker<A> + 'static,
     {
+        self.register_for::<A, crate::context::Db, W>(worker);
+    }
+
+    /// As [`Queue::register`], for a worker parameterized over an explicit
+    /// [`AppContext<D>`] database type `D`.
+    pub fn register_for<A, D, W>(&mut self, worker: W)
+    where
+        A: Serialize + DeserializeOwned + Send + Sync + 'static,
+        W: BackgroundWorker<A, D> + 'static,
+    {
         let worker = Arc::new(worker);
         self.with_engine(|engine| {
             engine.handle_with_tenant(W::class_name(), move |tenant, args| {
                 let worker = worker.clone();
-                async move { dispatch_worker(&*worker, tenant, args).await }
+                async move { dispatch_worker::<A, D, W>(&*worker, tenant, args).await }
             });
         });
     }
@@ -518,14 +557,14 @@ impl Queue {
 
 /// Decode `args` and invoke `worker.perform_for`, boxing `RetryAfter` directly so the
 /// underlying queue engine recognizes it for backoff scheduling.
-async fn dispatch_worker<A, W>(
+async fn dispatch_worker<A, D, W>(
     worker: &W,
     tenant: Option<String>,
     args: serde_json::Value,
 ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>
 where
     A: Serialize + DeserializeOwned + Send + Sync + 'static,
-    W: BackgroundWorker<A> + 'static,
+    W: BackgroundWorker<A, D> + 'static,
 {
     let args: A = serde_json::from_value(args).map_err(Error::from)?;
     worker.perform_for(tenant, args).await.map_err(|error| {

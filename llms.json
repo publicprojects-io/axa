@@ -301,7 +301,7 @@
   "modules": [
     {
       "name": "boot",
-      "purpose": "Test boot helpers, including `TestApp`"
+      "purpose": "Test boot helpers, including `TestApp<D = Db>`"
     },
     {
       "name": "cli",
@@ -329,7 +329,7 @@
     },
     {
       "name": "error",
-      "purpose": "The error type and its HTTP mapping"
+      "purpose": "The error type and its HTTP mapping, including subcrate `SecretError`, `AuditError`, `OidcError`, and `KeyLoadError` conversions"
     },
     {
       "name": "upload",
@@ -385,7 +385,7 @@
     },
     {
       "name": "task",
-      "purpose": "Command-line tasks"
+      "purpose": "Command-line tasks (`Task<D = Db>` and `Tasks<D = Db>`)"
     },
     {
       "name": "tls",
@@ -397,7 +397,7 @@
     },
     {
       "name": "worker",
-      "purpose": "Background jobs with deadlines and panic reporting in BackgroundAsync"
+      "purpose": "Background jobs (`BackgroundWorker<A, D = Db>`) with deadlines and panic reporting in BackgroundAsync"
     }
   ],
   "crates": [
@@ -677,14 +677,14 @@
     {
       "name": "axa-oidc-auth",
       "version": "0.1.0",
-      "description": "OIDC JWT access-token verification with JWKS discovery and role mapping for Axum services.",
+      "description": "OIDC JWT access-token verification with discovery, non-blocking pre-decoded JWKS caching, coalesced refetching, and role mapping for Axum services.",
       "feature": "oidc",
       "readme": "crates/axa-oidc-auth/README.md"
     },
     {
       "name": "axa-audit-log",
       "version": "0.1.0",
-      "description": "Tamper-evident hash-chained and optionally MAC-keyed append-only Postgres audit log for Axum services.",
+      "description": "Tamper-evident hash-chained and optionally MAC-keyed append-only Postgres audit log with constant-memory full and incremental witness checkpoint verification.",
       "feature": "audit-log",
       "readme": "crates/axa-audit-log/README.md"
     }

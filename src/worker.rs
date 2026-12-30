@@ -2,14 +2,10 @@
 //!
 //! # The database type
 //!
-//! [`BackgroundWorker::build`], `perform_later`, `perform_in`, and `perform_later_for`
-//! take an [`AppContext`] with the default database type, [`crate::context::Db`], not an
-//! `AppContext<D>` with an explicitly named pool. A service whose context names another
-//! type can still run jobs: it builds the worker itself and hands it to
-//! `Queue::register`, and enqueues with `Queue::enqueue_job`, `queue::enqueue_on`, or
-//! `queue::job`, none of which take a context. `build` is a required method, so the
-//! worker still implements it against the default type. `queue::warn_if_unserved_for`
-//! takes an `AppContext<D>`.
+//! [`BackgroundWorker<A, D>`](BackgroundWorker) defaults `D` to [`crate::context::Db`]
+//! and accepts any explicit [`AppContext<D>`] pool type `D`. When using `axa::queue`
+//! with an explicit `D`, register workers via `Queue::register_for` and build jobs via
+//! `queue::job_for` / `queue::enqueue_on_for`.
 
 use std::time::Duration;
 
@@ -30,14 +26,14 @@ pub enum WorkerMode {
     BackgroundAsync,
 }
 
-/// A job type. `A` is its serializable argument.
+/// A job type. `A` is its serializable argument and `D` is the [`AppContext<D>`] pool type.
 #[async_trait]
-pub trait BackgroundWorker<A>: Send + Sync
+pub trait BackgroundWorker<A, D = crate::context::Db>: Send + Sync
 where
     A: Serialize + DeserializeOwned + Send + Sync + 'static,
 {
     /// Build the worker.
-    fn build(ctx: &AppContext) -> Self;
+    fn build(ctx: &AppContext<D>) -> Self;
 
     /// Name recorded on queued jobs.
     #[must_use]
@@ -55,9 +51,10 @@ where
     ///
     /// Fails when queueing fails, no queue is configured, or a foreground
     /// job fails.
-    async fn perform_later(ctx: &AppContext, args: A) -> Result<String>
+    async fn perform_later(ctx: &AppContext<D>, args: A) -> Result<String>
     where
         Self: Sized + 'static,
+        D: Sync,
     {
         Self::perform_in(ctx, args, Duration::ZERO).await
     }
@@ -71,11 +68,12 @@ where
     ///
     /// Fails when queueing fails, no queue is configured, or a foreground
     /// job fails.
-    async fn perform_in(ctx: &AppContext, args: A, delay: Duration) -> Result<String>
+    async fn perform_in(ctx: &AppContext<D>, args: A, delay: Duration) -> Result<String>
     where
         Self: Sized + 'static,
+        D: Sync,
     {
-        dispatch::<Self, A>(ctx, args, delay, None).await
+        dispatch::<Self, A, D>(ctx, args, delay, None).await
     }
 
     /// Run or enqueue a job for `tenant`, per [`WorkerMode`], and return its id. The
@@ -88,16 +86,17 @@ where
     ///
     /// Fails for a tenant that is not a tenant id, when queueing fails, no queue is
     /// configured, or a foreground job fails.
-    async fn perform_later_for(ctx: &AppContext, tenant: &str, args: A) -> Result<String>
+    async fn perform_later_for(ctx: &AppContext<D>, tenant: &str, args: A) -> Result<String>
     where
         Self: Sized + 'static,
+        D: Sync,
     {
         if !is_tenant_id(tenant) {
             return Err(Error::BadRequest(
                 "a job's tenant must be a tenant id".to_string(),
             ));
         }
-        dispatch::<Self, A>(ctx, args, Duration::ZERO, Some(tenant.to_string())).await
+        dispatch::<Self, A, D>(ctx, args, Duration::ZERO, Some(tenant.to_string())).await
     }
 
     /// Tries a job of this worker gets with the queue, including the first.
@@ -164,21 +163,22 @@ where
 /// from now, for `tenant` when there is one, and return its id. A job with no tenant runs
 /// in [`BackgroundWorker::perform`] and one with a tenant in
 /// [`BackgroundWorker::perform_for`].
-async fn dispatch<W, A>(
-    ctx: &AppContext,
+async fn dispatch<W, A, D>(
+    ctx: &AppContext<D>,
     args: A,
     delay: Duration,
     tenant: Option<String>,
 ) -> Result<String>
 where
-    W: BackgroundWorker<A> + 'static,
+    W: BackgroundWorker<A, D> + 'static,
     A: Serialize + DeserializeOwned + Send + Sync + 'static,
+    D: Sync,
 {
     match ctx.config.workers {
         WorkerMode::BackgroundQueue => {
             #[cfg(feature = "queue")]
             {
-                let job = crate::queue::job::<W, A>(&args)?.run_in(delay);
+                let job = crate::queue::job_for::<W, A, D>(&args)?.run_in(delay);
                 let job = match tenant {
                     Some(tenant) => job.tenant(tenant),
                     None => job,
@@ -192,7 +192,7 @@ where
             }
         }
         WorkerMode::ForegroundBlocking => {
-            run::<W, A>(&W::build(ctx), tenant, args).await?;
+            run::<W, A, D>(&W::build(ctx), tenant, args).await?;
             Ok(Uuid::new_v4().to_string())
         }
         WorkerMode::BackgroundAsync => {
@@ -202,7 +202,7 @@ where
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
-                let work = run::<W, A>(&worker, tenant, args);
+                let work = run::<W, A, D>(&worker, tenant, args);
                 match W::timeout() {
                     None => work.await,
                     Some(limit) => tokio::time::timeout(limit, work).await.unwrap_or_else(|_| {
@@ -231,9 +231,9 @@ where
 
 /// Run one job in this process: in `perform` when it has no tenant, and in
 /// `perform_for` when it has one.
-async fn run<W, A>(worker: &W, tenant: Option<String>, args: A) -> Result<()>
+async fn run<W, A, D>(worker: &W, tenant: Option<String>, args: A) -> Result<()>
 where
-    W: BackgroundWorker<A>,
+    W: BackgroundWorker<A, D>,
     A: Serialize + DeserializeOwned + Send + Sync + 'static,
 {
     match tenant {
@@ -256,7 +256,7 @@ fn is_tenant_id(id: &str) -> bool {
 
 /// Add a job to the context's queue.
 #[cfg(feature = "queue")]
-async fn enqueue(ctx: &AppContext, job: &crate::queue::NewJob) -> Result<String> {
+async fn enqueue<D>(ctx: &AppContext<D>, job: &crate::queue::NewJob) -> Result<String> {
     let queue = ctx
         .queue_provider
         .as_ref()
@@ -569,5 +569,107 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn eventually_returns_false_when_condition_never_holds() {
         assert!(!eventually(|| false).await);
+    }
+}
+
+#[cfg(all(test, feature = "postgres-sqlx", feature = "mysql-sqlx"))]
+#[expect(clippy::unwrap_used, reason = "RCA-SCOPE-4: tests may unwrap")]
+mod explicit_mysql_pool_tests {
+    use super::*;
+    use crate::{
+        Environment,
+        boot::{BootResult, TestApp},
+        config::{Config, Defaults},
+        routes::{AppRoutes, Routes},
+        task::{Task, TaskInfo, Tasks, Vars},
+    };
+    use axum::{extract::State, routing::get};
+
+    type MyPool = axa_mysql_sqlx::Pool;
+
+    struct MysqlJob(usize);
+
+    #[async_trait]
+    impl BackgroundWorker<usize, MyPool> for MysqlJob {
+        fn build(ctx: &AppContext<MyPool>) -> Self {
+            Self(usize::try_from(ctx.db.size()).unwrap_or(0))
+        }
+
+        async fn perform(&self, arg: usize) -> Result<()> {
+            let _ = (self.0, arg);
+            Ok(())
+        }
+    }
+
+    struct MysqlTask;
+
+    #[async_trait]
+    impl Task<MyPool> for MysqlTask {
+        fn task(&self) -> TaskInfo {
+            TaskInfo {
+                name: "mysql-check".to_string(),
+                detail: "Uses explicit MySQL pool while Postgres is also enabled".to_string(),
+            }
+        }
+
+        async fn run(&self, ctx: &AppContext<MyPool>, _vars: &Vars) -> Result<()> {
+            let _ = &ctx.db;
+            Ok(())
+        }
+    }
+
+    struct MysqlService;
+
+    impl TestApp<MyPool> for MysqlService {
+        fn boot_test() -> impl Future<Output = Result<BootResult<MyPool>>> {
+            let result = (|| -> Result<BootResult<MyPool>> {
+                let pool = sqlx::mysql::MySqlPoolOptions::new()
+                    .connect_lazy("mysql://axa:axa@127.0.0.1:1/axa")
+                    .unwrap();
+                let defaults = Defaults {
+                    database: "",
+                    ..Defaults::default()
+                };
+                let config = Config::from_lookup(&Environment::Test, &defaults, |name| {
+                    (name == "WORKER_MODE").then(|| "ForegroundBlocking".to_string())
+                })?;
+                let ctx = AppContext::new(Environment::Test, pool, config);
+                let router = AppRoutes::<MyPool>::with_default_routes_for()
+                    .add_route(Routes::<MyPool>::with_db().add(
+                        "/pool",
+                        get(|State(state): State<AppContext<MyPool>>| async move {
+                            let _ = &state.db;
+                            "mysql"
+                        }),
+                    ))
+                    .into_app(ctx.clone())?;
+                Ok(BootResult {
+                    app_context: ctx,
+                    router: Some(router),
+                })
+            })();
+            std::future::ready(result)
+        }
+    }
+
+    #[tokio::test]
+    async fn non_default_mysql_pool_works_with_boot_routes_tasks_and_workers() {
+        let booted = MysqlService::boot_test().await.unwrap();
+        MysqlJob::perform_later(&booted.app_context, 7)
+            .await
+            .unwrap();
+        let mut tasks = Tasks::<MyPool>::with_db();
+        tasks.register(MysqlTask);
+        tasks
+            .run("mysql-check", &booted.app_context, &Vars::default())
+            .await
+            .unwrap();
+        #[cfg(feature = "queue")]
+        {
+            let mut queue = crate::queue::Queue::unreachable();
+            queue.register_for::<usize, MyPool, _>(MysqlJob::build(&booted.app_context));
+            let built = crate::queue::job_for::<MysqlJob, usize, MyPool>(&3).unwrap();
+            let _ = built;
+        }
     }
 }

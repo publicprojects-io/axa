@@ -33,6 +33,7 @@ url = "2"
 
 [dev-dependencies]
 axum = "0.8"
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tower = { version = "0.5", features = ["util"] }
 

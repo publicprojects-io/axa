@@ -47,6 +47,10 @@ pub const VERIFICATION_CAVEAT: &str = "Hash chaining detects edits, mid-chain de
 /// Fixed advisory-lock domain salt (`"axa_aud"` in ASCII).
 const ADVISORY_LOCK_SALT: i64 = 0x6178_615f_6175_6400;
 
+/// Keyset page size used by [`AuditLog::verify_scope`] and [`AuditLog::verify_since`]
+/// so verification runs in bounded O(1) memory regardless of scope length.
+const VERIFY_PAGE_SIZE: i64 = 1024;
+
 /// Errors returned by [`AuditLog`] and [`MacKeyRing`].
 #[derive(Debug, Error)]
 pub enum AuditError {
@@ -629,7 +633,12 @@ impl AuditLog {
     }
 
     /// Create the audit table and its append-only `BEFORE UPDATE OR DELETE` trigger
-    /// (idempotent).
+    /// atomically inside one advisory-locked transaction (idempotent).
+    ///
+    /// Serializing DDL under a transaction-local advisory lock and installing the guard
+    /// with `CREATE OR REPLACE TRIGGER` and `SET search_path = pg_catalog` eliminates
+    /// both multi-replica boot races (`XX000`) and any rolling-deploy window without
+    /// append-only trigger enforcement.
     ///
     /// # Errors
     ///
@@ -638,6 +647,14 @@ impl AuditLog {
         let table = self.qualified_table()?;
         let guard_fn = self.guard_fn_name()?;
         let trigger = self.trigger_name()?;
+
+        let mut tx = pool.begin().await?;
+        let ddl_lock = format!("ddl:{table}");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, $2))")
+            .bind(&ddl_lock)
+            .bind(ADVISORY_LOCK_SALT)
+            .execute(&mut *tx)
+            .await?;
 
         let create_table = format!(
             "CREATE TABLE IF NOT EXISTS {table} (
@@ -655,32 +672,32 @@ impl AuditLog {
             )"
         );
         sqlx::query(AssertSqlSafe(create_table))
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
 
         let create_fn = format!(
             "CREATE OR REPLACE FUNCTION {guard_fn}() RETURNS TRIGGER
-             LANGUAGE plpgsql AS $$
+             LANGUAGE plpgsql
+             SET search_path = pg_catalog
+             AS $$
              BEGIN
                  RAISE EXCEPTION 'audit log is append-only' USING ERRCODE = '23001';
              END;
              $$"
         );
-        sqlx::query(AssertSqlSafe(create_fn)).execute(pool).await?;
-
-        let drop_trigger = format!("DROP TRIGGER IF EXISTS {trigger} ON {table}");
-        sqlx::query(AssertSqlSafe(drop_trigger))
-            .execute(pool)
+        sqlx::query(AssertSqlSafe(create_fn))
+            .execute(&mut *tx)
             .await?;
 
         let create_trigger = format!(
-            "CREATE TRIGGER {trigger}
+            "CREATE OR REPLACE TRIGGER {trigger}
              BEFORE UPDATE OR DELETE ON {table}
              FOR EACH ROW EXECUTE FUNCTION {guard_fn}()"
         );
         sqlx::query(AssertSqlSafe(create_trigger))
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -780,9 +797,9 @@ impl AuditLog {
         })
     }
 
-    /// Verify every entry for `scope` in sequence order, checking `seq` continuity,
-    /// `prev_hash` linkage, recomputed SHA-256 hashes, optional keyed MAC tags, and an
-    /// optional external witness `checkpoint`.
+    /// Verify every entry for `scope` in sequence order in bounded O(1) memory, checking
+    /// `seq` continuity, `prev_hash` linkage, recomputed SHA-256 hashes, optional keyed
+    /// MAC tags, and an optional external witness `checkpoint`.
     ///
     /// # Errors
     ///
@@ -798,23 +815,134 @@ impl AuditLog {
         if scope.is_empty() {
             return Err(AuditError::Invalid("scope must not be empty".to_string()));
         }
+        let mut acc = VerifyAccumulator::new(scope, 1_i64, GENESIS_HASH, checkpoint.is_none());
+        self.stream_after(conn, scope, 0_i64, VERIFY_PAGE_SIZE, checkpoint, &mut acc)
+            .await?;
+        Ok(acc.finish())
+    }
+
+    /// Incrementally verify `anchor.scope` starting from a previously witnessed
+    /// `anchor` [`ChainHead`], re-verifying the anchor row itself and streaming only
+    /// entries with `seq > anchor.seq` in bounded O(1) memory.
+    ///
+    /// Periodic background verifiers use this to check new entries in O(delta) time
+    /// without re-hashing millions of already-witnessed historical rows. If the anchor
+    /// row was deleted, truncated, or altered relative to `anchor`, the returned
+    /// [`VerificationReport`] fails verification (`verified == false`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuditError::Invalid`] if `anchor.scope` or `anchor.hash` is blank or
+    /// `anchor.seq < 1`, or [`AuditError::Database`] on SQL failure.
+    pub async fn verify_since(
+        &self,
+        conn: &mut PgConnection,
+        anchor: &ChainHead,
+        checkpoint: Option<&ChainHead>,
+    ) -> Result<VerificationReport, AuditError> {
+        self.verify_since_paged(conn, anchor, checkpoint, VERIFY_PAGE_SIZE)
+            .await
+    }
+
+    #[doc(hidden)]
+    pub async fn verify_since_paged(
+        &self,
+        conn: &mut PgConnection,
+        anchor: &ChainHead,
+        checkpoint: Option<&ChainHead>,
+        page_size: i64,
+    ) -> Result<VerificationReport, AuditError> {
+        let scope = anchor.scope.trim();
+        let expected_hash = anchor.hash.trim();
+        if scope.is_empty() || expected_hash.is_empty() || anchor.seq < 1 || page_size < 1 {
+            return Err(AuditError::Invalid(
+                "anchor scope and hash must be non-empty and seq >= 1".to_string(),
+            ));
+        }
+        let table = self.qualified_table()?;
+        let anchor_sql = format!(
+            "SELECT seq, at_micros, actor, action, subject, detail_json, prev_hash, hash, mac
+             FROM {table}
+             WHERE scope = $1 AND seq = $2"
+        );
+        let Some(anchor_row) = sqlx::query(AssertSqlSafe(anchor_sql))
+            .bind(scope)
+            .bind(anchor.seq)
+            .fetch_optional(&mut *conn)
+            .await?
+        else {
+            let mut missing = VerifyAccumulator::new(scope, anchor.seq, "", false);
+            missing.chain_breaks.push(anchor.seq);
+            return Ok(missing.finish());
+        };
+
+        let anchor_prev: String = anchor_row.try_get("prev_hash")?;
+        if (anchor.seq == 1 && anchor_prev != GENESIS_HASH)
+            || (anchor.seq > 1 && anchor_prev.trim().is_empty())
+        {
+            let mut bad_prev = VerifyAccumulator::new(scope, anchor.seq, GENESIS_HASH, false);
+            bad_prev.check_row(&anchor_row, self.mac_keys.as_ref(), checkpoint)?;
+            return Ok(bad_prev.finish());
+        }
+
+        let mut acc = VerifyAccumulator::new(scope, anchor.seq, &anchor_prev, checkpoint.is_none());
+        acc.check_row(&anchor_row, self.mac_keys.as_ref(), checkpoint)?;
+        if let Some(head) = &acc.head {
+            if head.hash != expected_hash && !acc.hash_mismatches.contains(&anchor.seq) {
+                acc.hash_mismatches.push(anchor.seq);
+            }
+            if anchor.mac.is_some()
+                && head.mac != anchor.mac
+                && !acc.mac_mismatches.contains(&anchor.seq)
+            {
+                acc.mac_mismatches.push(anchor.seq);
+            }
+        }
+        self.stream_after(conn, scope, anchor.seq, page_size, checkpoint, &mut acc)
+            .await?;
+        Ok(acc.finish())
+    }
+
+    async fn stream_after(
+        &self,
+        conn: &mut PgConnection,
+        scope: &str,
+        after_seq: i64,
+        page_size: i64,
+        checkpoint: Option<&ChainHead>,
+        acc: &mut VerifyAccumulator,
+    ) -> Result<(), AuditError> {
         let table = self.qualified_table()?;
         let sql = format!(
             "SELECT seq, at_micros, actor, action, subject, detail_json, prev_hash, hash, mac
              FROM {table}
-             WHERE scope = $1
-             ORDER BY seq ASC"
+             WHERE scope = $1 AND seq > $2
+             ORDER BY seq ASC
+             LIMIT $3"
         );
-        let rows = sqlx::query(AssertSqlSafe(sql))
-            .bind(scope)
-            .fetch_all(&mut *conn)
-            .await?;
-
-        let mut acc = VerifyAccumulator::new(scope, checkpoint.is_none());
-        for row in rows {
-            acc.check_row(&row, self.mac_keys.as_ref(), checkpoint)?;
+        let limit_usize = usize::try_from(page_size).unwrap_or(1024);
+        let mut cursor = after_seq;
+        loop {
+            let rows = sqlx::query(AssertSqlSafe(sql.clone()))
+                .bind(scope)
+                .bind(cursor)
+                .bind(page_size)
+                .fetch_all(&mut *conn)
+                .await?;
+            let fetched = rows.len();
+            if fetched == 0 {
+                break;
+            }
+            for row in &rows {
+                let seq: i64 = row.try_get("seq")?;
+                acc.check_row(row, self.mac_keys.as_ref(), checkpoint)?;
+                cursor = seq;
+            }
+            if fetched < limit_usize || cursor == i64::MAX {
+                break;
+            }
         }
-        Ok(acc.finish())
+        Ok(())
     }
 }
 
@@ -834,11 +962,11 @@ struct VerifyAccumulator {
 }
 
 impl VerifyAccumulator {
-    fn new(scope: &str, checkpoint_matched: bool) -> Self {
+    fn new(scope: &str, expected_seq: i64, expected_prev: &str, checkpoint_matched: bool) -> Self {
         Self {
             scope: scope.to_string(),
-            expected_seq: 1_i64,
-            expected_prev: GENESIS_HASH.to_string(),
+            expected_seq,
+            expected_prev: expected_prev.to_string(),
             entries_checked: 0_u64,
             chain_breaks: Vec::new(),
             hash_mismatches: Vec::new(),
@@ -992,7 +1120,8 @@ mod tests {
 
     #[test]
     fn mac_key_ring_rotates_keys_rejects_weak_material_and_redacts_debug() {
-        assert!(MacKeyRing::new("svc", "k1", b"too-short").is_err());
+        assert!(MacKeyRing::new("svc", "k1", [0x11_u8; 31]).is_err());
+        assert!(MacKeyRing::new("svc", "key_1-a", b"0123456789abcdef0123456789abcdef").is_ok());
         assert!(MacKeyRing::new("svc", "k1", [0x42_u8; 32]).is_err());
         assert!(MacKeyRing::new("svc", "k1", b"changeme_0000000000000000000000000000").is_err());
         assert!(MacKeyRing::new("svc", "BAD ID", KEY_1).is_err());
@@ -1051,8 +1180,10 @@ mod tests {
         let other_domain = MacKeyRing::new("ppm", "k1", KEY_1).unwrap();
         assert_eq!(other_domain.verify(&preimage, &tag_k1), MacCheck::Mismatch);
 
-        // Debug never exposes key material.
+        // Debug shows metadata and never exposes key material.
         let dbg = format!("{rotated:?}");
+        assert!(dbg.contains("MacKeyRing"), "{dbg}");
+        assert!(dbg.contains("key_count: 2"), "{dbg}");
         assert!(!dbg.contains("0123456789"), "{dbg}");
         assert!(!dbg.contains("fedcba9876"), "{dbg}");
     }
@@ -1112,8 +1243,13 @@ mod tests {
         );
         assert_eq!(scoped.trigger_name().unwrap(), "\"audit_events_no_mutate\"");
         assert!(AuditLog::new().in_table("bad; DROP TABLE x").is_err());
+        assert!(AuditLog::new().in_table("a".repeat(50)).is_ok());
+        assert!(AuditLog::new().in_table("a".repeat(51)).is_err());
         assert!(AuditLog::new().in_schema("BadSchema").is_err());
+        assert!(AuditLog::new().in_schema("s".repeat(50)).is_ok());
+        assert!(AuditLog::new().in_schema("s".repeat(51)).is_err());
         assert!(MacKeyRing::new("   ", "k1", KEY_1).is_err());
+        assert!(now_micros().unwrap() > 1_700_000_000_000_000_i64);
         assert!(
             MacKeyRing::new("svc", "k1", KEY_1)
                 .unwrap()
@@ -1134,5 +1270,136 @@ mod tests {
         assert!(now_micros().unwrap() > 0);
         let err = AuditError::Invalid("bad".to_string());
         assert!(err.to_string().contains("bad"));
+
+        // SecretKeyBytes debug redaction, malformed MAC tags, and primitive canonical JSON.
+        assert_eq!(
+            format!("{:?}", SecretKeyBytes(KEY_1.to_vec())),
+            "<redacted>"
+        );
+        let ring = MacKeyRing::new("svc", "k1", KEY_1).unwrap();
+        assert_eq!(ring.verify(b"m", "no_dot:aa"), MacCheck::Unverifiable);
+        assert_eq!(ring.verify(b"m", "d1.k1:short"), MacCheck::Unverifiable);
+        assert_eq!(
+            canonical_json(&json!([null, true, 1_i64, "hi"])),
+            "[null,true,1,\"hi\"]"
+        );
+    }
+}
+
+#[cfg(test)]
+mod properties {
+    use proptest::prelude::*;
+    use serde_json::{Map, Value};
+
+    use super::*;
+
+    fn arb_json() -> impl Strategy<Value = Value> {
+        let leaf = prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::Bool),
+            any::<i64>().prop_map(|n| Value::Number(n.into())),
+            "\\PC{0,24}".prop_map(Value::String),
+        ];
+        leaf.prop_recursive(3, 32, 6, |inner| {
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 0..6).prop_map(Value::Array),
+                prop::collection::vec(("[a-zA-Z0-9_.-]{1,12}", inner), 0..6).prop_map(|pairs| {
+                    let mut map = Map::new();
+                    for (k, v) in pairs {
+                        map.insert(k, v);
+                    }
+                    Value::Object(map)
+                }),
+            ]
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn canonical_json_is_idempotent_round_trips_and_ignores_key_insertion_order(
+            val in arb_json(),
+            pairs in prop::collection::vec(("[a-z]{1,8}", any::<i64>()), 1..8),
+        ) {
+            let encoded = canonical_json(&val);
+            let reparsed: Value = serde_json::from_str(&encoded).unwrap();
+            prop_assert_eq!(&reparsed, &val);
+            prop_assert_eq!(canonical_json(&reparsed), encoded);
+
+            let mut forward = Map::new();
+            for (k, v) in &pairs {
+                forward.insert(k.clone(), Value::Number((*v).into()));
+            }
+            let mut reverse = Map::new();
+            for (k, v) in pairs.iter().rev() {
+                reverse.insert(k.clone(), Value::Number((*v).into()));
+            }
+            // Only compare when duplicate keys didn't assign different values.
+            if forward == reverse {
+                prop_assert_eq!(
+                    canonical_json(&Value::Object(forward)),
+                    canonical_json(&Value::Object(reverse))
+                );
+            }
+        }
+
+        #[test]
+        fn canonical_preimage_is_injective_across_arbitrary_text_fields(
+            scope_a in "\\PC{1,16}",
+            scope_b in "\\PC{1,16}",
+            actor_a in "\\PC{1,16}",
+            actor_b in "\\PC{1,16}",
+            action_a in "\\PC{1,16}",
+            action_b in "\\PC{1,16}",
+            seq_a in 1_i64..1_000_000,
+            seq_b in 1_i64..1_000_000,
+        ) {
+            let p_a = canonical_preimage(&EntryFields {
+                scope: &scope_a,
+                seq: seq_a,
+                at_micros: 42,
+                prev_hash: GENESIS_HASH,
+                actor: &actor_a,
+                action: &action_a,
+                subject: "sub",
+                canonical_detail_json: "{}",
+            });
+            let p_b = canonical_preimage(&EntryFields {
+                scope: &scope_b,
+                seq: seq_b,
+                at_micros: 42,
+                prev_hash: GENESIS_HASH,
+                actor: &actor_b,
+                action: &action_b,
+                subject: "sub",
+                canonical_detail_json: "{}",
+            });
+            if (scope_a, seq_a, actor_a, action_a) != (scope_b, seq_b, actor_b, action_b) {
+                prop_assert_ne!(p_a, p_b);
+            }
+        }
+
+        #[test]
+        fn mac_key_ring_verifies_signed_preimages_and_detects_any_bit_flip(
+            msg in prop::collection::vec(any::<u8>(), 1..128),
+            flip_idx in 0_usize..128,
+            flip_bit in 0_u8..8,
+        ) {
+            let ring = MacKeyRing::new(
+                "prop-svc",
+                "k1",
+                b"0123456789abcdef0123456789abcdef_prop_k1",
+            )
+            .unwrap();
+            let tag = ring.sign(&msg).unwrap();
+            prop_assert_eq!(ring.verify(&msg, &tag), MacCheck::Valid);
+
+            let mut mutated = msg.clone();
+            let pos = flip_idx.checked_rem(mutated.len()).unwrap_or(0);
+            let mask = 1_u8.checked_shl(u32::from(flip_bit)).unwrap_or(1);
+            if let Some(byte) = mutated.get_mut(pos) {
+                *byte ^= mask;
+            }
+            prop_assert_eq!(ring.verify(&mutated, &tag), MacCheck::Mismatch);
+        }
     }
 }

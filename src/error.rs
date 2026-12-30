@@ -365,6 +365,45 @@ impl From<axa_cursor_pagination::PageError> for Error {
     }
 }
 
+impl From<axa_environment::SecretError> for Error {
+    fn from(error: axa_environment::SecretError) -> Self {
+        Self::Message(error.to_string())
+    }
+}
+
+/// Audit database failures preserve `503` / constraint mapping via [`Error::Sqlx`];
+/// invalid table/input configuration becomes a logged internal [`Error::Message`].
+#[cfg(feature = "audit-log")]
+impl From<axa_audit_log::AuditError> for Error {
+    fn from(error: axa_audit_log::AuditError) -> Self {
+        match error {
+            axa_audit_log::AuditError::Database(error) => Self::Sqlx(error),
+            axa_audit_log::AuditError::Invalid(message) => Self::Message(message),
+        }
+    }
+}
+
+/// OIDC token verification failures map to `401` (reason logged only); discovery and
+/// configuration failures become [`Error::Message`] for clean boot refusals.
+#[cfg(feature = "oidc")]
+impl From<axa_oidc_auth::OidcError> for Error {
+    fn from(error: axa_oidc_auth::OidcError) -> Self {
+        match error {
+            axa_oidc_auth::OidcError::Token(message) => Self::Unauthorized(message),
+            axa_oidc_auth::OidcError::Config(message)
+            | axa_oidc_auth::OidcError::Discovery(message) => Self::Message(message),
+        }
+    }
+}
+
+/// PASETO key-set loading failures become [`Error::Message`] for clean boot refusals.
+#[cfg(feature = "paseto-key-fetch")]
+impl From<axa_paseto_auth::key_fetch::KeyLoadError> for Error {
+    fn from(error: axa_paseto_auth::key_fetch::KeyLoadError) -> Self {
+        Self::Message(error.to_string())
+    }
+}
+
 impl From<String> for Error {
     fn from(message: String) -> Self {
         Self::Message(message)
@@ -2149,6 +2188,47 @@ mod tests {
             )));
             let (status, _) = problem_of(err).await;
             assert_eq!(status, expected_status, "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn subcrate_errors_convert_into_axa_error_preserving_outage_and_auth_statuses() {
+        let secret_err = axa_environment::SecretError::NotUtf8 {
+            var: "API_SECRET".to_string(),
+        };
+        let (status, body) = problem_of(Error::from(secret_err)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!body.to_string().contains("API_SECRET"));
+
+        #[cfg(feature = "audit-log")]
+        {
+            let pool_timeout = axa_audit_log::AuditError::Database(sqlx::Error::PoolTimedOut);
+            let (status, _) = problem_of(Error::from(pool_timeout)).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+            let invalid = axa_audit_log::AuditError::Invalid("bad scope".to_string());
+            let (status, body) = problem_of(Error::from(invalid)).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(!body.to_string().contains("bad scope"));
+        }
+
+        #[cfg(feature = "oidc")]
+        {
+            let tok = axa_oidc_auth::OidcError::Token("expired secret detail".to_string());
+            let (status, body) = problem_of(Error::from(tok)).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert!(!body.to_string().contains("expired secret detail"));
+
+            let cfg = axa_oidc_auth::OidcError::Config("bad issuer".to_string());
+            let (status, _) = problem_of(Error::from(cfg)).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        }
+
+        #[cfg(feature = "paseto-key-fetch")]
+        {
+            let key_err = axa_paseto_auth::key_fetch::KeyLoadError::Config("no keys".to_string());
+            let (status, _) = problem_of(Error::from(key_err)).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         }
     }
 }

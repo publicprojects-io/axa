@@ -17,7 +17,7 @@ to read the whole path from `main.rs` down. Reach for plain Axum whenever Axa ha
 opinion, because everything Axa returns is plain Axum.
 
 Check the version in the project's `Cargo.toml` before relying on a detail here. This
-skill describes 0.28, and says so where an earlier version differs.
+skill describes 0.33, and says so where an earlier version differs.
 
 ## Where the truth lives
 
@@ -630,10 +630,13 @@ handler runs: `401` with no verified caller, and `403` code `no_tenant` for no t
 or one that is not a lower-case DNS label. Never take a tenant from a header, a path, a
 host, or a body. Bind `tenant.as_str()` in every query. For row-level security as a
 second fence, open the request's transaction with
-`axa_postgres_sqlx::begin_with(pool, &[("app.tenant", tenant.as_str())])`, or the same
-function in `axa_postgres_seaorm` or `axa_postgres_toasty`, or call
-`axa_postgres_diesel::set_local` first inside a Diesel transaction, run every query on it, and connect as a role that is not a superuser and has no `BYPASSRLS`. Call
-`axa::db::require_row_security(&pool, &["todos"], &environment).await?` at boot, after
+`axa_postgres_sqlx::begin_with(pool, &[("app.tenant", tenant.as_str())])` (or
+`begin_with_role(pool, "app_tenant", &[("app.tenant", tenant.as_str())])` when the pool
+connects as an owner/migrator role and drops privileges per transaction via
+`SET LOCAL ROLE`), or the same functions in `axa_postgres_seaorm` or `axa_postgres_toasty`, or call
+`axa_postgres_diesel::set_local` / `set_local_with_role` first inside a Diesel transaction, run every query on it, and connect as (or assume) a role that is not a superuser and has no `BYPASSRLS`. Call
+`axa::db::require_row_security(&pool, &["todos"], &environment).await?` (or
+`require_row_security_for_role(&pool, "app_tenant", &["todos"], &environment).await?`) at boot, after
 migrating, naming every table a policy guards: production refuses to start when a
 policy could not apply. See `examples/multi-tenant`. MySQL and SQLite have no row-level
 security, so there the tenant in every query is the only fence. Cache a tenant's answers only
@@ -650,6 +653,42 @@ another, which must answer `404` and show nothing. With `axa-test`'s `paseto` fe
 tenant's token with `TestKeys::new().token(issuer, audience).attr("tenant", ["acme"])`,
 and build the test guard's verifier from `TestKeys::new().verifier(issuer, audience)`. With Keycloak, map a realm role to the tenant
 in the role map, as `"acme-member": { "tenant": ["acme"] }`.
+
+To accept both PASETO service tokens and OIDC JWT access tokens under one policy,
+obligations, and `Tenant` extractor, enable `paseto` and `oidc`, load optional OIDC
+settings with `axa::oidc::OidcSettings::from_env("APP")?`, build
+`OidcVerifier::discover(settings).await?`, and register it on `axa::paseto::Guard` with
+`guard.with_verifier(oidc_verifier)`. Once a registered verifier's `matches` returns
+`true` (by unverified JWT `iss` routing), any verification failure returns `401`
+immediately with zero fallthrough. Decoded JWKS keys stay behind a non-blocking `RwLock`
+while unknown-`kid` refetches coalesce behind a cooldown-gated refresh lock. For PASETO
+key sets loaded from `_PASETO_KEYS_FILE` or a remote HTTPS endpoint with rotation
+polling, enable `paseto-key-fetch` and use `KeySetSource::from_env`, `load_verifier`,
+and `spawn_key_refresh(verifier, source, shutdown_rx)`.
+
+## Tamper-evident audit log
+
+With `audit-log` (`axa::audit_log`), append per-scope SHA-256 hash-chained (and
+optionally HKDF/HMAC-SHA256-keyed) audit rows inside the caller's Postgres transaction:
+
+- Run `audit_log.setup(&pool).await?` at boot or in migrations. It acquires a
+  transaction-local advisory lock and installs an append-only `BEFORE UPDATE OR DELETE`
+  trigger (`CREATE OR REPLACE TRIGGER`, `SET search_path = pg_catalog`) with zero
+  unguarded window during rolling deploys.
+- Load optional active and retired MAC keys from `{PREFIX}_AUDIT_MAC_KEY` / `_FILE`,
+  `_AUDIT_MAC_KEY_ID`, and `_AUDIT_MAC_RETIRED_KEYS` / `_FILE` with
+  `MacKeyRing::from_env("APP", "orders-service")?`, and attach with
+  `AuditLog::new().with_mac_keys(ring)`. Keep MAC keys outside Postgres.
+- Call `audit_log.append(&mut *tx, &NewEntry { scope: tenant.as_str(), ... }).await?`
+  before `tx.commit().await?` so the domain change and its chained audit record commit
+  together. `AuditError` converts into `axa::Error` via `?`, preserving `503` with
+  `Retry-After` on database outages (as do `SecretError`, `OidcError`, and
+  `KeyLoadError`).
+- Publish periodic `ChainHead` checkpoints to an external witness (for example via
+  `axa::outbox`). Verify an entire scope in constant memory with
+  `audit_log.verify_scope(&mut conn, scope, Some(&checkpoint)).await?`, or verify only
+  new entries since a witnessed anchor in `O(delta)` time with
+  `audit_log.verify_since(&mut conn, &anchor, Some(&latest_checkpoint)).await?`.
 
 With `axa-keycloak-auth`:
 
@@ -714,6 +753,12 @@ allow.
 
 Use `AppRoutes::mounted` for a route census: it lists every route as `(method, full
 path)`, without booting anything.
+
+When a workspace turns on more than one database feature (for example `postgres-sqlx`
+and `mysql-sqlx`) and a service pins an explicit pool `AppContext<D>`, implement
+`TestApp<D>`, `Task<D>`, `Tasks::<D>::with_db()`, and `BackgroundWorker<A, D>`, register
+workers with `Queue::register_for` / `queue::{job_for, enqueue_on_for}`, and drive tests
+with `axa_test::{boot_test_for, boot_test_with_for, request_for, request_with_for}`.
 
 ## Outbound requests and webhooks
 

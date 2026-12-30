@@ -2,10 +2,9 @@
 //!
 //! # The database type
 //!
-//! [`Task::run`], [`Tasks::run`], and [`Tasks::run_or_list`] take an [`AppContext`] with
-//! the default database type, [`crate::context::Db`], not an `AppContext<D>` with an
-//! explicitly named pool. A service whose context names another type runs its tasks
-//! from its own command with that context.
+//! [`Task<D>`](Task) and [`Tasks<D>`](Tasks) default `D` to [`crate::context::Db`] and
+//! accept any explicit [`AppContext<D>`] pool type `D` (via [`Tasks::with_db`] or
+//! `Tasks::<MyPool>::default()`).
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -50,9 +49,9 @@ impl Vars {
     }
 }
 
-/// A runnable task.
+/// A runnable task, parameterized over its [`AppContext<D>`] database type `D`.
 #[async_trait]
-pub trait Task: Send + Sync {
+pub trait Task<D = crate::context::Db>: Send + Sync {
     /// The task's name and description.
     fn task(&self) -> TaskInfo;
     /// Whether it may run only in development or test, as a task that loads
@@ -61,7 +60,7 @@ pub trait Task: Send + Sync {
         false
     }
     /// Run it.
-    async fn run(&self, ctx: &AppContext, vars: &Vars) -> Result<()>;
+    async fn run(&self, ctx: &AppContext<D>, vars: &Vars) -> Result<()>;
 }
 
 /// Whether a development-only task may run. As with `db reset`, both the process and
@@ -70,15 +69,36 @@ fn may_run_development_task(process: &Environment, chosen: &Environment) -> bool
     !process.is_production_like() && !chosen.is_production_like()
 }
 
-/// The tasks a service offers.
-#[derive(Clone, Default)]
-pub struct Tasks {
-    registered: BTreeMap<String, Arc<dyn Task>>,
+/// The tasks a service offers, parameterized over its [`AppContext<D>`] database type `D`.
+pub struct Tasks<D = crate::context::Db> {
+    registered: BTreeMap<String, Arc<dyn Task<D>>>,
 }
 
-impl Tasks {
+impl<D> Clone for Tasks<D> {
+    fn clone(&self) -> Self {
+        Self {
+            registered: self.registered.clone(),
+        }
+    }
+}
+
+impl<D> Default for Tasks<D> {
+    fn default() -> Self {
+        Self {
+            registered: BTreeMap::new(),
+        }
+    }
+}
+
+impl<D> Tasks<D> {
+    /// An empty task registry for an explicit [`AppContext<D>`] database type `D`.
+    #[must_use]
+    pub fn with_db() -> Self {
+        Self::default()
+    }
+
     /// Add a task.
-    pub fn register(&mut self, task: impl Task + 'static) {
+    pub fn register(&mut self, task: impl Task<D> + 'static) {
         self.registered.insert(task.task().name, Arc::new(task));
     }
 
@@ -95,7 +115,7 @@ impl Tasks {
     /// Fails when the name is unknown, when the task is
     /// [development only](Task::development_only) and this is not development or
     /// test, or when the task fails.
-    pub async fn run(&self, name: &str, ctx: &AppContext, vars: &Vars) -> Result<()> {
+    pub async fn run(&self, name: &str, ctx: &AppContext<D>, vars: &Vars) -> Result<()> {
         let task = self
             .registered
             .get(name)
@@ -120,7 +140,7 @@ impl Tasks {
     pub async fn run_or_list(
         &self,
         name: Option<&str>,
-        ctx: &AppContext,
+        ctx: &AppContext<D>,
         params: &[String],
     ) -> Result<()> {
         let Some(name) = name else {
@@ -329,5 +349,39 @@ mod tests {
         ctx.environment = Environment::Production;
         let error = tasks.run("fixtures", &ctx, &Vars::default()).await;
         assert!(error.unwrap_err().to_string().contains("refused"));
+    }
+
+    #[derive(Clone)]
+    struct CustomDb(usize);
+
+    struct ExplicitDbTask;
+
+    #[async_trait]
+    impl Task<CustomDb> for ExplicitDbTask {
+        fn task(&self) -> TaskInfo {
+            TaskInfo {
+                name: "explicit".to_string(),
+                detail: "Uses explicit pool".to_string(),
+            }
+        }
+
+        async fn run(&self, ctx: &AppContext<CustomDb>, _vars: &Vars) -> Result<()> {
+            RUNS.fetch_add(ctx.db.0, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_pool_tasks_register_clone_and_run() {
+        let mut tasks = Tasks::<CustomDb>::with_db();
+        tasks.register(ExplicitDbTask);
+        let cloned = tasks.clone();
+        let ctx = AppContext::for_test(CustomDb(11)).unwrap();
+        let before = RUNS.load(Ordering::SeqCst);
+        cloned
+            .run("explicit", &ctx, &Vars::default())
+            .await
+            .unwrap();
+        assert_eq!(RUNS.load(Ordering::SeqCst), before + 11);
     }
 }

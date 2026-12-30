@@ -128,7 +128,7 @@ impl KeySetSource {
             keys_url,
             issuer,
             audience,
-            refresh_interval: (refresh_secs > 0).then(|| Duration::from_secs(refresh_secs)),
+            refresh_interval: (refresh_secs != 0).then(|| Duration::from_secs(refresh_secs)),
             allow_empty_keys: false,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
         })
@@ -184,6 +184,11 @@ fn validate_keys_url(raw: &str) -> Result<Url, KeyLoadError> {
             "PASETO keys URL must not contain credentials".to_string(),
         ));
     }
+    if parsed.fragment().is_some() {
+        return Err(KeyLoadError::Config(
+            "PASETO keys URL must not contain a fragment".to_string(),
+        ));
+    }
     let ok = match parsed.scheme() {
         "https" => parsed.host().is_some(),
         "http" => match parsed.host() {
@@ -216,6 +221,7 @@ async fn fetch_verifier(
     url: &str,
     issuer: &str,
     audience: &str,
+    allow_empty_keys: bool,
 ) -> Result<Verifier, KeyLoadError> {
     let parsed = validate_keys_url(url)?;
     let mut response = client
@@ -248,15 +254,34 @@ async fn fetch_verifier(
     }
     let value: Value = serde_json::from_slice(&body)
         .map_err(|error| KeyLoadError::InvalidKeys(format!("invalid JSON: {error}")))?;
-    Verifier::from_paseto_keys_value(&value, issuer, audience)
-        .map_err(|error| KeyLoadError::InvalidKeys(error.to_string()))
+    verifier_from_value(&value, issuer, audience, allow_empty_keys)
 }
 
-fn parse_inline(json_text: &str, issuer: &str, audience: &str) -> Result<Verifier, KeyLoadError> {
+fn parse_inline(
+    json_text: &str,
+    issuer: &str,
+    audience: &str,
+    allow_empty_keys: bool,
+) -> Result<Verifier, KeyLoadError> {
     let value: Value = serde_json::from_str(json_text)
         .map_err(|error| KeyLoadError::InvalidKeys(format!("invalid JSON: {error}")))?;
-    Verifier::from_paseto_keys_value(&value, issuer, audience)
-        .map_err(|error| KeyLoadError::InvalidKeys(error.to_string()))
+    verifier_from_value(&value, issuer, audience, allow_empty_keys)
+}
+
+fn verifier_from_value(
+    value: &Value,
+    issuer: &str,
+    audience: &str,
+    allow_empty_keys: bool,
+) -> Result<Verifier, KeyLoadError> {
+    let verifier = Verifier::from_paseto_keys_value(value, issuer, audience)
+        .map_err(|error| KeyLoadError::InvalidKeys(error.to_string()))?;
+    if !allow_empty_keys && verifier.key_count() == 0 {
+        return Err(KeyLoadError::InvalidKeys(
+            "PASETO key set contains no usable verification keys".to_string(),
+        ));
+    }
+    Ok(verifier)
 }
 
 /// Load the initial [`ReloadableVerifier`] from `source`.
@@ -272,7 +297,15 @@ fn parse_inline(json_text: &str, issuer: &str, audience: &str) -> Result<Verifie
 pub async fn load_verifier(source: &KeySetSource) -> Result<Arc<ReloadableVerifier>, KeyLoadError> {
     if let Some(url) = &source.keys_url {
         let client = build_http_client(source.request_timeout)?;
-        match fetch_verifier(&client, url, &source.issuer, &source.audience).await {
+        match fetch_verifier(
+            &client,
+            url,
+            &source.issuer,
+            &source.audience,
+            source.allow_empty_keys,
+        )
+        .await
+        {
             Ok(verifier) => return Ok(Arc::new(ReloadableVerifier::new(verifier))),
             Err(remote_err) => {
                 if let Some(inline) = &source.inline_keys_json {
@@ -280,7 +313,12 @@ pub async fn load_verifier(source: &KeySetSource) -> Result<Arc<ReloadableVerifi
                         error = %remote_err,
                         "paseto_keys_url_boot_failed_falling_back_to_inline"
                     );
-                    let verifier = parse_inline(inline, &source.issuer, &source.audience)?;
+                    let verifier = parse_inline(
+                        inline,
+                        &source.issuer,
+                        &source.audience,
+                        source.allow_empty_keys,
+                    )?;
                     return Ok(Arc::new(ReloadableVerifier::new(verifier)));
                 }
                 return Err(remote_err);
@@ -288,7 +326,12 @@ pub async fn load_verifier(source: &KeySetSource) -> Result<Arc<ReloadableVerifi
         }
     }
     if let Some(inline) = &source.inline_keys_json {
-        let verifier = parse_inline(inline, &source.issuer, &source.audience)?;
+        let verifier = parse_inline(
+            inline,
+            &source.issuer,
+            &source.audience,
+            source.allow_empty_keys,
+        )?;
         return Ok(Arc::new(ReloadableVerifier::new(verifier)));
     }
     if source.allow_empty_keys {
@@ -337,7 +380,15 @@ pub fn spawn_key_refresh(
                     }
                 }
                 () = tokio::time::sleep(interval) => {
-                    match fetch_verifier(&client, &url, &source.issuer, &source.audience).await {
+                    match fetch_verifier(
+                        &client,
+                        &url,
+                        &source.issuer,
+                        &source.audience,
+                        source.allow_empty_keys,
+                    )
+                    .await
+                    {
                         Ok(fresh) => {
                             verifier.store(fresh);
                             tracing::debug!("paseto_keys_refreshed");
@@ -396,7 +447,15 @@ mod tests {
         assert!(from_file.inline_keys_json.is_some());
         assert_eq!(from_file.refresh_interval, None);
         let dbg = format!("{from_file:?}");
+        assert!(dbg.contains("KeySetSource"), "{dbg}");
+        assert!(dbg.contains("has_inline_keys: true"), "{dbg}");
         assert!(!dbg.contains("Ed25519"), "{dbg}");
+
+        let with_refresh = KeySetSource::from_lookup("APP", "iss", "aud", |k| {
+            (k == "APP_PASETO_KEYS_REFRESH_SECS").then(|| "45".to_string())
+        })
+        .unwrap();
+        assert_eq!(with_refresh.refresh_interval, Some(Duration::from_secs(45)));
 
         // Non-HTTPS non-loopback URL, credentials, and bad refresh interval fail closed.
         assert!(
@@ -524,7 +583,17 @@ mod tests {
         let (_tx_done, rx_done) = watch::channel(true);
         assert!(spawn_key_refresh(Arc::clone(&v), inline_only, rx_done).is_none());
 
-        // Oversized and non-200 remote key responses fail closed.
+        // Exact MAX_KEY_SET_BYTES succeeds; MAX_KEY_SET_BYTES + 1 and non-200 fail closed.
+        let valid_base = key_set_json(&[45; 32]).to_string();
+        let exact_body = format!(
+            "{}{}",
+            valid_base,
+            " ".repeat(MAX_KEY_SET_BYTES - valid_base.len())
+        );
+        assert_eq!(exact_body.len(), MAX_KEY_SET_BYTES);
+        let over_by_one = format!("{exact_body} ");
+        assert_eq!(over_by_one.len(), MAX_KEY_SET_BYTES + 1);
+
         let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr2 = listener2.local_addr().unwrap();
         let app2 = Router::new()
@@ -533,12 +602,35 @@ mod tests {
                 get(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
             )
             .route(
+                "/exact",
+                get(move || {
+                    let body = exact_body.clone();
+                    async move { body }
+                }),
+            )
+            .route(
                 "/huge",
-                get(|| async { "x".repeat(MAX_KEY_SET_BYTES + 16) }),
+                get(move || {
+                    let body = over_by_one.clone();
+                    async move { body }
+                }),
             );
         let server2 = tokio::spawn(async move {
             let _ = axum::serve(listener2, app2).await;
         });
+        let exact_src = KeySetSource {
+            inline_keys_json: None,
+            keys_url: Some(format!("http://{addr2}/exact")),
+            issuer: "iss".to_string(),
+            audience: "aud".to_string(),
+            refresh_interval: None,
+            allow_empty_keys: false,
+            request_timeout: Duration::from_secs(5),
+        };
+        assert!(
+            load_verifier(&exact_src).await.is_ok(),
+            "exact 1 MiB body must pass"
+        );
         for path in ["500", "huge"] {
             let bad = KeySetSource {
                 inline_keys_json: None,
@@ -552,5 +644,103 @@ mod tests {
             assert!(load_verifier(&bad).await.is_err(), "{path}");
         }
         server2.abort();
+    }
+
+    #[tokio::test]
+    async fn url_validation_invalid_json_and_refresh_error_recovery() {
+        // Custom issuer/audience, refresh_secs = 0, invalid refresh_secs, and URL edge cases.
+        let custom = KeySetSource::from_lookup("APP", "def-iss", "def-aud", |k| match k {
+            "APP_PASETO_KEYS_URL" => Some("http://[::1]:8080/keys".to_string()),
+            "APP_TOKEN_ISSUER" => Some("custom-iss".to_string()),
+            "APP_TOKEN_AUDIENCE" => Some("custom-aud".to_string()),
+            "APP_PASETO_KEYS_REFRESH_SECS" => Some("0".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(custom.issuer, "custom-iss");
+        assert_eq!(custom.audience, "custom-aud");
+        assert!(custom.refresh_interval.is_none());
+
+        assert!(
+            KeySetSource::from_lookup("APP", "iss", "aud", |k| {
+                (k == "APP_PASETO_KEYS_REFRESH_SECS").then(|| "nope".to_string())
+            })
+            .is_err()
+        );
+        for bad_url in [
+            "not-a-url",
+            "ftp://keys.example.org/paseto",
+            "https://u:p@keys.example.org/paseto",
+            "https://user-only@keys.example.org/paseto",
+            "https://:pass-only@keys.example.org/paseto",
+            "https://keys.example.org/paseto#frag",
+        ] {
+            assert!(validate_keys_url(bad_url).is_err(), "{bad_url}");
+        }
+        assert!(validate_keys_url("https://keys.example.org/paseto").is_ok());
+        assert!(validate_keys_url("http://localhost:8080/paseto").is_ok());
+
+        // Remote invalid JSON, invalid PASETO key set, and invalid inline JSON all fail closed.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/badjson", get(|| async { "{not-json" }))
+            .route("/badkeys", get(|| async { r#"{"keys":[{"kid":"x"}]}"# }));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        for path in ["badjson", "badkeys"] {
+            let src = KeySetSource {
+                inline_keys_json: None,
+                keys_url: Some(format!("http://{addr}/{path}")),
+                issuer: "iss".to_string(),
+                audience: "aud".to_string(),
+                refresh_interval: None,
+                allow_empty_keys: false,
+                request_timeout: Duration::from_secs(5),
+            };
+            assert!(load_verifier(&src).await.is_err(), "{path}");
+        }
+        let bad_inline = KeySetSource {
+            inline_keys_json: Some("{bad".to_string()),
+            keys_url: None,
+            issuer: "iss".to_string(),
+            audience: "aud".to_string(),
+            refresh_interval: None,
+            allow_empty_keys: false,
+            request_timeout: Duration::from_secs(5),
+        };
+        assert!(load_verifier(&bad_inline).await.is_err());
+
+        // Background refresh logs transient errors and exits cleanly when sender drops.
+        let initial = KeySetSource {
+            inline_keys_json: Some(key_set_json(&[55; 32]).to_string()),
+            keys_url: None,
+            issuer: "iss".to_string(),
+            audience: "aud".to_string(),
+            refresh_interval: None,
+            allow_empty_keys: false,
+            request_timeout: Duration::from_secs(5),
+        };
+        let verifier = load_verifier(&initial).await.unwrap();
+        let failing_refresh = KeySetSource {
+            inline_keys_json: None,
+            keys_url: Some(format!("http://{addr}/badjson")),
+            issuer: "iss".to_string(),
+            audience: "aud".to_string(),
+            refresh_interval: Some(Duration::from_millis(20)),
+            allow_empty_keys: false,
+            request_timeout: Duration::from_secs(2),
+        };
+        let (tx, rx) = watch::channel(false);
+        let handle = spawn_key_refresh(verifier, failing_refresh, rx).unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .unwrap()
+            .unwrap();
+        server.abort();
     }
 }

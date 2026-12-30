@@ -126,3 +126,70 @@ async fn the_provider_is_installed_even_for_a_boot_that_fails_before_any_context
         "axa-test installed it, not the service"
     );
 }
+
+#[derive(Clone)]
+struct ExplicitDb(&'static str);
+
+impl axa::PingDb for ExplicitDb {
+    fn has_database(&self) -> bool {
+        false
+    }
+
+    fn ping(&self) -> impl Future<Output = axa::Result<()>> + Send {
+        std::future::ready(Ok(()))
+    }
+}
+
+struct ExplicitService;
+
+impl TestApp<ExplicitDb> for ExplicitService {
+    fn boot_test() -> impl Future<Output = axa::Result<BootResult<ExplicitDb>>> {
+        Self::boot_test_with(lookup(&[]))
+    }
+
+    fn boot_test_with(
+        settings: Lookup,
+    ) -> impl Future<Output = axa::Result<BootResult<ExplicitDb>>> {
+        let result = (|| -> axa::Result<BootResult<ExplicitDb>> {
+            let defaults = axa::config::Defaults {
+                database: "",
+                ..axa::config::Defaults::default()
+            };
+            let config =
+                axa::config::Config::from_lookup(&axa::Environment::Test, &defaults, |name| {
+                    settings(name)
+                })?;
+            let tag = if config.server.host == "https://explicit.example.org" {
+                "with-settings"
+            } else {
+                "default"
+            };
+            let ctx = axa::AppContext::new(axa::Environment::Test, ExplicitDb(tag), config);
+            let router = axa::routes::AppRoutes::<ExplicitDb>::with_default_routes_for()
+                .into_app(ctx.clone())?;
+            Ok(BootResult {
+                app_context: ctx,
+                router: Some(router),
+            })
+        })();
+        std::future::ready(result)
+    }
+}
+
+#[tokio::test]
+async fn explicit_pool_helpers_drive_requests_and_settings() {
+    request_for::<ExplicitDb, ExplicitService, _, _>(|server, ctx| async move {
+        assert_eq!(ctx.db.0, "default");
+        assert_eq!(server.get("/_health/live").await.status_code(), 200);
+    })
+    .await;
+
+    request_with_for::<ExplicitDb, ExplicitService, _, _>(
+        &[("HOST", "https://explicit.example.org")],
+        |server, ctx| async move {
+            assert_eq!(ctx.db.0, "with-settings");
+            assert_eq!(server.get("/_health/ready").await.status_code(), 200);
+        },
+    )
+    .await;
+}

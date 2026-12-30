@@ -248,10 +248,8 @@ pub fn secret_from_env(name: &str) -> Result<Option<String>, SecretError> {
     secret_from_lookup(name, |var| {
         if var == name {
             direct.clone()
-        } else if var == file_name {
-            file.clone()
         } else {
-            None
+            file.clone()
         }
     })
 }
@@ -491,6 +489,100 @@ mod tests {
         };
         assert_eq!(not_utf8.to_string(), "KEY is not valid UTF-8");
         assert!(std::error::Error::source(&not_utf8).is_none());
+
+        assert_eq!(
+            secret_from_env("AXA_UNSET_SECRET_FROM_ENV_TEST").expect("unset"),
+            None
+        );
+        // PATH is always set in the host environment and PATH_FILE is not.
+        assert!(
+            secret_from_env("PATH")
+                .expect("PATH")
+                .is_some_and(|v| !v.is_empty())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_from_env_reads_direct_file_and_refuses_non_utf8_in_child_process() {
+        const MODE: &str = "AXA_SECRET_ENV_CHILD_MODE";
+        const VAR: &str = "AXA_SECRET_ENV_CHILD_KEY";
+        if let Ok(mode) = std::env::var(MODE) {
+            match mode.as_str() {
+                "direct" => {
+                    assert_eq!(
+                        secret_from_env(VAR).expect("direct"),
+                        Some("from-direct".to_string())
+                    );
+                }
+                "file" => {
+                    assert_eq!(
+                        secret_from_env(VAR).expect("file"),
+                        Some("from-file".to_string())
+                    );
+                }
+                "non_utf8" => {
+                    let err = secret_from_env(VAR).expect_err("non-utf8 must fail closed");
+                    assert!(matches!(err, SecretError::NotUtf8 { ref var } if var == VAR));
+                }
+                other => panic!("unexpected mode: {other}"),
+            }
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("axa-env-child-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let secret_file = dir.join("secret");
+        std::fs::write(&secret_file, "from-file\n").expect("write secret file");
+
+        let exe = std::env::current_exe().expect("current exe");
+        for (mode, set_direct, set_file) in [
+            ("direct", Some("from-direct"), None),
+            ("file", None, Some(secret_file.as_os_str())),
+        ] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args([
+                "--exact",
+                "tests::secret_from_env_reads_direct_file_and_refuses_non_utf8_in_child_process",
+            ])
+            .env(MODE, mode)
+            .env_remove(VAR)
+            .env_remove(format!("{VAR}_FILE"));
+            if let Some(val) = set_direct {
+                cmd.env(VAR, val);
+            }
+            if let Some(path) = set_file {
+                cmd.env(format!("{VAR}_FILE"), path);
+            }
+            let out = cmd.output().expect("spawn child");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "{mode}: {stdout}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            let bad = std::ffi::OsString::from_vec(vec![0xff, 0xfe]);
+            let out = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "tests::secret_from_env_reads_direct_file_and_refuses_non_utf8_in_child_process",
+                ])
+                .env(MODE, "non_utf8")
+                .env(VAR, bad)
+                .env_remove(format!("{VAR}_FILE"))
+                .output()
+                .expect("spawn non-utf8 child");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "non_utf8: {stdout}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

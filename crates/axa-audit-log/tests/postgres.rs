@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "RCA-SCOPE-4: integration tests may unwrap and expect"
+)]
 //! Live Postgres integration tests for `axa-audit-log`.
 
 use axa_audit_log::{AuditError, AuditLog, ChainHead, MacKeyRing, NewEntry};
@@ -148,4 +153,260 @@ async fn audit_log_chains_enforces_append_only_rotates_mac_and_catches_tampering
     ] {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn audit_log_handles_custom_schema_blank_inputs_mac_states_and_chain_gaps() {
+    let uri = std::env::var("AXA_TEST_DB_URL").expect("AXA_TEST_DB_URL");
+    let pool = connect(&PoolConfig::new(uri)).await.unwrap();
+    sqlx::query("DROP SCHEMA IF EXISTS axa_audit_s CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE SCHEMA axa_audit_s")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let plain_log = AuditLog::new()
+        .in_schema("axa_audit_s")
+        .unwrap()
+        .in_table("events")
+        .unwrap();
+    plain_log.setup(&pool).await.unwrap();
+
+    let detail = json!({"k": "v"});
+    let mut tx = pool.begin().await.unwrap();
+    let blank = NewEntry {
+        scope: "   ",
+        actor: "u",
+        action: "a",
+        subject: "s",
+        detail: &detail,
+        at_micros: None,
+    };
+    assert!(plain_log.append(&mut tx, &blank).await.is_err());
+    let first = NewEntry {
+        scope: "s1",
+        actor: "u1",
+        action: "act",
+        subject: "sub/1",
+        detail: &detail,
+        at_micros: None,
+    };
+    let head1 = plain_log.append(&mut tx, &first).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(head1.seq, 1);
+    assert!(head1.mac.is_none());
+    let stored_at: i64 = sqlx::query_scalar(
+        "SELECT at_micros FROM axa_audit_s.events WHERE scope = 's1' AND seq = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(stored_at > 1_700_000_000_000_000_i64, "{stored_at}");
+
+    let keyed_log = plain_log
+        .clone()
+        .with_mac_keys(MacKeyRing::new("svc", "k1", KEY_1).unwrap());
+    let second = NewEntry {
+        scope: "s1",
+        actor: "u2",
+        action: "act2",
+        subject: "sub/2",
+        detail: &detail,
+        at_micros: Some(5_000),
+    };
+    let head2 = append_committed(&pool, &keyed_log, &second).await.unwrap();
+    assert_eq!(head2.seq, 2);
+
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(plain_log.verify_scope(&mut conn, "  ", None).await.is_err());
+
+    let rep_plain = plain_log.verify_scope(&mut conn, "s1", None).await.unwrap();
+    assert!(rep_plain.verified);
+    assert_eq!(
+        (
+            rep_plain.mac_absent,
+            rep_plain.mac_unverifiable,
+            rep_plain.mac_valid
+        ),
+        (1, 1, 0)
+    );
+
+    let other_ring = plain_log
+        .clone()
+        .with_mac_keys(MacKeyRing::new("svc", "k2", KEY_2).unwrap());
+    let rep_unknown = other_ring
+        .verify_scope(&mut conn, "s1", None)
+        .await
+        .unwrap();
+    assert!(rep_unknown.verified);
+    assert_eq!(
+        (rep_unknown.mac_absent, rep_unknown.mac_unverifiable),
+        (1, 1)
+    );
+
+    sqlx::query("ALTER TABLE axa_audit_s.events DISABLE TRIGGER events_no_mutate")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE axa_audit_s.events SET seq = 3 WHERE scope = 's1' AND seq = 2")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let broken = keyed_log.verify_scope(&mut conn, "s1", None).await.unwrap();
+    assert!(!broken.verified);
+    assert_eq!(broken.chain_breaks, [3]);
+
+    sqlx::query("DROP SCHEMA axa_audit_s CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+async fn run_concurrent_setups(pool: &Pool, log: &AuditLog) {
+    let mut setups = Vec::new();
+    for _ in 0_i32..6_i32 {
+        let p = pool.clone();
+        let l = log.clone();
+        setups.push(tokio::spawn(async move { l.setup(&p).await.unwrap() }));
+    }
+    for task in setups {
+        task.await.unwrap();
+    }
+}
+
+async fn assert_invalid_verify_since_inputs_fail(conn: &mut sqlx::PgConnection, log: &AuditLog) {
+    for (bad_seq, bad_page) in [
+        (0_i64, 2_i64),
+        (-1_i64, 2_i64),
+        (1_i64, 0_i64),
+        (1_i64, -1_i64),
+    ] {
+        let head = ChainHead {
+            scope: "acme".into(),
+            seq: bad_seq,
+            hash: "h".into(),
+            mac: None,
+        };
+        assert!(
+            log.verify_since_paged(conn, &head, None, bad_page)
+                .await
+                .is_err()
+        );
+    }
+    let blank = ChainHead {
+        scope: String::new(),
+        seq: 1,
+        hash: "h".into(),
+        mac: None,
+    };
+    assert!(log.verify_since(conn, &blank, None).await.is_err());
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn verify_since_streams_across_pages_detects_anchor_tampering_and_concurrent_setup_succeeds()
+{
+    let uri = std::env::var("AXA_TEST_DB_URL").expect("AXA_TEST_DB_URL");
+    let pool = connect(&PoolConfig::new(uri)).await.unwrap();
+    sqlx::query("DROP TABLE IF EXISTS axa_test_audit_inc CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let log = AuditLog::new()
+        .in_table("axa_test_audit_inc")
+        .unwrap()
+        .with_mac_keys(MacKeyRing::new("inc-svc", "k1", KEY_1).unwrap());
+    run_concurrent_setups(&pool, &log).await;
+
+    let detail = json!({"step": 1_i64});
+    let mut heads = Vec::new();
+    for idx in 1_i64..=5_i64 {
+        let head = append_committed(&pool, &log, &mk_entry("u1", "ev", "s/1", &detail, idx))
+            .await
+            .unwrap();
+        heads.push(head);
+    }
+
+    let mut conn = pool.acquire().await.unwrap();
+    assert_invalid_verify_since_inputs_fail(&mut conn, &log).await;
+
+    let first_anchor = heads.first().unwrap().clone();
+    let anchor = heads.get(1).unwrap().clone();
+    let latest = heads.get(4).unwrap().clone();
+
+    // Anchor at seq 1 verifies GENESIS_HASH linkage and streams all 5 entries.
+    let from_genesis = log
+        .verify_since_paged(&mut conn, &first_anchor, Some(&latest), 2)
+        .await
+        .unwrap();
+    assert!(from_genesis.verified && from_genesis.checkpoint_matched);
+    assert_eq!(from_genesis.entries_checked, 5);
+
+    // Incremental verification from seq 2 across 2-row pages up to seq 5.
+    let inc = log
+        .verify_since_paged(&mut conn, &anchor, Some(&latest), 2)
+        .await
+        .unwrap();
+    assert!(inc.verified && inc.checkpoint_matched);
+    assert_eq!(inc.entries_checked, 4); // seq 2 (anchor) + seq 3, 4, 5
+    assert_eq!(inc.head.as_ref(), Some(&latest));
+
+    // Wrong anchor hash or wrong anchor MAC fails closed.
+    let mut forged_hash = anchor.clone();
+    forged_hash.hash = "f".repeat(64);
+    let rep_hash = log
+        .verify_since(&mut conn, &forged_hash, None)
+        .await
+        .unwrap();
+    assert!(!rep_hash.verified);
+    assert_eq!(rep_hash.hash_mismatches, [2]);
+
+    let mut forged_mac = anchor;
+    forged_mac.mac = Some(format!("d1.k1:{}", "0".repeat(64)));
+    let rep_mac = log
+        .verify_since(&mut conn, &forged_mac, None)
+        .await
+        .unwrap();
+    assert!(!rep_mac.verified);
+    assert_eq!(rep_mac.mac_mismatches, [2]);
+
+    // Missing anchor row (e.g. truncated past anchor) fails closed with chain_breaks.
+    let missing_anchor = ChainHead {
+        scope: "acme".to_string(),
+        seq: 99,
+        hash: "a".repeat(64),
+        mac: None,
+    };
+    let rep_missing = log
+        .verify_since(&mut conn, &missing_anchor, None)
+        .await
+        .unwrap();
+    assert!(!rep_missing.verified);
+    assert_eq!(rep_missing.chain_breaks, [99]);
+
+    // Blank prev_hash on an anchor with seq > 1 fails closed.
+    sqlx::query("ALTER TABLE axa_test_audit_inc DISABLE TRIGGER axa_test_audit_inc_no_mutate")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE axa_test_audit_inc SET prev_hash = '' WHERE scope = 'acme' AND seq = 2")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let rep_blank_prev = log.verify_since(&mut conn, &heads[1], None).await.unwrap();
+    assert!(!rep_blank_prev.verified);
+
+    sqlx::query("DROP TABLE axa_test_audit_inc CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DROP FUNCTION IF EXISTS axa_test_audit_inc_append_only()")
+        .execute(&pool)
+        .await
+        .unwrap();
 }

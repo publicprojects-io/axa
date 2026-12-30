@@ -338,11 +338,13 @@ fn spec_requirement_tests_exist_in_tree() {
         collect_test_names(&source, &mut fn_names);
     }
 
+    let mut seen_ids = BTreeMap::new();
+    let mut duplicate_ids = Vec::new();
     let mut missing = Vec::new();
     let mut checked = 0_usize;
     for spec_rel in ["spec/index.md", "spec/health/index.md"] {
         let content = std::fs::read_to_string(root.join(spec_rel)).unwrap();
-        for line in content.lines() {
+        for (line_idx, line) in content.lines().enumerate() {
             let trimmed = line.trim();
             let Some(inner) = trimmed.strip_prefix('|').and_then(|s| s.strip_suffix('|')) else {
                 continue;
@@ -351,6 +353,10 @@ fn spec_requirement_tests_exist_in_tree() {
             let Some(req_id) = cols.next().filter(|id| is_requirement_id(id)) else {
                 continue;
             };
+            let where_at = format!("{spec_rel}:{}", line_idx.checked_add(1).unwrap());
+            if let Some(first_at) = seen_ids.insert(req_id.to_string(), where_at.clone()) {
+                duplicate_ids.push(format!("{req_id} at {first_at} and {where_at}"));
+            }
             let Some(test_col) = cols.next_back() else {
                 continue;
             };
@@ -375,6 +381,11 @@ fn spec_requirement_tests_exist_in_tree() {
         }
     }
 
+    assert!(
+        duplicate_ids.is_empty(),
+        "duplicate spec requirement IDs:\n{}",
+        duplicate_ids.join("\n")
+    );
     assert!(
         checked > 1000,
         "unexpectedly small spec test count: {checked}"

@@ -40,7 +40,7 @@ fn main() {
             .iter()
             .any(|database| on(&format!("{database}-{library}")));
         if library == "sqlx" {
-            built |= ["queue", "outbox", "idempotency"]
+            built |= ["queue", "outbox", "idempotency", "audit-log"]
                 .iter()
                 .any(|feature| on(feature))
                 || DATABASES
@@ -60,7 +60,7 @@ fn main() {
             .iter()
             .any(|library| on(&format!("{database}-{library}")));
         if database == "postgres" {
-            built |= ["queue", "outbox", "idempotency"]
+            built |= ["queue", "outbox", "idempotency", "audit-log"]
                 .iter()
                 .any(|feature| on(feature));
         }

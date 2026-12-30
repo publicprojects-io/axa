@@ -93,24 +93,18 @@ Is the database yours to choose?
 as a workspace can when two services share a lockfile, and Postgres wins, then MySQL,
 then SQLite, so adding a feature can change the type. A service that must not change
 names its pool: `AppContext<D>`, with `D` its crate's `Pool`, such as
-`AppContext<axa_mysql_sqlx::Pool>`. Not every API takes a named type yet:
+`AppContext<axa_mysql_sqlx::Pool>`. Every part of the service lifecycle accepts an
+explicit `D`:
 
-| Takes `AppContext<D>` | Takes only the default type |
+| Default (`Db`) | Explicit pool (`D`) |
 |---|---|
-| `AppContext::new`, `AppContext::for_test`, and `State<AppContext<D>>` in handlers | `Routes::new`, `AppRoutes::with_default_routes`, `AppRoutes::empty`, and `health::routes` |
-| `Routes::with_db`, `AppRoutes::empty_for`, `AppRoutes::with_default_routes_for`, `into_router`, and `into_app` | `TestApp::boot_test` and `TestApp::boot_test_with`, which return the default `BootResult` |
-| `health::routes_for` | `axa-test`'s `boot_test`, `boot_test_with`, `request`, and `request_with` |
-| `queue::warn_if_unserved_for` | `queue::warn_if_unserved` |
-| `BootResult<D>`, the struct | `BackgroundWorker::build`, `perform_later`, `perform_in`, and `perform_later_for` |
-| | `Task::run`, `Tasks::run`, and `Tasks::run_or_list` |
-
-A service with a named type works around the right-hand column. For tests it builds its
-own context and router, with `AppRoutes::<D>::with_default_routes_for`, and wraps the
-router in `axa-test`'s `TestServer`. For jobs it builds each worker itself, hands it to
-`Queue::register`, and enqueues with `Queue::enqueue_job` or `queue::enqueue_on`, which
-take no context. `build` is a required method, so the worker still implements it against
-the default type. For tasks it runs its own command with its context. Carrying `D`
-through these APIs waits on a service that needs it.
+| `AppContext` (`AppContext<Db>`) | `AppContext<D>` (`AppContext::new`, `AppContext::for_test`, `State<AppContext<D>>`) |
+| `Routes::new`, `AppRoutes::empty`, `AppRoutes::with_default_routes`, `health::routes` | `Routes::with_db`, `AppRoutes::empty_for`, `AppRoutes::with_default_routes_for`, `health::routes_for` |
+| `TestApp` (`TestApp<Db>`) and `BootResult` (`BootResult<Db>`) | `TestApp<D>` and `BootResult<D>` |
+| `axa_test::{boot_test, boot_test_with, request, request_with}` | `axa_test::{boot_test_for, boot_test_with_for, request_for, request_with_for}` |
+| `Task` (`Task<Db>`) and `Tasks::new` (`Tasks<Db>`) | `Task<D>` and `Tasks::<D>::with_db()` |
+| `BackgroundWorker<A>` (`BackgroundWorker<A, Db>`) | `BackgroundWorker<A, D>` (`perform_later`, `perform_in`, `perform_later_for`) |
+| `Queue::register`, `queue::job`, `queue::enqueue_on`, `queue::warn_if_unserved` | `Queue::register_for`, `queue::job_for`, `queue::enqueue_on_for`, `queue::warn_if_unserved_for` |
 
 ## Changing later
 

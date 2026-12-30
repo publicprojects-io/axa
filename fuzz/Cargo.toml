@@ -11,8 +11,10 @@ cargo-fuzz = true
 [dependencies]
 arbitrary = { version = "1.5", features = ["derive"] }
 axa = { path = ".." }
+axa-audit-log = { path = "../crates/axa-audit-log" }
 axa-cursor-pagination = { path = "../crates/axa-cursor-pagination" }
 axa-mail = { path = "../crates/axa-mail" }
+axa-oidc-auth = { path = "../crates/axa-oidc-auth" }
 axa-openapi-docs = { path = "../crates/axa-openapi-docs" }
 axa-paseto-auth = { path = "../crates/axa-paseto-auth" }
 axa-storage-with-apache-arrow-and-aws = { path = "../crates/axa-storage-with-apache-arrow-and-aws" }
@@ -104,6 +106,20 @@ bench = false
 [[bin]]
 name = "openapi_refs"
 path = "fuzz_targets/openapi_refs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "oidc_token"
+path = "fuzz_targets/oidc_token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "audit_canonical"
+path = "fuzz_targets/audit_canonical.rs"
 test = false
 doc = false
 bench = false

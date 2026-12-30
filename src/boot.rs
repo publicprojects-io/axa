@@ -2,15 +2,12 @@
 //!
 //! # The database type
 //!
-//! [`BootResult<D>`](BootResult) can carry an [`AppContext<D>`] with an explicitly named
-//! pool type `D`, but [`TestApp::boot_test`] and [`TestApp::boot_test_with`] return
-//! `BootResult` with the default type, [`crate::context::Db`], and so do `axa-test`'s
-//! `boot_test`, `boot_test_with`, `request`, and `request_with`. With more than one
-//! database feature on, that default is the first in Postgres, MySQL, SQLite order, so a
-//! service whose pool is not the default cannot boot through [`TestApp`]. It builds its
-//! own `AppContext<D>`, its router with `AppRoutes::<D>::with_default_routes_for`, and an
-//! `axum_test::TestServer` for it. The help guide "Choosing a database and library" lists
-//! which APIs take an explicit type.
+//! [`BootResult<D>`](BootResult) and [`TestApp<D>`](TestApp) default `D` to
+//! [`crate::context::Db`], and accept any explicit database pool type `D` (such as
+//! `TestApp<axa_mysql_sqlx::Pool>` when multiple database features are enabled at once).
+//! In `axa-test`, [`boot_test_for`](https://docs.rs/axa-test/latest/axa_test/fn.boot_test_for.html)
+//! and [`request_for`](https://docs.rs/axa-test/latest/axa_test/fn.request_for.html)
+//! drive an explicit `TestApp<D>`.
 
 use std::future::Future;
 
@@ -31,10 +28,10 @@ pub struct BootResult<D = crate::context::Db> {
 /// reads them, in place of the process environment.
 pub type Lookup = std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-/// A service that can boot for tests.
-pub trait TestApp {
+/// A service that can boot for tests, parameterized over its [`AppContext<D>`] pool type.
+pub trait TestApp<D = crate::context::Db> {
     /// Boot under the `test` environment.
-    fn boot_test() -> impl Future<Output = Result<BootResult>>;
+    fn boot_test() -> impl Future<Output = Result<BootResult<D>>>;
 
     /// Boot under the `test` environment with settings read through `lookup` rather
     /// than the process environment, so that tests need not set variables, which every
@@ -45,7 +42,7 @@ pub trait TestApp {
     ///
     /// By default, always: a service that does not implement this would otherwise boot
     /// with settings other than the ones the test gave.
-    fn boot_test_with(lookup: Lookup) -> impl Future<Output = Result<BootResult>> {
+    fn boot_test_with(lookup: Lookup) -> impl Future<Output = Result<BootResult<D>>> {
         let _ = lookup;
         std::future::ready(Err(crate::Error::Message(
             "this service does not boot from given settings: implement TestApp::boot_test_with"
@@ -76,5 +73,27 @@ mod tests {
         let booted = DefaultBoot::boot_test_with(lookup).await.map(|_| ());
         let error = booted.unwrap_err();
         assert!(error.to_string().contains("boot_test_with"), "{error}");
+    }
+
+    #[derive(Clone, Debug)]
+    struct CustomPool(&'static str);
+
+    struct ExplicitPoolBoot;
+
+    impl TestApp<CustomPool> for ExplicitPoolBoot {
+        fn boot_test() -> impl Future<Output = Result<BootResult<CustomPool>>> {
+            let result =
+                AppContext::for_test(CustomPool("explicit")).map(|app_context| BootResult {
+                    app_context,
+                    router: Some(axum::Router::new()),
+                });
+            std::future::ready(result)
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_pool_type_boots_regardless_of_selected_default_db() {
+        let booted = ExplicitPoolBoot::boot_test().await.unwrap();
+        assert_eq!(booted.app_context.db.0, "explicit");
     }
 }

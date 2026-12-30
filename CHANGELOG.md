@@ -5,6 +5,52 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `axa-audit-log`: `AuditLog::verify_since` for `O(delta)` incremental chain
+  verification starting from a previously witnessed `ChainHead` anchor,
+  re-verifying the anchor row's existence, linkage, hash, and MAC before
+  streaming subsequent entries in bounded keyset pages.
+- `axa`: `From<axa_environment::SecretError>`,
+  `From<axa_audit_log::AuditError>` (preserving `Error::Sqlx` `503` with
+  `Retry-After` on Postgres outages, including when `audit-log` is enabled
+  without `postgres-sqlx`), `From<axa_oidc_auth::OidcError>` (`401` on
+  `OidcError::Token`, logged `500` on `Config` and `Discovery`), and
+  `From<axa_paseto_auth::key_fetch::KeyLoadError>` for `axa::Error`.
+- `axa` and `axa-test`: explicit database pool parameter `<D = Db>` across
+  `boot::TestApp<D = Db>`, `task::Task<D = Db>`, `task::Tasks<D = Db>`
+  (`Tasks::with_db`), `worker::BackgroundWorker<A, D = Db>`,
+  `queue::Queue::register_for`, `queue::job_for`, `queue::enqueue_on_for`, and
+  `axa_test::{boot_test_for, boot_test_with_for, request_for, request_with_for}`
+  so workspaces enabling multiple database features can use every test, task,
+  and worker API with a non-default pool type (`T-115`).
+
+### Changed
+
+- `axa-oidc-auth`: pre-decode JWKS entries into `PreparedJwks` behind a
+  non-blocking `RwLock` separated from the coalesced `refresh_lock` mutex so
+  outbound unknown-`kid` JWKS refetches never stall concurrent verification of
+  cached valid tokens or re-parse JWK keys per request.
+- `axa-audit-log`: run `AuditLog::setup` atomically inside one advisory-locked
+  transaction with `SET search_path = pg_catalog` on the guard function and
+  `CREATE OR REPLACE TRIGGER` (closing any rolling-deploy unguarded window and
+  preventing multi-replica DDL races), and stream `AuditLog::verify_scope` in
+  bounded keyset pages for constant memory usage on large tables.
+- `spec/index.md` and `tests/metadata_sync.rs`: renumber `axa-audit-log`
+  requirements to `ADL-1`–`ADL-5` (keeping `AUD-1` and `AUD-2` uniquely owned
+  by `auth_refused` audit logging) and enforce requirement-ID uniqueness in
+  `spec_requirement_tests_exist_in_tree`.
+
+### Fixed
+
+- `axa-paseto-auth`: with `key-fetch`, reject key-set JSON payloads that yield
+  zero usable verification keys when `allow_empty_keys` is `false` (preserving
+  inline boot fallback and preventing background refresh from wiping live keys)
+  and reject URL fragments in `PASETO_KEYS_URL`.
+- `tests/queue.rs`: synchronize `SlowWorker` start inside `perform()` in
+  `zero_job_timeout_allows_completion_after_http_drains` so shutdown cannot
+  fire between `claim` and `round`'s pre-execution refund check.
+
 ## [0.33.0] - 2026-12-30
 
 This release covers `axa` 0.33.0, `axa-test` 0.24.0, first releases of
