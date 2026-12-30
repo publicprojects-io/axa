@@ -231,6 +231,8 @@ mod tests {
 
     #[test]
     fn an_error_can_be_a_message() {
-        assert_eq!(Error::msg("no such page").to_string(), "no such page");
+        let err = Error::msg("no such page");
+        assert_eq!(err.to_string(), "no such page");
+        assert!(format!("{err:?}").contains("no such page"), "{err:?}");
     }
 }

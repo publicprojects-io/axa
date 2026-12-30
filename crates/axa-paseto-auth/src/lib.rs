@@ -1309,6 +1309,18 @@ mod tests {
             ));
         let response = tenant_call(bare, "/api/open", None).await;
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        // Mounted inside the guard on a public path (Guard extension present, Allowed absent):
+        // passes through rather than failing closed with 500.
+        let public_app = Router::new()
+            .route("/_health/live", get(|| async { "ok" }))
+            .layer(from_fn_with_state(
+                SuspendedCheck::new(|_| true),
+                refuse_suspended,
+            ))
+            .layer(from_fn_with_state(self::guard(true), middleware));
+        let response = tenant_call(public_app, "/_health/live", None).await;
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -1416,6 +1428,12 @@ mod tests {
         let response = tenant_call(app(true), "/api/whoami", Some(&tok)).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_ne!(body_of(response).await, "");
+
+        let cfg = GuardConfig::new("place").public_prefix("/docs");
+        assert!(cfg.is_public("/docs/hello%20world"));
+        assert!(!cfg.is_public("/docs/%2z"));
+        assert!(!cfg.is_public("/docs/%z2"));
+        assert!(!cfg.is_public("/docs/%+a"));
     }
 }
 

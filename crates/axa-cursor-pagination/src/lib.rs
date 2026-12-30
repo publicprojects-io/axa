@@ -1362,5 +1362,9 @@ mod properties {
         assert_eq!(old.decode(&fresh_cursor, &query), None);
 
         assert!(key(2).with_previous(&[1; MIN_KEY_LEN - 1]).is_err());
+
+        // A duplicate key in the ring still verifies (OR accumulation, not XOR).
+        let duplicated = key(1).with_previous(&[1; MIN_KEY_LEN]).unwrap();
+        assert_eq!(duplicated.decode(&old_cursor, &query), Some(42));
     }
 }

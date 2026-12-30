@@ -755,9 +755,13 @@ mod tests {
         );
         let cfg = config().destructive_post_suffix("/");
         assert_eq!(derive_action(&Method::POST, "/a", &cfg), Action::Write);
+        assert!(cfg.is_public("/swagger-ui/hello%20world"));
         assert!(!cfg.is_public("/swagger-ui/%2e%2e/secret"));
         assert!(!cfg.is_public("/swagger-ui/%2fsecret"));
         assert!(!cfg.is_public("/swagger-ui/%zz"));
+        assert!(!cfg.is_public("/swagger-ui/%2z"));
+        assert!(!cfg.is_public("/swagger-ui/%z2"));
+        assert!(!cfg.is_public("/swagger-ui/%+a"));
         assert_eq!(parse_bool("TRUE"), Some(true));
         assert_eq!(parse_bool("off"), Some(false));
         assert_eq!(parse_bool("junk"), None);
