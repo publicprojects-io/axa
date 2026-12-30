@@ -453,4 +453,54 @@ async fn truncate_empty_advisory_lock_wait_and_driver_delegates() {
     assert_eq!(migrate(&db, &MIGRATIONS).await.unwrap(), 0);
     releaser.await.unwrap();
     db.driver().reset_db().await.unwrap();
+
+    // `ping` fails when the single-connection pool is saturated rather than returning `Ok(())`.
+    let mut single = connect(
+        &PoolConfig {
+            max_connections: 1,
+            connect_timeout_ms: 200,
+            ..PoolConfig::new(uri())
+        },
+        toasty::models!(Person),
+    )
+    .await
+    .unwrap();
+    let single_clone = single.clone();
+    let held = single.transaction().await.unwrap();
+    assert!(ping(&single_clone).await.is_err());
+    drop(held);
+
+    // `is_stale_plan` requires SQLSTATE `0A000` and either `RevalidateCachedQuery` or the message.
+    let stale_msg_0a000 = toasty::sql::statement(
+        "DO 'BEGIN RAISE EXCEPTION ''cached plan must not change result type'' USING ERRCODE = ''0A000''; END'",
+    )
+    .exec(&mut single)
+    .await
+    .unwrap_err();
+    assert!(
+        axa_postgres_toasty::is_stale_plan(&stale_msg_0a000),
+        "{stale_msg_0a000:?}"
+    );
+
+    let other_0a000 = toasty::sql::statement(
+        "DO 'BEGIN RAISE EXCEPTION ''unrelated feature'' USING ERRCODE = ''0A000''; END'",
+    )
+    .exec(&mut single)
+    .await
+    .unwrap_err();
+    assert!(
+        !axa_postgres_toasty::is_stale_plan(&other_0a000),
+        "{other_0a000:?}"
+    );
+
+    let wrong_code = toasty::sql::statement(
+        "DO 'BEGIN RAISE EXCEPTION ''cached plan must not change result type'' USING ERRCODE = ''P0001''; END'",
+    )
+    .exec(&mut single)
+    .await
+    .unwrap_err();
+    assert!(
+        !axa_postgres_toasty::is_stale_plan(&wrong_code),
+        "{wrong_code:?}"
+    );
 }

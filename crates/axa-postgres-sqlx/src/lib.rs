@@ -1186,6 +1186,47 @@ mod tests {
     fn errors_that_are_not_from_the_database_are_not_unique_violations() {
         assert!(!is_unique_violation(&sqlx::Error::RowNotFound));
     }
+
+    #[test]
+    fn is_stale_plan_matches_message_fallback_without_pg_routine() {
+        #[derive(Debug)]
+        struct StubDbError(&'static str, &'static str);
+        impl std::fmt::Display for StubDbError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.1)
+            }
+        }
+        impl std::error::Error for StubDbError {}
+        impl sqlx::error::DatabaseError for StubDbError {
+            fn message(&self) -> &str {
+                self.1
+            }
+            fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+                Some(std::borrow::Cow::Borrowed(self.0))
+            }
+            fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+                self
+            }
+            fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+                self
+            }
+            fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+                self
+            }
+            fn kind(&self) -> sqlx::error::ErrorKind {
+                sqlx::error::ErrorKind::Other
+            }
+        }
+
+        let matching = sqlx::Error::Database(Box::new(StubDbError(
+            "0A000",
+            "cached plan must not change result type",
+        )));
+        assert!(is_stale_plan(&matching));
+
+        let other_0a000 = sqlx::Error::Database(Box::new(StubDbError("0A000", "other")));
+        assert!(!is_stale_plan(&other_0a000));
+    }
 }
 
 /// `quote_identifier` over generated names: it quotes exactly the names of lowercase

@@ -1367,6 +1367,7 @@ mod tests {
             .ttl(hour)
             .unwrap();
         assert_eq!(both.lease(), hour);
+        assert!(keys().ttl(MAX_TTL).is_ok());
     }
 
     #[tokio::test]

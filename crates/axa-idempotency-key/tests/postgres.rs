@@ -1611,4 +1611,14 @@ async fn a_failed_release_still_returns_the_handlers_error() {
         .await
         .unwrap();
     assert_eq!(answer.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    // A body whose known size equals `max_request_bytes` exactly is accepted.
+    let exact_app = Router::new()
+        .route("/exact", post(|| async { (StatusCode::CREATED, "ok") }))
+        .layer(from_fn_with_state(
+            keys(&pool).max_request_bytes(5),
+            idempotent,
+        ));
+    let exact = send(&exact_app, write("/exact", "ana", Some("exact-5"), "12345")).await;
+    assert_eq!(exact.status(), StatusCode::CREATED);
 }

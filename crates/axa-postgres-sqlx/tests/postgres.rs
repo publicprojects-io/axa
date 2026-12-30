@@ -749,4 +749,29 @@ async fn conn_deref_and_deref_mut_work_for_both_pooled_and_borrowed() {
         .await
         .unwrap();
     assert_eq!(two, 2_i32);
+
+    // `migrate` waits on the shared advisory migration lock before running sqlx's migrator.
+    let migrations = migrator().await;
+    dangerously_recreate(&pool, &migrations).await.unwrap();
+    let mut locker = pool.acquire().await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(0x6178_615f_6d69_6772_i64)
+        .execute(&mut *locker)
+        .await
+        .unwrap();
+    let waiter = {
+        let pool = pool.clone();
+        tokio::spawn(async move { migrate(&pool, &migrations).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    assert!(
+        !waiter.is_finished(),
+        "migrate must wait while the shared advisory migration lock is held"
+    );
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(0x6178_615f_6d69_6772_i64)
+        .execute(&mut *locker)
+        .await
+        .unwrap();
+    waiter.await.unwrap().unwrap();
 }

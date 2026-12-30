@@ -1106,4 +1106,44 @@ mod tests {
             "nothing"
         )));
     }
+
+    #[test]
+    fn opened_before_boundary_and_row_security_holds_are_exact() {
+        assert!(!opened_before(10, Some(Duration::from_nanos(10))));
+        assert!(opened_before(10, Some(Duration::from_nanos(9))));
+        assert!(opened_before(10, None));
+
+        assert!(
+            RowSecurity {
+                role: "app".to_string(),
+                bypasses: false,
+                unprotected: Vec::new(),
+            }
+            .holds()
+        );
+        assert!(
+            !RowSecurity {
+                role: "app".to_string(),
+                bypasses: true,
+                unprotected: Vec::new(),
+            }
+            .holds()
+        );
+        assert!(
+            !RowSecurity {
+                role: "app".to_string(),
+                bypasses: false,
+                unprotected: vec!["items".to_string()],
+            }
+            .holds()
+        );
+        assert!(
+            !RowSecurity {
+                role: "app".to_string(),
+                bypasses: true,
+                unprotected: vec!["items".to_string()],
+            }
+            .holds()
+        );
+    }
 }
