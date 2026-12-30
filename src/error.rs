@@ -2008,40 +2008,6 @@ mod tests {
 
         #[cfg(has_sqlx)]
         {
-            #[derive(Debug)]
-            struct StubSqlxDbErr(&'static str);
-            impl std::fmt::Display for StubSqlxDbErr {
-                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    f.write_str(self.0)
-                }
-            }
-            impl std::error::Error for StubSqlxDbErr {}
-            impl sqlx::error::DatabaseError for StubSqlxDbErr {
-                fn message(&self) -> &str {
-                    self.0
-                }
-                fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
-                    Some(std::borrow::Cow::Borrowed(self.0))
-                }
-                fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
-                    self
-                }
-                fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
-                    self
-                }
-                fn into_error(
-                    self: Box<Self>,
-                ) -> Box<dyn std::error::Error + Send + Sync + 'static> {
-                    self
-                }
-                fn kind(&self) -> sqlx::error::ErrorKind {
-                    match self.0 {
-                        "23505" => sqlx::error::ErrorKind::UniqueViolation,
-                        _ => sqlx::error::ErrorKind::Other,
-                    }
-                }
-            }
-
             assert!(!sqlx_unavailable(&sqlx::Error::RowNotFound));
 
             // A real SQLite read-only error triggers the `sqlx::Error::Database` unavailability arm.
@@ -2064,6 +2030,42 @@ mod tests {
 
             #[cfg(has_seaorm)]
             {
+                #[derive(Debug)]
+                struct StubSqlxDbErr(&'static str);
+                impl std::fmt::Display for StubSqlxDbErr {
+                    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str(self.0)
+                    }
+                }
+                impl std::error::Error for StubSqlxDbErr {}
+                impl sqlx::error::DatabaseError for StubSqlxDbErr {
+                    fn message(&self) -> &str {
+                        self.0
+                    }
+                    fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+                        Some(std::borrow::Cow::Borrowed(self.0))
+                    }
+                    fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+                        self
+                    }
+                    fn as_error_mut(
+                        &mut self,
+                    ) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+                        self
+                    }
+                    fn into_error(
+                        self: Box<Self>,
+                    ) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+                        self
+                    }
+                    fn kind(&self) -> sqlx::error::ErrorKind {
+                        match self.0 {
+                            "23505" => sqlx::error::ErrorKind::UniqueViolation,
+                            _ => sqlx::error::ErrorKind::Other,
+                        }
+                    }
+                }
+
                 assert!(seaorm_sqlx(&sea_orm::DbErr::Custom("other".into())).is_none());
                 assert!(!seaorm_unavailable(&sea_orm::DbErr::Custom("other".into())));
                 assert!(seaorm_unavailable(&sea_orm::DbErr::Conn(

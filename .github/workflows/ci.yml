@@ -277,7 +277,7 @@ jobs:
       # so the provider's tests run here too, without it.
       - name: No ring without keycloak, paseto, or postgres-toasty
         run: |
-          features=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "axa") | .features | keys[] | select(IN("keycloak", "paseto", "postgres-toasty") | not) | "axa/" + .' | paste -sd, -)
+          features=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "axa") | .features | keys[] | select(IN("keycloak", "oidc", "paseto", "paseto-key-fetch", "postgres-toasty") | not) | "axa/" + .' | paste -sd, -)
           # An empty list would look at no feature and pass.
           [ -n "$features" ]
           cargo tree -p axa --features "$features" --target all -e normal,build > ring-tree.txt

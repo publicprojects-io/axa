@@ -485,5 +485,72 @@ mod tests {
             request_timeout: Duration::from_millis(200),
         };
         assert!(load_verifier(&fallback).await.is_ok());
+
+        let (tx_done, rx_done) = watch::channel(true);
+        let already_stopped = spawn_key_refresh(Arc::clone(&verifier), source, rx_done).unwrap();
+        already_stopped.await.unwrap();
+        drop(tx_done);
+    }
+
+    #[tokio::test]
+    async fn error_display_inline_only_and_bad_remote_responses() {
+        assert!(
+            KeyLoadError::Config("bad".into())
+                .to_string()
+                .contains("bad")
+        );
+        assert!(
+            KeyLoadError::Fetch("net".into())
+                .to_string()
+                .contains("net")
+        );
+        assert!(
+            KeyLoadError::InvalidKeys("json".into())
+                .to_string()
+                .contains("json")
+        );
+        let env_src = KeySetSource::from_env("AXA_UNSET_PASETO_TEST", "iss", "aud").unwrap();
+        assert!(env_src.inline_keys_json.is_none());
+        let inline_only = KeySetSource {
+            inline_keys_json: Some(key_set_json(&[44; 32]).to_string()),
+            keys_url: None,
+            issuer: "iss".to_string(),
+            audience: "aud".to_string(),
+            refresh_interval: Some(Duration::from_secs(60)),
+            allow_empty_keys: false,
+            request_timeout: Duration::from_secs(5),
+        };
+        let v = load_verifier(&inline_only).await.unwrap();
+        let (_tx_done, rx_done) = watch::channel(true);
+        assert!(spawn_key_refresh(Arc::clone(&v), inline_only, rx_done).is_none());
+
+        // Oversized and non-200 remote key responses fail closed.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let app2 = Router::new()
+            .route(
+                "/500",
+                get(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+            )
+            .route(
+                "/huge",
+                get(|| async { "x".repeat(MAX_KEY_SET_BYTES + 16) }),
+            );
+        let server2 = tokio::spawn(async move {
+            let _ = axum::serve(listener2, app2).await;
+        });
+        for path in ["500", "huge"] {
+            let bad = KeySetSource {
+                inline_keys_json: None,
+                keys_url: Some(format!("http://{addr2}/{path}")),
+                issuer: "iss".to_string(),
+                audience: "aud".to_string(),
+                refresh_interval: None,
+                allow_empty_keys: false,
+                request_timeout: Duration::from_secs(5),
+            };
+            assert!(load_verifier(&bad).await.is_err(), "{path}");
+        }
+        server2.abort();
     }
 }

@@ -1100,9 +1100,39 @@ mod tests {
 
     #[test]
     fn audit_log_rejects_unsafe_table_and_schema_names() {
-        assert!(AuditLog::new().in_table("audit_events").is_ok());
+        let log = AuditLog::default().in_table("audit_events").unwrap();
+        let scoped = log.in_schema("compliance").unwrap();
+        assert_eq!(
+            scoped.qualified_table().unwrap(),
+            "\"compliance\".\"audit_events\""
+        );
+        assert_eq!(
+            scoped.guard_fn_name().unwrap(),
+            "\"compliance\".\"audit_events_append_only\""
+        );
+        assert_eq!(scoped.trigger_name().unwrap(), "\"audit_events_no_mutate\"");
         assert!(AuditLog::new().in_table("bad; DROP TABLE x").is_err());
-        assert!(AuditLog::new().in_schema("compliance").is_ok());
         assert!(AuditLog::new().in_schema("BadSchema").is_err());
+        assert!(MacKeyRing::new("   ", "k1", KEY_1).is_err());
+        assert!(
+            MacKeyRing::new("svc", "k1", KEY_1)
+                .unwrap()
+                .with_retired("k1", KEY_2)
+                .is_err()
+        );
+        assert!(
+            MacKeyRing::from_lookup("APP", "esm", |k| match k {
+                "APP_AUDIT_MAC_KEY" => Some(std::str::from_utf8(KEY_1).unwrap().to_string()),
+                "APP_AUDIT_MAC_RETIRED_KEYS" => Some("missing-colon".to_string()),
+                _ => None,
+            })
+            .is_err()
+        );
+        assert!(hex_decode_32("short").is_none());
+        assert!(hex_decode_32(&"zz".repeat(32)).is_none());
+        assert!(hex_decode_32(&"AB".repeat(32)).is_some());
+        assert!(now_micros().unwrap() > 0);
+        let err = AuditError::Invalid("bad".to_string());
+        assert!(err.to_string().contains("bad"));
     }
 }

@@ -333,7 +333,8 @@ pub trait TokenVerifier: Send + Sync {
 pub struct Guard {
     config: GuardConfig,
     verifier: Arc<ReloadableVerifier>,
-    verifiers: Vec<Arc<dyn TokenVerifier>>,
+    // Keep `Guard` `UnwindSafe` and `RefUnwindSafe` when trait-object verifiers are attached.
+    verifiers: std::panic::AssertUnwindSafe<Vec<Arc<dyn TokenVerifier>>>,
     policy: Arc<ReloadablePolicy>,
     honoured: Vec<String>,
 }
@@ -374,7 +375,7 @@ impl Guard {
         Self {
             config,
             verifier,
-            verifiers: Vec::new(),
+            verifiers: std::panic::AssertUnwindSafe(Vec::new()),
             policy,
             honoured: Vec::new(),
         }
@@ -388,7 +389,7 @@ impl Guard {
     /// verifier returns `401` without falling through to later verifiers or PASETO.
     #[must_use]
     pub fn with_verifier(mut self, verifier: Arc<dyn TokenVerifier>) -> Self {
-        self.verifiers.push(verifier);
+        self.verifiers.0.push(verifier);
         self
     }
 
@@ -445,7 +446,7 @@ impl Guard {
     /// subject.
     pub async fn verify_claims(&self, headers: &HeaderMap) -> Result<Claims, Rejection> {
         let token = bearer_token(headers)?;
-        let claims = if let Some(verifier) = self.verifiers.iter().find(|v| v.matches(token)) {
+        let claims = if let Some(verifier) = self.verifiers.0.iter().find(|v| v.matches(token)) {
             verifier.verify(token).await.map_err(|error| {
                 tracing::debug!(%error, "bearer token refused by registered verifier");
                 invalid_token()

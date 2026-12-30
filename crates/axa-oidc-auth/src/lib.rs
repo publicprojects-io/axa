@@ -1008,6 +1008,116 @@ mod tests {
             OidcSettings::new(format!("http://{addr}/redirect"), vec!["svc".to_string()]).unwrap();
         assert!(OidcVerifier::discover(redirect_cfg).await.is_err());
 
+        // Ready, TokenVerifier::verify, and Debug paths.
+        assert_eq!(verifier.issuer(), issuer);
+        assert!(verifier.ready().await.is_ok());
+        assert!(format!("{verifier:?}").contains("OidcVerifier"));
+        let via_trait = TokenVerifier::verify(&verifier, &good).await.unwrap();
+        assert_eq!(via_trait.sub, "u-live");
+        assert!(
+            TokenVerifier::verify(&verifier, "bad.jwt.sig")
+                .await
+                .is_err()
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn edge_branches_for_roles_urls_env_and_discovery_errors_are_covered() {
+        // Space-separated roles, missing claim, non-string claim, single-key without kid.
+        let mut cfg = settings();
+        cfg.roles_claim = "scope".to_string();
+        cfg.require_verified_email = false;
+        let verifier = OidcVerifier::with_keys(cfg, jwks()).unwrap();
+        assert!(verifier.ready().await.is_ok());
+        let space_roles = mint(
+            &json!({
+                "iss": ISS,
+                "sub": "u-space",
+                "aud": ["svc-b"],
+                "exp": FAR_FUTURE,
+                "scope": "editor admin",
+                "name": "Bob",
+                "jti": "jti-1",
+            }),
+            None,
+        );
+        let claims = verifier.verify(&space_roles).await.unwrap();
+        assert_eq!(claims.aud, "svc-b");
+        assert_eq!(claims.name, "Bob");
+        assert_eq!(claims.sid, "jti-1");
+        assert_eq!(claims.attrs.get("access").unwrap().len(), 2);
+
+        // Blank subject refused.
+        let blank_sub = mint(
+            &json!({"iss": ISS, "sub": "   ", "aud": "svc-a", "exp": FAR_FUTURE}),
+            Some("k1"),
+        );
+        assert!(verifier.verify(&blank_sub).await.is_err());
+
+        // Unset from_env returns Ok(None).
+        assert!(
+            OidcSettings::from_env("AXA_UNSET_OIDC_TEST_PREFIX")
+                .unwrap()
+                .is_none()
+        );
+        assert!(OidcSettings::new(ISS, vec![]).is_err());
+
+        // validate_jwks_url rejects non-https non-loopback and credentials.
+        assert!(validate_jwks_url("https://id.example.org/jwks?k=1").is_ok());
+        assert!(validate_jwks_url("http://id.example.org/jwks").is_err());
+        assert!(validate_jwks_url("https://u:pw@id.example.org/jwks").is_err());
+        assert!(validate_jwks_url("not-a-url").is_err());
+
+        // extract_roles handles missing paths and non-string/array values.
+        assert_eq!(extract_roles(&json!({}), "a.b"), Vec::<String>::new());
+        assert_eq!(
+            extract_roles(&json!({"roles": 42_i64}), "roles"),
+            Vec::<String>::new()
+        );
+
+        // Discovery error paths: HTTP 500, issuer mismatch, and oversized body.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route(
+                "/err/.well-known/openid-configuration",
+                get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+            )
+            .route(
+                "/mismatch/.well-known/openid-configuration",
+                get(move || async move {
+                    Json(json!({
+                        "issuer": "https://other.example.org",
+                        "jwks_uri": format!("http://{addr}/jwks"),
+                    }))
+                }),
+            )
+            .route(
+                "/huge/.well-known/openid-configuration",
+                get(|| async { "x".repeat(MAX_BODY_BYTES + 16) }),
+            );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        for path in ["err", "mismatch", "huge"] {
+            let bad = OidcSettings::new(format!("http://{addr}/{path}"), vec!["svc".to_string()])
+                .unwrap();
+            assert!(OidcVerifier::discover(bad).await.is_err(), "{path}");
+        }
+        // Lazy verifier fails verification cleanly when keys cannot be fetched.
+        let lazy = OidcVerifier::new(
+            OidcSettings::new(format!("http://{addr}/err"), vec!["svc".to_string()]).unwrap(),
+        )
+        .unwrap();
+        let tok = mint(
+            &json!({"iss": format!("http://{addr}/err"), "sub": "u", "aud": "svc", "exp": FAR_FUTURE}),
+            Some("k1"),
+        );
+        assert!(lazy.verify(&tok).await.is_err());
+
         server.abort();
     }
 }
