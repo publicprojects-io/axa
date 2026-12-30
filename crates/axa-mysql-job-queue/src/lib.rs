@@ -4113,5 +4113,20 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, Error::Schedule(ref msg) if msg.contains("255")));
+
+        // An exact 255-byte cron pattern is accepted, and `InUtc::checked_add_seconds` advances time.
+        let exact_255 = format!("0 {}2 * * *", " ".repeat(246));
+        assert_eq!(exact_255.len(), 255);
+        assert!(
+            Schedule::cron(
+                "exact_255",
+                &exact_255,
+                NewJob::new("Sweep", serde_json::Value::Null),
+            )
+            .is_ok()
+        );
+        let epoch = InUtc(Timestamp::UNIX_EPOCH);
+        let added = croner::CronDateTime::checked_add_seconds(&epoch, 60).unwrap();
+        assert_eq!(added.0.as_second(), 60);
     }
 }
