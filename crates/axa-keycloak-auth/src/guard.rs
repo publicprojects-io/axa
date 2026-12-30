@@ -766,4 +766,26 @@ mod tests {
         assert_eq!(parse_bool("off"), Some(false));
         assert_eq!(parse_bool("junk"), None);
     }
+
+    #[tokio::test]
+    async fn server_error_and_empty_detail_omit_detail_from_problem_response() {
+        let server_err = problem_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal-secret",
+            "internal_server_error",
+        );
+        let body = axum::body::to_bytes(server_err.into_body(), 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(!text.contains("internal-secret"), "{text}");
+        assert!(!text.contains("\"detail\""), "{text}");
+
+        let empty_detail = problem_response(StatusCode::FORBIDDEN, "", "forbidden");
+        let body = axum::body::to_bytes(empty_detail.into_body(), 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(!text.contains("\"detail\""), "{text}");
+    }
 }

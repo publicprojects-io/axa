@@ -250,4 +250,35 @@ async fn a_tenant_with_no_caller_is_a_401_and_one_with_a_caller_reads_as_text() 
         format!("{:?}", SuspendedCheck::new(|_| false)),
         "SuspendedCheck { .. }"
     );
+
+    // Mounted inside the guard on a public path (Guard present, Allowed absent):
+    // passes through rather than failing closed with 500.
+    let public_app = Router::new()
+        .route("/_health/live", get(|| async { "ok" }))
+        .layer(from_fn_with_state(
+            SuspendedCheck::new(|_| true),
+            refuse_suspended,
+        ))
+        .layer(from_fn_with_state(
+            Arc::new(Guard::new(
+                GuardConfig::new("place"),
+                Arc::new(
+                    KeycloakVerifier::new(KeycloakSettings {
+                        url: idp.base_url.clone(),
+                        realm: "mxi".to_string(),
+                        audiences: vec!["mxi-api".to_string()],
+                        role_map: std::collections::BTreeMap::new(),
+                        require_verified_email: true,
+                    })
+                    .unwrap(),
+                ),
+                Arc::new(ReloadablePolicy::new(Policy::default_policy())),
+            )),
+            middleware,
+        ));
+    let response = public_app
+        .oneshot(Request::get("/_health/live").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
 }

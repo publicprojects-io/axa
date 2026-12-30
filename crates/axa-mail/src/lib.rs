@@ -692,6 +692,15 @@ mod tests {
         for url in ["smtp://localhost:1025", "file:///tmp", "memory:"] {
             assert!(Mailer::from_url(url, false).is_ok(), "{url}");
         }
+
+        // Plain whitespace (not control) and non-whitespace control chars — including
+        // non-ASCII UTF-8 characters that `lettre::Address` itself accepts — are each refused.
+        assert!(!address_is_safe("a b@example.com"));
+        assert!(!address_is_safe("a\u{00A0}b@example.com"));
+        assert!(!address_is_safe("a\x07@example.com"));
+        assert!(!address_is_safe("a\u{0080}b@example.com"));
+        // Lowercase hex percent escapes decode in URL query parts.
+        assert_eq!(decode_query_part("%3a%2f").unwrap(), ":/");
     }
 }
 

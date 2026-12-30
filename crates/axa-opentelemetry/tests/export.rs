@@ -373,3 +373,26 @@ async fn start_refuses_cleartext_to_another_host() {
     let result = start(&config(Some("http://collector.example:4317".to_string())));
     assert!(matches!(result, Err(Error::InsecureEndpoint)));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_flushes_queued_traces_and_metrics_without_a_prior_flush() {
+    let (endpoint, collector) = collector().await;
+    let telemetry = start(&config(Some(endpoint))).unwrap();
+    let response = with_subscriber(&telemetry, get_path(app(&telemetry), "/things/7")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Call `shutdown()` while `telemetry` remains alive so drop-time cleanup cannot mask a no-op.
+    telemetry.shutdown();
+
+    let traces_arrived = {
+        let collector = collector.clone();
+        wait_for(move || !collector.traces.lock().unwrap().is_empty()).await
+    };
+    let metrics_arrived = {
+        let collector = collector.clone();
+        wait_for(move || !collector.metrics.lock().unwrap().is_empty()).await
+    };
+    assert!(traces_arrived, "shutdown did not flush queued traces");
+    assert!(metrics_arrived, "shutdown did not flush queued metrics");
+    drop(telemetry);
+}
