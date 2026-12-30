@@ -71,6 +71,8 @@ impl BackgroundWorker<()> for PanicWorker {
 /// Works for as long as its argument says.
 struct SlowWorker;
 
+static SLOW_STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 #[async_trait]
 impl BackgroundWorker<u64> for SlowWorker {
     fn build(_ctx: &AppContext) -> Self {
@@ -78,6 +80,7 @@ impl BackgroundWorker<u64> for SlowWorker {
     }
 
     async fn perform(&self, millis: u64) -> Result<()> {
+        SLOW_STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(millis)).await;
         Ok(())
     }
@@ -497,6 +500,7 @@ async fn zero_job_timeout_allows_completion_after_http_drains() -> TestResult {
     let mut queue = queue().await?;
     queue.register(SlowWorker);
     let queue = Arc::new(queue);
+    let before = SLOW_STARTED.load(Ordering::SeqCst);
     let id = queue
         .enqueue("SlowWorker", serde_json::json!(1800_i32))
         .await?;
@@ -504,13 +508,12 @@ async fn zero_job_timeout_allows_completion_after_http_drains() -> TestResult {
         shutdown_drain_seconds: 1,
         ..local_server()
     };
-    let stop = {
-        let queue = queue.clone();
-        let id = id.clone();
-        async move {
-            while !matches!(status_of(&queue, &id).await, Ok((status, _)) if status == "running") {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+    // Trigger shutdown only after SlowWorker::perform has entered, so the worker
+    // cannot observe shutdown between claiming the row and starting the handler
+    // and return the job to `queued`.
+    let stop = async move {
+        while SLOW_STARTED.load(Ordering::SeqCst) == before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
     let run = axa::server::run_until(

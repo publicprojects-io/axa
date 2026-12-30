@@ -5,11 +5,20 @@ This document outlines the planned development path for axa. See
 
 ---
 
-## Current Version: 0.32.0
+## Current Version: 0.33.0
 
 ---
 
 ## Recently Completed
+
+### Version 0.33.0
+- OIDC JWT access-token verification (`axa-oidc-auth`, feature `oidc`), multi-verifier
+  PASETO + OIDC `Guard` dispatch and key-set refresh (`paseto-key-fetch`), shared `_FILE`
+  secret loading (`axa-environment`), tenant RLS role transactions (`begin_with_role` /
+  `row_security_for_role` across all four Postgres adapters), and tamper-evident
+  hash-chained Postgres audit logs (`axa-audit-log`, feature `audit-log`) (`T-213`–`T-217`)
+- Second audit hardening (`T-199`–`T-212`), stale-recovery/post-trigger queue checks,
+  `RUSTSEC-2026-0620` retired (`T-197`), and workspace coverage/mutation expansions
 
 ### Version 0.32.0
 - SQL Server driver 5, concurrent worker shutdown and queue supervision

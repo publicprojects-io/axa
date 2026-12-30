@@ -168,9 +168,8 @@ podman-composed services (`podman-compose.yml`, never Docker Desktop); `make sem
 [`bin/llvm-cov`](../../bin/llvm-cov), supporting `--summary-only`, `--json-only`, and
 `--workspace-fail-under`), and `make ci-minimum-supported-rust-version` cover the rest, and
 `just` has equivalent recipes. Open work is in `plan.md`, `tasks.md`
-(T-numbered) and `ROADMAP.md`. All 40 workspace crates are published on crates.io as of
-`0.26.0`, including the three `axa-sqlite-*` adapter crates on `sqlx` `0.9.1` and
-`libsqlite3-sys` `0.40` (`RUSTSEC-2026-0459` retired).
+(T-numbered) and `ROADMAP.md`. All 42 workspace crates are published on crates.io as of
+`0.33.0`, including `axa-oidc-auth` `0.1.0` and `axa-audit-log` `0.1.0`.
 
 ## Dependencies
 
