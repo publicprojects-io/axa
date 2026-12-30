@@ -1697,14 +1697,12 @@ mod tests {
         assert_eq!(first.headers().get("x-kept").expect("x-kept"), "no");
         let cookie = first
             .headers()
-            .get(http::header::SET_COOKIE)
-            .expect("set-cookie")
-            .to_str()
-            .expect("utf8")
-            .split(';')
-            .next()
-            .expect("pair")
-            .to_string();
+            .get_all(http::header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok()?.split(';').next())
+            .collect::<Vec<_>>()
+            .join("; ");
+        assert!(!cookie.is_empty(), "expected set-cookie headers");
         let mut second_req = http::Request::new(axum::body::Body::empty());
         second_req.headers_mut().insert(
             http::header::COOKIE,
