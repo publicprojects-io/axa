@@ -726,3 +726,27 @@ async fn failed_migrations_and_reverts_release_the_lock_for_other_pools() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn conn_deref_and_deref_mut_work_for_both_pooled_and_borrowed() {
+    use axa_postgres_sqlx::Db;
+
+    let pool = pool().await;
+    let mut pooled = Db::Pool(&pool).acquire().await.unwrap();
+    let _: &sqlx::PgConnection = &pooled;
+    let one: i32 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(&mut *pooled)
+        .await
+        .unwrap();
+    assert_eq!(one, 1_i32);
+
+    let mut raw = pool.acquire().await.unwrap();
+    let mut borrowed = Db::Conn(&mut raw).acquire().await.unwrap();
+    let _: &sqlx::PgConnection = &borrowed;
+    let two: i32 = sqlx::query_scalar("SELECT 2")
+        .fetch_one(&mut *borrowed)
+        .await
+        .unwrap();
+    assert_eq!(two, 2_i32);
+}

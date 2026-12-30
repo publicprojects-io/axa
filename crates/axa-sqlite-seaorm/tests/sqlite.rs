@@ -518,4 +518,45 @@ mod one_table {
             "another table keeps its rows"
         );
     }
+
+    #[tokio::test]
+    async fn non_sqlite_url_empty_truncate_autoincrement_reset_and_closed_recreate() {
+        use axa_sqlite_seaorm::{
+            PoolConfig, connect, dangerously_recreate,
+            sea_orm_migration::{MigrationTrait, MigratorTrait},
+            truncate,
+        };
+
+        struct EmptyMigrator;
+
+        impl MigratorTrait for EmptyMigrator {
+            fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+                Vec::new()
+            }
+        }
+
+        let err = connect(&PoolConfig::new("postgres://localhost/db"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("sqlite:"), "{err}");
+
+        let db = database("edge-cases").await;
+        truncate(&db, &[""; 0]).await.unwrap();
+        db.execute_unprepared(
+            "CREATE TABLE seq_items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared("INSERT INTO seq_items (name) VALUES ('a'), ('b')")
+            .await
+            .unwrap();
+        truncate(&db, &["seq_items"]).await.unwrap();
+        db.execute_unprepared("INSERT INTO seq_items (name) VALUES ('c')")
+            .await
+            .unwrap();
+        assert_eq!(scalar::<i64>(&db, "SELECT id FROM seq_items").await, 1_i64);
+
+        db.close_by_ref().await.unwrap();
+        assert!(dangerously_recreate::<EmptyMigrator>(&db).await.is_err());
+    }
 }

@@ -677,7 +677,13 @@ mod one_table {
     async fn a_closed_pool_fails_its_ping() {
         let db = database().await;
         axa_mysql_seaorm::ping(&db).await.unwrap();
+        axa_mysql_seaorm::truncate(&db, &[""; 0]).await.unwrap();
         db.close_by_ref().await.unwrap();
         assert!(axa_mysql_seaorm::ping(&db).await.is_err());
+        assert!(
+            axa_mysql_seaorm::truncate(&db, &["seaorm_notes"])
+                .await
+                .is_err()
+        );
     }
 }

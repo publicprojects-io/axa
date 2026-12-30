@@ -643,3 +643,34 @@ async fn only_the_stale_plan_code_with_its_message_is_a_stale_plan() {
         assert!(!is_stale_plan(&error), "{error:?}");
     }
 }
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn fragment_uri_empty_truncate_and_closed_pool_migration_lock_fail_cleanly() {
+    use axa_postgres_seaorm::{
+        migrate,
+        sea_orm_migration::{MigrationTrait, MigratorTrait},
+        truncate,
+    };
+
+    struct EmptyMigrator;
+
+    impl MigratorTrait for EmptyMigrator {
+        fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+            Vec::new()
+        }
+    }
+
+    let cfg = PoolConfig {
+        application_name: "axa_test".to_string(),
+        ..PoolConfig::new("postgres://localhost/db#frag")
+    };
+    let uri = cfg.connection_uri().unwrap();
+    assert!(uri.ends_with("#frag"), "{uri}");
+    assert!(uri.contains("application_name=axa_test"), "{uri}");
+
+    let db = database().await;
+    truncate(&db, &[""; 0]).await.unwrap();
+    db.close_by_ref().await.unwrap();
+    assert!(migrate::<EmptyMigrator>(&db).await.is_err());
+}
