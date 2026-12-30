@@ -1374,4 +1374,17 @@ mod replicas {
         assert!(shown.contains("SessionScope { .. }"), "{shown}");
         assert!(!shown.contains("crm_sessions"), "{shown}");
     }
+
+    #[tokio::test]
+    async fn an_expired_session_with_store_every_visitor_renews_its_session() {
+        let options = SessionOptions::development()
+            .store_every_visitor()
+            .sign_in_lifetime(std::time::Duration::from_millis(120));
+        let app = app(&options).await;
+        let mut browser = Browser::new();
+        browser.get(&app, "/put").await;
+        assert_eq!(browser.get(&app, "/read").await, "ada");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(browser.get(&app, "/read").await, "");
+    }
 }

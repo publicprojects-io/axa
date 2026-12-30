@@ -5596,3 +5596,108 @@ async fn a_late_rejection_from_a_lost_claim_does_not_overwrite_its_replacement()
         ["claimed", "lost", "claimed"]
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_publish_timeout_on_the_first_event_hands_back_the_rest_of_the_batch() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(OutboxOptions {
+        batch_size: 10,
+        max_attempts: 2,
+        publish_timeout: Duration::from_millis(80),
+        retry_backoff: Duration::from_millis(20),
+        ..quick()
+    })
+    .await;
+    let first = add(&pool, "timeout-first").await;
+    let second = add(&pool, "timeout-second").await;
+    let delivered = Arc::new(Mutex::new(Vec::<Uuid>::new()));
+    let (stop, stopped) = watch::channel(false);
+    let relay = tokio::spawn({
+        let delivered = delivered.clone();
+        outbox.run(
+            decide::deliver_all,
+            move |claimed| {
+                let delivered = delivered.clone();
+                let first_id = first.event_id;
+                async move {
+                    if claimed.event_id == first_id && claimed.attempts == 1_i32 {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    delivered.lock().unwrap().push(claimed.event_id);
+                    Ok(())
+                }
+            },
+            record::nothing,
+            stopped,
+        )
+    });
+    until("both events delivered", async || {
+        outcomes(&pool, &first).await.last().map(String::as_str) == Some("delivered")
+            && outcomes(&pool, &second).await.last().map(String::as_str) == Some("delivered")
+    })
+    .await;
+    stop.send(true).unwrap();
+    relay.await.unwrap();
+    // The second event was handed back without a charge when the first timed out,
+    // so it delivered on its first actual publish attempt.
+    assert_eq!(
+        outcomes(&pool, &first).await,
+        ["claimed", "rejected", "claimed", "delivered"]
+    );
+    assert_eq!(
+        outcomes(&pool, &second).await,
+        ["claimed", "returned", "claimed", "delivered"]
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_stale_event_at_its_attempt_limit_is_recovered_as_abandoned() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(OutboxOptions {
+        max_attempts: 1,
+        ..quick()
+    })
+    .await;
+    let event = add(&pool, "abandoned").await;
+    let batch = take(&outbox).await;
+    assert_eq!(batch.len(), 1);
+    go_quiet(&pool).await;
+    assert_eq!(outbox.recover(record::nothing).await.unwrap(), 0);
+    assert_eq!(outcomes(&pool, &event).await, ["claimed", "abandoned"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_publishing_error_when_hold_back_also_fails_recovers_once_cleared() {
+    let _table = TABLE.lock().await;
+    let (outbox, pool) = fresh(quick()).await;
+    let event = add(&pool, "blocked-owed").await;
+    // Block every update to axa_outbox_owed so both `publishing` and its `hold_back` fail.
+    sqlx::raw_sql(
+        "CREATE OR REPLACE FUNCTION axa_test_block_owed() RETURNS trigger AS $$
+         BEGIN
+             RAISE EXCEPTION 'blocked owed update';
+         END;
+         $$ LANGUAGE plpgsql;
+         CREATE TRIGGER block_owed BEFORE UPDATE ON axa_outbox_owed
+         FOR EACH ROW EXECUTE FUNCTION axa_test_block_owed();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let broker = Broker::default();
+    let relay = Relay::start(&outbox, taking(&broker));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    sqlx::raw_sql("DROP TRIGGER block_owed ON axa_outbox_owed;")
+        .execute(&pool)
+        .await
+        .unwrap();
+    go_quiet(&pool).await;
+    until("recovered and delivered", async || {
+        outcomes(&pool, &event).await.last().map(String::as_str) == Some("delivered")
+    })
+    .await;
+    relay.stop().await;
+}

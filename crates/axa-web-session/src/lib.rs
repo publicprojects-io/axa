@@ -1313,6 +1313,21 @@ mod tests {
             .await
             .expect("infallible");
         assert_eq!(response.status(), http::StatusCode::OK);
+
+        // Also cover the branch where `Stop` is attached without a `Session<T>` extension.
+        let turns = Arc::new(AsyncMutex::new(()));
+        let turn = Turn::new(&turns);
+        turn.take().await;
+        let stop = Stop::<(), http::Response<()>> {
+            may_repeat: false,
+            joined: false,
+            turn,
+            slot: Arc::default(),
+        };
+        let mut req_with_stop = http::Request::new(());
+        req_with_stop.extensions_mut().insert(stop);
+        let response = service.call(req_with_stop).await.expect("infallible");
+        assert_eq!(response.status(), http::StatusCode::OK);
     }
 
     #[test]
