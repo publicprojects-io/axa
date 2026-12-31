@@ -319,7 +319,7 @@ struct PoolMetricsInner {
     pool_name: String,
     snapshot: Box<dyn Fn() -> PoolSnapshot + Send + Sync>,
     connections: IntGaugeVec,
-    max_connections: IntGaugeVec,
+    max_connections: IntGauge,
 }
 
 impl std::fmt::Debug for PoolMetrics {
@@ -332,33 +332,39 @@ impl std::fmt::Debug for PoolMetrics {
 
 impl PoolMetrics {
     /// Register database pool saturation gauges for `pool_name` in `registry`, sampling
-    /// `snapshot` on every scrape.
+    /// `snapshot` on every scrape. Several pools, such as a primary and a replica, share
+    /// one registry, each under its own `pool` label.
     ///
     /// # Errors
     ///
-    /// Fails when `registry` already holds a metric of one of these names.
+    /// Fails when `registry` already holds the metrics of a pool of this name, or metrics
+    /// of one of these names with other labels.
     pub fn register(
         registry: &Registry,
         pool_name: impl Into<String>,
         snapshot: impl Fn() -> PoolSnapshot + Send + Sync + 'static,
     ) -> prometheus::Result<Self> {
+        let pool_name = pool_name.into();
+        // `pool` is a constant label, which is what lets a registry tell one pool's
+        // collector from another's.
         let connections = IntGaugeVec::new(
             Opts::new(
                 "axa_db_pool_connections",
                 "Database pool connections by pool name and state (active or idle).",
-            ),
-            &["pool", "state"],
+            )
+            .const_label("pool", &pool_name),
+            &["state"],
         )?;
-        let max_connections = IntGaugeVec::new(
+        let max_connections = IntGauge::with_opts(
             Opts::new(
                 "axa_db_pool_max_connections",
                 "Configured maximum connections for the database pool.",
-            ),
-            &["pool"],
+            )
+            .const_label("pool", &pool_name),
         )?;
         let collector = Self {
             inner: Arc::new(PoolMetricsInner {
-                pool_name: pool_name.into(),
+                pool_name,
                 snapshot: Box::new(snapshot),
                 connections,
                 max_connections,
@@ -379,20 +385,18 @@ impl Collector for PoolMetrics {
     fn collect(&self) -> Vec<MetricFamily> {
         let snap = (self.inner.snapshot)();
         let active = snap.size.checked_sub(snap.idle).unwrap_or(0);
-        let pool = self.inner.pool_name.as_str();
         self.inner
             .connections
-            .with_label_values(&[pool, "active"])
+            .with_label_values(&["active"])
             .set(i64::try_from(active).unwrap_or(i64::MAX));
         self.inner
             .connections
-            .with_label_values(&[pool, "idle"])
+            .with_label_values(&["idle"])
             .set(i64::try_from(snap.idle).unwrap_or(i64::MAX));
         let mut families = self.inner.connections.collect();
         if let Some(max) = snap.max {
             self.inner
                 .max_connections
-                .with_label_values(&[pool])
                 .set(i64::try_from(max).unwrap_or(i64::MAX));
             families.extend(self.inner.max_connections.collect());
         }
@@ -458,6 +462,36 @@ mod tests {
         );
         assert!(!text.contains("wp-admin"), "{text}");
         assert!(!text.contains("/places/1"), "{text}");
+    }
+
+    #[test]
+    fn two_pools_share_the_metric_names_under_their_own_labels() {
+        let registry = Registry::new();
+        for (name, size) in [("primary", 4), ("replica", 2)] {
+            PoolMetrics::register(&registry, name, move || PoolSnapshot {
+                size,
+                idle: 1,
+                max: Some(10),
+            })
+            .unwrap();
+        }
+        let text = render(&registry);
+        for line in [
+            r#"axa_db_pool_connections{pool="primary",state="active"} 3"#,
+            r#"axa_db_pool_connections{pool="replica",state="active"} 1"#,
+            r#"axa_db_pool_connections{pool="replica",state="idle"} 1"#,
+            r#"axa_db_pool_max_connections{pool="primary"} 10"#,
+            r#"axa_db_pool_max_connections{pool="replica"} 10"#,
+        ] {
+            assert!(text.contains(line), "no {line} in\n{text}");
+        }
+        // One name twice is still refused.
+        let again = PoolMetrics::register(&registry, "primary", || PoolSnapshot {
+            size: 0,
+            idle: 0,
+            max: None,
+        });
+        assert!(again.is_err());
     }
 
     #[tokio::test]

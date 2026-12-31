@@ -810,8 +810,8 @@ with `axa_test::{boot_test_for, boot_test_with_for, request_for, request_with_fo
   long-lived socket waits on `server::Shutdown` and ends itself.
 - Read `axa::server::connection_stats()` or register live pull-based Prometheus
   collectors with `axa::server::register_prometheus_metrics(&registry)` and
-  `axa::db::register_prometheus_metrics(&registry, ctx.db.clone())` (no pool wrapper or
-  background polling tasks).
+  `axa::db::register_prometheus_metrics(&registry, "primary", ctx.db.clone())`, giving each
+  pool its own name for the `pool` label (no pool wrapper or background polling tasks).
 - Pass subcrate redacted summaries (`redacted_settings` on `OidcSettings`,
   `KeySetSource`, `MacKeyRing`, `axa::mail::Mailer`, `axa::opentelemetry::Config`,
   `axa::redis::CacheConfig`, and `axa::storage::Storage`) into

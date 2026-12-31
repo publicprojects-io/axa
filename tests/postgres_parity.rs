@@ -241,7 +241,12 @@ async fn server_and_db_prometheus_collectors_render_live_gauges() {
             .unwrap();
         let snap = axa::db::pool_snapshot(&pool);
         assert_eq!(snap.max, Some(7));
-        let _db = axa::db::register_prometheus_metrics(&registry, pool).unwrap();
+        let _primary = axa::db::register_prometheus_metrics(&registry, "primary", pool).unwrap();
+        let replica = axa::postgres_sqlx::sqlx::postgres::PgPoolOptions::new()
+            .max_connections(3)
+            .connect_lazy("postgres://localhost/unused")
+            .unwrap();
+        let _replica = axa::db::register_prometheus_metrics(&registry, "replica", replica).unwrap();
     }
 
     let text = axa::prometheus::render(&registry);
@@ -265,8 +270,10 @@ async fn server_and_db_prometheus_collectors_render_live_gauges() {
             feature = "sqlite-diesel",
         ))
     ))]
-    assert!(
-        text.contains(r#"axa_db_pool_max_connections{pool="postgres_sqlx"} 7"#),
-        "{text}"
-    );
+    for line in [
+        r#"axa_db_pool_max_connections{pool="primary"} 7"#,
+        r#"axa_db_pool_max_connections{pool="replica"} 3"#,
+    ] {
+        assert!(text.contains(line), "no {line} in\n{text}");
+    }
 }

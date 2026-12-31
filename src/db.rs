@@ -364,11 +364,12 @@ pub fn pool_snapshot(pool: &crate::context::Db) -> axa_prometheus_metrics::PoolS
 
 /// Register live database pool saturation gauges (`axa_db_pool_connections` and
 /// `axa_db_pool_max_connections`) on `registry`, sampled on every scrape without
-/// wrapping `pool`.
+/// wrapping `pool`. `name` is the `pool` label, such as `primary` or `replica`, so that
+/// each pool of a service has its own.
 ///
 /// # Errors
 ///
-/// Fails when `registry` already holds a metric of one of those names.
+/// Fails when `registry` already holds the metrics of a pool of this name.
 #[cfg(all(
     feature = "prometheus",
     any(
@@ -385,12 +386,11 @@ pub fn pool_snapshot(pool: &crate::context::Db) -> axa_prometheus_metrics::PoolS
 ))]
 pub fn register_prometheus_metrics(
     registry: &axa_prometheus_metrics::Registry,
+    name: &str,
     pool: crate::context::Db,
 ) -> Result<axa_prometheus_metrics::PoolMetrics> {
-    axa_prometheus_metrics::PoolMetrics::register(registry, env!("AXA_SELECTED_DB"), move || {
-        pool_snapshot(&pool)
-    })
-    .map_err(crate::Error::wrap)
+    axa_prometheus_metrics::PoolMetrics::register(registry, name, move || pool_snapshot(&pool))
+        .map_err(crate::Error::wrap)
 }
 
 /// Verify that Postgres transaction-local settings (`set_config(..., true)`) persist
