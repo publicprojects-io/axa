@@ -188,8 +188,8 @@ impl Config {
 
     /// Safe-to-print `(KEY, VALUE)` summary of these settings for `service check`.
     ///
-    /// Strips any embedded `user:password@` credentials from `OTLP_ENDPOINT` before
-    /// returning it.
+    /// `OTLP_ENDPOINT` keeps its scheme, host, port, path, and query names. Any user
+    /// and password, and every query and fragment value, show as `[redacted]`.
     #[must_use]
     pub fn redacted_settings(&self) -> Vec<(String, String)> {
         let endpoint = self
@@ -221,19 +221,42 @@ impl Config {
     }
 }
 
-/// Strip any embedded `user:pass@` authority credentials from an endpoint URL.
+/// `raw` as it is safe to print: whatever comes before the last `@`, and each value
+/// in its query and fragment, as `[redacted]`. A password may hold `/`, `?`, `#`, or
+/// `@` unescaped. A `?` or `#` before the last `@` may belong to a password or to a
+/// query, so then nothing after the scheme is shown.
 fn redact_endpoint(raw: &str) -> String {
     let (scheme, rest) = match raw.split_once("://") {
         Some((scheme, rest)) => (format!("{scheme}://"), rest),
         None => (String::new(), raw),
     };
-    let (authority, tail) = match rest.find(['/', '?', '#']) {
-        Some(idx) => rest.split_at(idx),
-        None => (rest, ""),
+    let (userinfo, address) = match rest.rsplit_once('@') {
+        Some((before, _)) if before.contains(['?', '#']) => {
+            return format!("{scheme}[redacted]");
+        }
+        Some((_, address)) => ("[redacted]@", address),
+        None => ("", rest),
     };
-    match authority.rsplit_once('@') {
-        Some((_, host)) => format!("{scheme}[redacted]@{host}{tail}"),
-        None => raw.to_string(),
+    let (address, fragment) = match address.split_once('#') {
+        Some((address, _)) => (address, "#[redacted]"),
+        None => (address, ""),
+    };
+    let (address, query) = match address.split_once('?') {
+        Some((address, query)) => {
+            let pairs: Vec<String> = query.split('&').map(redact_query_pair).collect();
+            (address, format!("?{}", pairs.join("&")))
+        }
+        None => (address, String::new()),
+    };
+    format!("{scheme}{userinfo}{address}{query}{fragment}")
+}
+
+/// One pair of a query, keeping its name and nothing of its value.
+fn redact_query_pair(pair: &str) -> String {
+    match pair.split_once('=') {
+        Some((name, _)) => format!("{name}=[redacted]"),
+        None if pair.is_empty() => String::new(),
+        None => "[redacted]".to_string(),
     }
 }
 
@@ -666,6 +689,51 @@ mod tests {
         let made_up = Method::from_bytes(b"MADEUP").unwrap();
         assert_eq!(method_label(&made_up), "_OTHER");
         assert_eq!(method_label(&Method::GET), "GET");
+    }
+
+    #[test]
+    fn a_summary_shows_no_secret_from_the_endpoint() {
+        for (endpoint, shown) in [
+            (
+                "https://user:pa/XQ@otel.example.org",
+                "https://[redacted]@otel.example.org",
+            ),
+            (
+                "https://otel.example.org?api_key=XQ",
+                "https://otel.example.org?api_key=[redacted]",
+            ),
+            (
+                "https://otel.example.org:4317/v1?a=XQ1&XQ2&b=#XQ3",
+                "https://otel.example.org:4317/v1?a=[redacted]&[redacted]&b=[redacted]#[redacted]",
+            ),
+            (
+                "user:XQ@otel.example.org:4317",
+                "[redacted]@otel.example.org:4317",
+            ),
+            // Where the host starts cannot be told, so none of it is shown.
+            (
+                "https://user:XQ1?XQ2@otel.example.org",
+                "https://[redacted]",
+            ),
+            (
+                "https://user:XQ1#XQ2@otel.example.org",
+                "https://[redacted]",
+            ),
+            ("https://otel.example.org?key=XQ1@XQ2", "https://[redacted]"),
+            (
+                "https://otel.example.org:4317/v1",
+                "https://otel.example.org:4317/v1",
+            ),
+        ] {
+            let mut config = Config::new("orders", "1");
+            config.endpoint = Some(endpoint.to_string());
+            let summary = config.redacted_settings();
+            assert_eq!(
+                summary.first(),
+                Some(&("OTLP_ENDPOINT".to_string(), shown.to_string())),
+                "{endpoint}"
+            );
+        }
     }
 
     #[test]
