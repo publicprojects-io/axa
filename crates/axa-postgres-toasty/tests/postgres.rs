@@ -16,6 +16,8 @@
     reason = "the toasty::Model derive generates underscore items"
 )]
 
+mod statement_proxy;
+
 use axa_postgres_toasty::{
     PoolConfig, connect, dangerously_recreate, is_unique_violation, migrate, pending, ping,
     truncate,
@@ -587,4 +589,27 @@ async fn truncate_empty_advisory_lock_wait_and_driver_delegates() {
         !axa_postgres_toasty::is_stale_plan(&wrong_code),
         "{wrong_code:?}"
     );
+}
+
+/// The pooler check runs inside both boot checks, not only when called by name.
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn row_security_checks_catch_statement_mode_pooling() {
+    use axa_postgres_toasty::{row_security, row_security_for_role, verify_transaction_locals};
+
+    let url = std::env::var("AXA_TEST_DB_URL").expect("AXA_TEST_DB_URL");
+    let mut config = PoolConfig::new(statement_proxy::statement_mode_url(&url));
+    config.max_connections = 1;
+    let proxied = connect(&config, toasty::models!(Person)).await.unwrap();
+
+    let errors = [
+        verify_transaction_locals(&proxied).await.unwrap_err(),
+        row_security(&proxied, &["pg_class"]).await.unwrap_err(),
+        row_security_for_role(&proxied, "pg_monitor", &["pg_class"])
+            .await
+            .unwrap_err(),
+    ];
+    for error in errors {
+        assert!(error.to_string().contains("statement mode"), "{error}");
+    }
 }

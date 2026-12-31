@@ -1043,4 +1043,11 @@ async fn verify_transaction_locals_passes_directly_and_catches_statement_mode_po
         rls_err.to_string().contains("statement mode"),
         "row_security must catch statement-mode pooling too, got: {rls_err}"
     );
+    let role_err = axa_postgres_sqlx::row_security_for_role(&proxied, "pg_monitor", &["pg_class"])
+        .await
+        .unwrap_err();
+    assert!(
+        role_err.to_string().contains("statement mode"),
+        "row_security_for_role must catch statement-mode pooling too, got: {role_err}"
+    );
 }

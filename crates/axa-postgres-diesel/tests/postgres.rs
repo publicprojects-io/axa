@@ -10,6 +10,8 @@
 //! AXA_TEST_DB_URL=postgres://... cargo test -p axa-postgres-diesel -- --ignored --test-threads=1
 //! ```
 
+mod statement_proxy;
+
 use std::{path::Path, time::Duration};
 
 use axa_postgres_diesel::{
@@ -630,4 +632,27 @@ async fn truncate_empty_migration_errors_and_advisory_lock_wait() {
     });
     assert_eq!(migrate(&pool, migrations()).await.unwrap(), 0);
     releaser.await.unwrap();
+}
+
+/// The pooler check runs inside both boot checks, not only when called by name.
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn row_security_checks_catch_statement_mode_pooling() {
+    use axa_postgres_diesel::{row_security, row_security_for_role, verify_transaction_locals};
+
+    let url = std::env::var("AXA_TEST_DB_URL").expect("AXA_TEST_DB_URL");
+    let mut config = PoolConfig::new(statement_proxy::statement_mode_url(&url));
+    config.max_connections = 1;
+    let proxied = connect(&config).await.unwrap();
+
+    let errors = [
+        verify_transaction_locals(&proxied).await.unwrap_err(),
+        row_security(&proxied, &["pg_class"]).await.unwrap_err(),
+        row_security_for_role(&proxied, "pg_monitor", &["pg_class"])
+            .await
+            .unwrap_err(),
+    ];
+    for error in errors {
+        assert!(error.to_string().contains("statement mode"), "{error}");
+    }
 }
