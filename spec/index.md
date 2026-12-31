@@ -314,7 +314,7 @@ compute is such a figure.
 | TSK-2 | An unknown task, or a missing argument, is an error. | `an_unknown_task_is_an_error`, `a_missing_argument_is_an_error` |
 | TSK-3 | A task marked `development_only` is refused outside development and test. Both the process environment and `--environment` must allow it. Other tasks run anywhere. | `a_task_runs_anywhere_unless_it_says_otherwise`, `a_development_task_needs_both_environments_to_allow_it`, `a_development_task_is_refused_in_production` |
 | TSK-4 | `Tasks::run_or_list` runs a named task with its `key:value` arguments, parsed as `cli::parse_vars` does, and with no name prints each task's name and description, tab-separated, one to a line. | `the_task_command_lists_with_no_name_and_runs_with_one` |
-| TSK-5 | `TestApp<D = Db>`, `Task<D = Db>`, `Tasks<D = Db>` (`Tasks::with_db`), `BackgroundWorker<A, D = Db>`, `Queue::register_for`, `queue::job_for`, and `queue::enqueue_on_for` carry an explicit database pool type `D` when multiple database features are enabled in one workspace while defaulting to `Db` for single-database services. | `non_default_mysql_pool_works_with_boot_routes_tasks_and_workers` |
+| TSK-5 | `TestApp<D = Db>`, `Task<D = Db>`, `Tasks<D = Db>` (`Tasks::with_db`), `BackgroundWorker<A, D = Db>`, `Queue::register_for`, `Queue::limit_for`, `Queue::every_for`, `Queue::cron_for`, `queue::job_for`, and `queue::enqueue_on_for` carry an explicit database pool type `D` when multiple database features are enabled in one workspace while defaulting to `Db` for single-database services. | `non_default_mysql_pool_works_with_boot_routes_tasks_and_workers` |
 
 ### 4.9 Background jobs
 

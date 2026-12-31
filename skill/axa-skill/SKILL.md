@@ -770,7 +770,8 @@ path)`, without booting anything.
 When a workspace turns on more than one database feature (for example `postgres-sqlx`
 and `mysql-sqlx`) and a service pins an explicit pool `AppContext<D>`, implement
 `TestApp<D>`, `Task<D>`, `Tasks::<D>::with_db()`, and `BackgroundWorker<A, D>`, register
-workers with `Queue::register_for` / `queue::{job_for, enqueue_on_for}`, and drive tests
+workers with `Queue::register_for`, limit and schedule them with
+`Queue::{limit_for, every_for, cron_for}`, queue with `queue::{job_for, enqueue_on_for}`, and drive tests
 with `axa_test::{boot_test_for, boot_test_with_for, request_for, request_with_for}`.
 
 ## Outbound requests and webhooks

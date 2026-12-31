@@ -330,6 +330,16 @@ impl Queue {
         A: Serialize + DeserializeOwned + Send + Sync + 'static,
         W: BackgroundWorker<A>,
     {
+        self.limit_for::<A, crate::context::Db, W>(jobs);
+    }
+
+    /// As [`Queue::limit`], for a worker parameterized over an explicit
+    /// [`AppContext<D>`] database type `D`.
+    pub fn limit_for<A, D, W>(&mut self, jobs: usize)
+    where
+        A: Serialize + DeserializeOwned + Send + Sync + 'static,
+        W: BackgroundWorker<A, D>,
+    {
         self.with_engine(|engine| {
             engine.limit(W::class_name(), jobs);
         });
@@ -349,7 +359,21 @@ impl Queue {
         A: Serialize + DeserializeOwned + Send + Sync + 'static,
         W: BackgroundWorker<A>,
     {
-        let job = job::<W, A>(args)?;
+        self.every_for::<A, crate::context::Db, W>(name, interval, args)
+    }
+
+    /// As [`Queue::every`], for a worker parameterized over an explicit
+    /// [`AppContext<D>`] database type `D`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Queue::every`].
+    pub fn every_for<A, D, W>(&mut self, name: &str, interval: Duration, args: &A) -> Result<()>
+    where
+        A: Serialize + DeserializeOwned + Send + Sync + 'static,
+        W: BackgroundWorker<A, D>,
+    {
+        let job = job_for::<W, A, D>(args)?;
         let schedule = Schedule::every(name, interval, job)?;
         self.try_with_engine(|engine| engine.schedule(schedule))
     }
@@ -371,7 +395,21 @@ impl Queue {
         A: Serialize + DeserializeOwned + Send + Sync + 'static,
         W: BackgroundWorker<A>,
     {
-        let job = job::<W, A>(args)?;
+        self.cron_for::<A, crate::context::Db, W>(name, pattern, args)
+    }
+
+    /// As [`Queue::cron`], for a worker parameterized over an explicit
+    /// [`AppContext<D>`] database type `D`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Queue::cron`].
+    pub fn cron_for<A, D, W>(&mut self, name: &str, pattern: &str, args: &A) -> Result<()>
+    where
+        A: Serialize + DeserializeOwned + Send + Sync + 'static,
+        W: BackgroundWorker<A, D>,
+    {
+        let job = job_for::<W, A, D>(args)?;
         let schedule = Schedule::cron(name, pattern, job)?;
         self.try_with_engine(|engine| engine.schedule(schedule))
     }

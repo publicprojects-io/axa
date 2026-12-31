@@ -4,7 +4,8 @@
 //!
 //! [`BackgroundWorker<A, D>`](BackgroundWorker) defaults `D` to [`crate::context::Db`]
 //! and accepts any explicit [`AppContext<D>`] pool type `D`. When using `axa::queue`
-//! with an explicit `D`, register workers via `Queue::register_for` and build jobs via
+//! with an explicit `D`, register workers via `Queue::register_for`, limit and schedule
+//! them via `Queue::limit_for`, `Queue::every_for`, and `Queue::cron_for`, and build jobs via
 //! `queue::job_for` / `queue::enqueue_on_for`.
 
 use std::time::Duration;
@@ -670,6 +671,17 @@ mod explicit_mysql_pool_tests {
             queue.register_for::<usize, MyPool, _>(MysqlJob::build(&booted.app_context));
             let built = crate::queue::job_for::<MysqlJob, usize, MyPool>(&3).unwrap();
             let _ = built;
+            queue.limit_for::<usize, MyPool, MysqlJob>(1);
+            let hourly = std::time::Duration::from_hours(1);
+            queue
+                .every_for::<usize, MyPool, MysqlJob>("hourly", hourly, &3)
+                .unwrap();
+            queue
+                .cron_for::<usize, MyPool, MysqlJob>("nightly", "0 2 * * *", &3)
+                .unwrap();
+            let shown = format!("{:?}", queue.engine());
+            assert!(shown.contains("limits: 1"), "{shown}");
+            assert!(shown.contains("schedules: 2"), "{shown}");
         }
     }
 }
