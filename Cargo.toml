@@ -86,6 +86,11 @@ name = "cli_exit"
 path = "tests/cli_exit.rs"
 harness = false
 
+# SRV-26: the connection gauge is the process's.
+[[test]]
+name = "connection_stats"
+path = "tests/connection_stats.rs"
+
 [[test]]
 name = "constraint_logging"
 path = "tests/constraint_logging.rs"

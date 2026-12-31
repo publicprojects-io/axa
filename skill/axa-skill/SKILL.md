@@ -803,6 +803,9 @@ with `axa_test::{boot_test_for, boot_test_with_for, request_for, request_with_fo
   `http` to a remote collector unless `OTLP_ALLOW_INSECURE` is set. A log event inside
   a span travels with that span, so treat the collector as you treat the logs.
 - Use `axa_tracing::Redacted` for a field that must not reach a log.
+- `open` counts upgraded connections, such as WebSockets, while their sockets are
+  open. Shutdown waits for them too, up to `SHUTDOWN_TIMEOUT_SECONDS`, so a
+  long-lived socket waits on `server::Shutdown` and ends itself.
 - Read `axa::server::connection_stats()` or register live pull-based Prometheus
   collectors with `axa::server::register_prometheus_metrics(&registry)` and
   `axa::db::register_prometheus_metrics(&registry, ctx.db.clone())` (no pool wrapper or

@@ -54,7 +54,8 @@ pub const MAX_CONNECTIONS: usize = 10_000;
 /// Process-wide HTTP connection gauges for saturation observability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConnectionStats {
-    /// Connections currently open inside this process's [`serve`] / [`serve_until`] loops.
+    /// Connections currently open on this process's [`serve`] / [`serve_until`] loops,
+    /// upgraded ones, such as `WebSockets`, included.
     pub open: usize,
     /// Cumulative number of times the accept loop hit its `max_connections` limit and
     /// had to wait for an existing connection to close before accepting the next one.
@@ -95,7 +96,7 @@ pub fn register_prometheus_metrics(
     .map_err(crate::Error::wrap)
 }
 
-/// RAII counter for one active connection task.
+/// RAII counter for one open connection.
 struct ConnectionGuard;
 
 impl ConnectionGuard {
@@ -418,7 +419,7 @@ async fn overdue(mut phase: watch::Receiver<Phase>) {
 }
 
 /// A connection that tells its [`Tracker`] when bytes move. It holds the connection's
-/// slot, and what shutdown waits for, because an upgrade outlives the task that serves
+/// slot, its place in the count, and what shutdown waits for, because an upgrade outlives the task that serves
 /// the connection, and only the stream lasts as long as the socket.
 struct Tracked {
     stream: TcpStream,
@@ -426,6 +427,7 @@ struct Tracked {
     _slot: OwnedSemaphorePermit,
     /// The server waits for every one of these to be dropped before it returns.
     _serving: watch::Receiver<bool>,
+    _open: ConnectionGuard,
 }
 
 impl AsyncRead for Tracked {
@@ -660,7 +662,7 @@ fn spawn_connection(
     let router = TowerToHyperService::new(router.clone());
     let proxied = proxy_from.iter().any(|net| net.contains(address.ip()));
     tokio::spawn(async move {
-        let _connection = ConnectionGuard::enter();
+        let open = ConnectionGuard::enter();
         if proxied {
             let read = crate::proxy_protocol::read_header(&mut stream, address);
             let read = async {
@@ -706,6 +708,7 @@ fn spawn_connection(
             tracker,
             _slot: slot,
             _serving: stopping.clone(),
+            _open: open,
         });
         let connection = builder.serve_connection(stream, service).with_upgrades();
         let mut connection = pin!(connection);
@@ -2595,6 +2598,7 @@ mod tests {
             tracker: tracker.clone(),
             _slot: sem.acquire_owned().await.unwrap(),
             _serving: watch::channel(false).1,
+            _open: ConnectionGuard::enter(),
         };
         assert!(wrapped.is_write_vectored());
         wrapped.shutdown().await.unwrap();
