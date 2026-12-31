@@ -676,10 +676,11 @@ and `spawn_key_refresh(verifier, source, shutdown_rx)`.
 With `audit-log` (`axa::audit_log`), append per-scope SHA-256 hash-chained (and
 optionally HKDF/HMAC-SHA256-keyed) audit rows inside the caller's Postgres transaction:
 
-- Run `audit_log.setup(&pool).await?` at boot or in migrations. It acquires a
-  transaction-local advisory lock and installs an append-only `BEFORE UPDATE OR DELETE`
-  trigger (`CREATE OR REPLACE TRIGGER`, `SET search_path = pg_catalog`) with zero
-  unguarded window during rolling deploys.
+- Run `audit_log.setup(&pool).await?` as the table's owner, at boot or in migrations. It
+  acquires a transaction-local advisory lock and installs append-only `BEFORE UPDATE OR
+  DELETE` and `BEFORE TRUNCATE` triggers, on even under
+  `session_replication_role = replica` (`CREATE OR REPLACE TRIGGER`,
+  `SET search_path = pg_catalog`), with zero unguarded window during rolling deploys.
 - Load optional active and retired MAC keys from `{PREFIX}_AUDIT_MAC_KEY` / `_FILE`,
   `_AUDIT_MAC_KEY_ID`, and `_AUDIT_MAC_RETIRED_KEYS` / `_FILE` with
   `MacKeyRing::from_env("APP", "orders-service")?`, and attach with

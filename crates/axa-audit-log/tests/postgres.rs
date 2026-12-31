@@ -525,3 +525,52 @@ async fn a_keyed_log_does_not_verify_a_row_without_a_checkable_mac() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn the_audit_table_refuses_every_change() {
+    let uri = std::env::var("AXA_TEST_DB_URL").expect("AXA_TEST_DB_URL");
+    let pool = connect(&PoolConfig::new(uri)).await.unwrap();
+    let table = "axa_test_audit_guard";
+    let (log, _) = keyed_log_of_three(&pool, table).await;
+    // A table set up by an earlier version has its trigger on, but not always.
+    sqlx::query(AssertSqlSafe(format!(
+        "ALTER TABLE {table} ENABLE TRIGGER USER"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    log.setup(&pool).await.unwrap();
+
+    let mut conn = pool.acquire().await.unwrap();
+    for role in ["origin", "replica"] {
+        sqlx::query(AssertSqlSafe(format!(
+            "SET session_replication_role = {role}"
+        )))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        for sql in [
+            format!("UPDATE {table} SET actor = 'mallory' WHERE seq = 1"),
+            format!("DELETE FROM {table} WHERE seq = 3"),
+            format!("TRUNCATE {table}"),
+        ] {
+            let refused = sqlx::query(AssertSqlSafe(sql.clone()))
+                .execute(&mut *conn)
+                .await;
+            let error = refused.expect_err(&format!("{role}: {sql}"));
+            assert!(error.to_string().contains("append-only"), "{error}");
+        }
+    }
+    sqlx::query("RESET session_replication_role")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let report = log.verify_scope(&mut conn, "acme", None).await.unwrap();
+    assert!(report.verified && report.entries_checked == 3, "{report:?}");
+
+    sqlx::query(AssertSqlSafe(format!("DROP TABLE {table} CASCADE")))
+        .execute(&pool)
+        .await
+        .unwrap();
+}

@@ -1,8 +1,8 @@
 //! Tamper-evident hash-chained and optionally MAC-keyed append-only Postgres audit log.
 //!
 //! Every entry commits in the caller's own transaction (P-9), per-scope writers
-//! serialize with a transaction-local advisory lock, database triggers refuse `UPDATE`
-//! and `DELETE` (P-7), and each row chains its SHA-256 digest (and optional keyed
+//! serialize with a transaction-local advisory lock, database triggers refuse `UPDATE`,
+//! `DELETE`, and `TRUNCATE` (P-7), and each row chains its SHA-256 digest (and optional keyed
 //! HKDF-SHA256 / HMAC-SHA256 tag) to the previous entry's hash.
 //!
 //! With a key ring, a report is `verified` only if every row carries a MAC that the
@@ -682,14 +682,18 @@ impl AuditLog {
         }
     }
 
-    fn trigger_name(&self) -> Result<String, AuditError> {
-        let raw = format!("{}_no_mutate", self.table);
+    fn trigger_name(&self, suffix: &str) -> Result<String, AuditError> {
+        let raw = format!("{}_{suffix}", self.table);
         quote_identifier(&raw)
             .ok_or_else(|| AuditError::Invalid(format!("invalid trigger name: {raw}")))
     }
 
-    /// Create the audit table and its append-only `BEFORE UPDATE OR DELETE` trigger
-    /// atomically inside one advisory-locked transaction (idempotent).
+    /// Create the audit table and its append-only `BEFORE UPDATE OR DELETE` and
+    /// `BEFORE TRUNCATE` triggers atomically inside one advisory-locked transaction
+    /// (idempotent).
+    ///
+    /// Both triggers are `ENABLE ALWAYS`, so they refuse under
+    /// `session_replication_role = replica` too. Call this as the table's owner.
     ///
     /// Serializing DDL under a transaction-local advisory lock and installing the guard
     /// with `CREATE OR REPLACE TRIGGER` and `SET search_path = pg_catalog` eliminates
@@ -702,7 +706,8 @@ impl AuditLog {
     pub async fn setup(&self, pool: &PgPool) -> Result<(), AuditError> {
         let table = self.qualified_table()?;
         let guard_fn = self.guard_fn_name()?;
-        let trigger = self.trigger_name()?;
+        let trigger = self.trigger_name("no_mutate")?;
+        let truncate_trigger = self.trigger_name("no_truncate")?;
 
         let mut tx = pool.begin().await?;
         let ddl_lock = format!("ddl:{table}");
@@ -751,6 +756,24 @@ impl AuditLog {
              FOR EACH ROW EXECUTE FUNCTION {guard_fn}()"
         );
         sqlx::query(AssertSqlSafe(create_trigger))
+            .execute(&mut *tx)
+            .await?;
+
+        let create_truncate_trigger = format!(
+            "CREATE OR REPLACE TRIGGER {truncate_trigger}
+             BEFORE TRUNCATE ON {table}
+             FOR EACH STATEMENT EXECUTE FUNCTION {guard_fn}()"
+        );
+        sqlx::query(AssertSqlSafe(create_truncate_trigger))
+            .execute(&mut *tx)
+            .await?;
+
+        let enable_always = format!(
+            "ALTER TABLE {table}
+             ENABLE ALWAYS TRIGGER {trigger},
+             ENABLE ALWAYS TRIGGER {truncate_trigger}"
+        );
+        sqlx::query(AssertSqlSafe(enable_always))
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -1308,7 +1331,12 @@ mod tests {
             scoped.guard_fn_name().unwrap(),
             "\"compliance\".\"audit_events_append_only\""
         );
-        assert_eq!(scoped.trigger_name().unwrap(), "\"audit_events_no_mutate\"");
+        assert_eq!(
+            scoped.trigger_name("no_mutate").unwrap(),
+            "\"audit_events_no_mutate\""
+        );
+        let longest = AuditLog::new().in_table("a".repeat(50)).unwrap();
+        assert!(longest.trigger_name("no_truncate").unwrap().len() <= 65);
         assert!(AuditLog::new().in_table("bad; DROP TABLE x").is_err());
         assert!(AuditLog::new().in_table("a".repeat(50)).is_ok());
         assert!(AuditLog::new().in_table("a".repeat(51)).is_err());
