@@ -5,22 +5,44 @@ change carries the spec edit, the code edit, and the test. **Effort** is S, M, o
 dependency** names a crate to raise first (P-6). **Sources** are the studies in
 [`spec/compare/`](spec/compare/index.md) that point to it.
 
-## Architecture, integration, usability, and scalability roadmap, 30 December 2026
+## Architecture, integration, usability, and scalability roadmap, 30–31 December 2026
 
 Full-workspace assessment of all 42 crates after 0.33.0 against P-1 to P-10, recorded in
-[`spec/architecture-review/index.md`](spec/architecture-review/index.md). Two waves of
-semver-compatible improvements shipped on `main` (non-blocking pre-decoded OIDC JWKS
-cache `OIDC-4` + `Cache-Control` proactive refresh `OIDC-5`; atomic advisory-locked
-`AuditLog::setup` + constant-memory keyset streaming + `O(delta)` `verify_since` +
-`Outbox` witness integration `ADL-3`–`ADL-5`; statement-mode pooler detection
-`verify_transaction_locals` across all four Postgres adapters `SQX-17`/`SOR-9`/`DSL-11`/`TOA-9`;
-fail-closed zero-key PASETO key-set loading `PST-21`; `authentication_verifier` and
-`jsonwebtoken` re-exports; cross-crate PASETO/OIDC/Keycloak parity `KCK-25`; unified
-`service check` extension reporting `CLI-21`; live HTTP connection saturation gauges
-`SRV-26`; explicit-pool `<D = Db>` closing `T-115`; first-class `axa::Error` subcrate
-conversions `ERR-24`; upgraded `examples/multi-tenant`; and spec-ID uniqueness,
-`proptest`, fuzz targets, and benchmarks). Remaining and newly advised improvements are
-tracked below, classified by P-2 status and new dependencies (none required unless noted).
+[`spec/architecture-review/index.md`](spec/architecture-review/index.md). Three waves of
+semver-compatible improvements shipped on `main` (`201b49b`, `b8b0c94`, `4a9a7b5`,
+`ef4150f`): non-blocking pre-decoded OIDC JWKS cache `OIDC-4` + `Cache-Control` proactive
+refresh `OIDC-5`; atomic advisory-locked `AuditLog::setup` + constant-memory keyset
+streaming + `O(delta)` `verify_since` + `Outbox` witness integration `ADL-3`–`ADL-5`;
+statement-mode pooler detection `verify_transaction_locals` across all four Postgres
+adapters `SQX-17`/`SOR-9`/`DSL-11`/`TOA-9`; fail-closed zero-key PASETO key-set loading
+`PST-21`; `authentication_verifier` and `jsonwebtoken` re-exports; cross-crate
+PASETO/OIDC/Keycloak parity `KCK-25`; unified `service check` extension reporting
+`CLI-21` across all seven auth and I/O subcrates; live HTTP connection and DB pool
+Prometheus collectors `SRV-26`/`PRM-4`; Postgres four-adapter parity `DB-12`;
+feature-hygiene and redaction contract checks; tracked stable-Rust `fuzz/seeds/` replay;
+explicit-pool `<D = Db>` closing `T-115`; first-class `axa::Error` subcrate conversions
+`ERR-24`; upgraded `examples/multi-tenant`; and spec-ID uniqueness, `proptest`, fuzz
+targets, and benchmarks.
+
+**Open work index across this file:**
+- **Immediate / release & quality:** `T-241` (0.34.0 release of 17 changed crates),
+  `T-242` (mutation sweep on Wave 2/3 code + 5-service coverage refresh; extends `T-159`/`T-163`),
+  `T-243` (Dependabot PR #92 `library/mysql` 26.10), `T-244` (`begin_with_role` +
+  `assert_hidden` in `examples/multi-tenant`), `T-245` (`0.34.0` docs & upgrade guide).
+- **Architecture & refactoring:** `T-218` (part 2: retire `ring` in `axa-keycloak-auth`),
+  `T-219` (zero-SQL `axa-job-queue-core`), `T-227` / `T-155` (`Queue::limit` `ARI-15` decision).
+- **Observability, security, & usability:** `T-236` (queue Prometheus collector),
+  `T-237` (outbox lag collector), `T-238` (idempotency counters & `spawn_sweep`),
+  `T-239` (SSRF refusal counters), `T-240` (opt-in startup summary log).
+- **Gated on P-2 / external consumers or upstream:** `T-220` (fair multi-tenant claiming),
+  `T-221` / `T-153` (bounded queue admission), `T-228` (Keycloak `organization` claim),
+  `T-232` (audit partition handoff), `T-135` (offline Swagger UI assets), `T-138`–`T-140`
+  (assurance templates, publicprojects.io entry, external guide review), `T-158` (`SEC-10`
+  upstream `authentication-verifier`), `T-169` (native `linux/amd64` container check),
+  `T-170` (upstream dep alignments), `T-99` (annual PQC/crypto review).
+
+Remaining and completed post-0.33.0 tasks are tracked below, classified by P-2 status
+and new dependencies (none required unless noted).
 
 | Id | Status | Priority | Effort | Work and acceptance criteria |
 |---|---|---|---|---|
@@ -47,6 +69,11 @@ tracked below, classified by P-2 status and new dependencies (none required unle
 | T-238 | Open, observability | Low | S | **Idempotency-key Prometheus counters and background sweep helper (`IDM-1`, `PRM-4`).** Expose lightweight atomic hit / replay / conflict / store-unavailable counters from `axa-idempotency-key` plus a shutdown-aware `spawn_sweep` helper mirroring `spawn_key_refresh`. |
 | T-239 | Open, security | Low | S | **Outbound SSRF & redirect refusal counters in `axa-http-client` (`CLI-1`, `PRM-4`).** Expose lock-free counters of refused private-IP / metadata / redirect attempts so security teams can alert on SSRF probing without logging target URLs. |
 | T-240 | Open, usability | Low | S | **Opt-in structured startup summary log line.** Add `axa::boot::log_startup_summary(&config, &environment)` emitting one machine-readable `tracing::info!` event with environment, listen/internal bindings, selected DB adapter, and enabled probe routes (zero secrets). |
+| T-241 | Open, release | High | M | **Release `0.34.0` across the 17 changed workspace crates.** Prepare and publish `axa` `0.34.0` plus the 16 modified subcrates (`axa-audit-log`, `axa-environment`, `axa-idempotency-key`, `axa-mail`, `axa-oidc-auth`, `axa-opentelemetry`, `axa-paseto-auth`, `axa-postgres-{diesel,seaorm,sqlx,toasty}`, `axa-prometheus-metrics`, `axa-redis-cache`, `axa-storage-with-apache-arrow-and-aws`, `axa-test`, `axa-web-session`) following `skill/axa-maintainer-skill/references/release-checklist.md`: bump versions, sync `llms.txt`/`llms.json`/`README.md`/`ROADMAP.md`/`SECURITY.md`/`templates/service-template`, tag `v0.34.0`, publish via trusted publishing, and verify `docs.rs` + registry-only `cargo check --locked`. |
+| T-242 | Open, quality | Medium | M | **Mutation sweep and five-service coverage refresh on Wave 2/3 code (`T-159`, `T-163`).** Run targeted `cargo mutants` over the new Wave 2/3 additions (`verify_transaction_locals` across all four Postgres adapters, `OidcVerifier::spawn_refresh` and `parse_cache_control_max_age`, `ConnectionMetrics`/`PoolMetrics` in `axa-prometheus-metrics`, `ConnectionStats` in `src/server.rs`, `cli::check_report_with_extra`, and `redacted_settings` across the seven auth/I/O crates), close any actionable missed mutants with tests, and refresh [`docs/coverage/llvm-cov.json`](docs/coverage/llvm-cov.json) and [`docs/coverage/run.txt`](docs/coverage/run.txt) with all five local services running toward the 99% workspace goal. |
+| T-243 | Open, maintenance | Medium | S | **Verify and merge Dependabot PR #92 (`library/mysql` `26.7` -> `26.10`).** Confirm `bin/check-containers` passes with the updated digest pin in `podman-compose.yml` and run the live MySQL adapter (`axa-mysql-{sqlx,seaorm,diesel,toasty}`) and `axa-mysql-job-queue` suites against MySQL `26.10` before merging. |
+| T-244 | Open, usability | Low | S | **Show `begin_with_role` / `require_row_security_for_role` and `axa_test::isolation::assert_hidden` in `examples/multi-tenant` (`T-224` follow-up).** Add a documented test/example path in `examples/multi-tenant` covering the privileged-pool + `SET LOCAL ROLE` (`begin_with_role` + `require_row_security_for_role`) topology alongside direct non-superuser login, plus `axa_test::isolation::assert_hidden`. |
+| T-245 | Open, docs | Low | S | **Update feature docs and write `help/upgrading-to-0.34/index.md`.** Document statement-mode pooler detection (`verify_transaction_locals`), `OidcVerifier::spawn_refresh`, `cli::check_with_extra` + subcrate `redacted_settings`, `server::connection_stats` / Prometheus `ConnectionMetrics` & `PoolMetrics`, and `axa-web-session` `0.4.3` in `docs/features/index.md`, `docs/configuration/index.md`, and the `0.34` upgrade guide. |
 
 ## ESM & PPM Extraction, 30 December 2026
 
