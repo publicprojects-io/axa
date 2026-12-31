@@ -40,6 +40,7 @@ use std::time::Duration;
 use axum::{
     Router,
     body::Body,
+    extract::OriginalUri,
     http::{HeaderValue, Request, StatusCode, Uri, header::LOCATION},
     response::{IntoResponse, Response},
     routing::{MethodRouter, any},
@@ -317,7 +318,10 @@ impl<D: Clone + Send + Sync + 'static> AppRoutes<D> {
             router = router.route(&path, handler);
         }
         router
-            .fallback(move |uri: Uri| slash_redirect(mounted.clone(), uri))
+            // Under `Router::nest`, `uri` has the prefix taken off and `original` keeps it.
+            .fallback(move |OriginalUri(original): OriginalUri, uri: Uri| {
+                slash_redirect(mounted.clone(), original, uri)
+            })
             .with_state(ctx)
     }
 
@@ -372,16 +376,17 @@ impl<D: Clone + Send + Sync + 'static> AppRoutes<D> {
     }
 }
 
-/// The `308` to `uri` without its trailing slashes when `mounted` matches that
-/// form, and otherwise the `404` for a path that matches nothing.
-async fn slash_redirect(mounted: Router, uri: Uri) -> Response {
+/// The `308` to `original` without its trailing slashes when `mounted` matches that
+/// form of `uri`, and otherwise the `404` for a path that matches nothing.
+async fn slash_redirect(mounted: Router, original: Uri, uri: Uri) -> Response {
     let path = uri.path();
     let trimmed = path.trim_end_matches('/');
+    let target = original.path().trim_end_matches('/');
     // `//host` or `/\host` would send a browser to another site.
     if trimmed.len() == path.len()
         || trimmed.is_empty()
-        || trimmed.starts_with("//")
-        || trimmed.starts_with("/\\")
+        || target.starts_with("//")
+        || target.starts_with("/\\")
     {
         return Error::NotFound.into_response();
     }
@@ -397,9 +402,9 @@ async fn slash_redirect(mounted: Router, uri: Uri) -> Response {
     if !matched {
         return Error::NotFound.into_response();
     }
-    let location = match uri.query() {
-        Some(query) => format!("{trimmed}?{query}"),
-        None => trimmed.to_string(),
+    let location = match original.query() {
+        Some(query) => format!("{target}?{query}"),
+        None => target.to_string(),
     };
     match HeaderValue::try_from(location) {
         Ok(location) => (StatusCode::PERMANENT_REDIRECT, [(LOCATION, location)]).into_response(),
@@ -503,6 +508,27 @@ mod tests {
         assert_eq!(
             answer(health, "GET", "/_health/live/").await,
             redirect("/_health/live")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_trailing_slash_redirect_under_a_nest_keeps_the_prefix() {
+        let mounted = table().into_router(context());
+        let router = axum::Router::new().nest("/v1", mounted.clone());
+        let redirect = |path: &str| (StatusCode::PERMANENT_REDIRECT, Some(path.to_string()));
+        assert_eq!(
+            answer(router.clone(), "GET", "/v1/api/things/?a=1").await,
+            redirect("/v1/api/things?a=1")
+        );
+        assert_eq!(
+            answer(router, "POST", "/v1/api/things/7//").await,
+            redirect("/v1/api/things/7")
+        );
+        // A segment of the prefix that the caller writes is kept as written.
+        let tenants = axum::Router::new().nest("/t/{tenant}", mounted);
+        assert_eq!(
+            answer(tenants, "GET", "/t/acme/api/things/").await,
+            redirect("/t/acme/api/things")
         );
     }
 
