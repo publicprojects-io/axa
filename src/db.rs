@@ -290,6 +290,109 @@ use axa_mysql_toasty::toasty as toasty_models;
 #[cfg(axa_db = "postgres_toasty")]
 use axa_postgres_toasty::toasty as toasty_models;
 
+/// Live snapshot of the database pool's total, idle, and maximum connections, for
+/// Prometheus or operational diagnostics without wrapping the pool handle.
+#[cfg(all(
+    feature = "prometheus",
+    any(
+        axa_db = "postgres_sqlx",
+        axa_db = "mysql_sqlx",
+        axa_db = "sqlite_sqlx",
+        axa_db = "postgres_seaorm",
+        axa_db = "mysql_seaorm",
+        axa_db = "sqlite_seaorm",
+        axa_db = "postgres_diesel",
+        axa_db = "mysql_diesel",
+        axa_db = "sqlite_diesel"
+    )
+))]
+#[must_use]
+pub fn pool_snapshot(pool: &crate::context::Db) -> axa_prometheus_metrics::PoolSnapshot {
+    #[cfg(any(
+        axa_db = "postgres_sqlx",
+        axa_db = "mysql_sqlx",
+        axa_db = "sqlite_sqlx"
+    ))]
+    {
+        axa_prometheus_metrics::PoolSnapshot {
+            size: usize::try_from(pool.size()).unwrap_or(usize::MAX), // ARI-12
+            idle: pool.num_idle(),
+            max: Some(usize::try_from(pool.options().get_max_connections()).unwrap_or(usize::MAX)), // ARI-12
+        }
+    }
+    #[cfg(axa_db = "postgres_seaorm")]
+    {
+        let inner = pool.get_postgres_connection_pool();
+        axa_prometheus_metrics::PoolSnapshot {
+            size: usize::try_from(inner.size()).unwrap_or(usize::MAX), // ARI-12
+            idle: inner.num_idle(),
+            max: Some(usize::try_from(inner.options().get_max_connections()).unwrap_or(usize::MAX)), // ARI-12
+        }
+    }
+    #[cfg(axa_db = "mysql_seaorm")]
+    {
+        let inner = pool.get_mysql_connection_pool();
+        axa_prometheus_metrics::PoolSnapshot {
+            size: usize::try_from(inner.size()).unwrap_or(usize::MAX), // ARI-12
+            idle: inner.num_idle(),
+            max: Some(usize::try_from(inner.options().get_max_connections()).unwrap_or(usize::MAX)), // ARI-12
+        }
+    }
+    #[cfg(axa_db = "sqlite_seaorm")]
+    {
+        let inner = pool.get_sqlite_connection_pool();
+        axa_prometheus_metrics::PoolSnapshot {
+            size: usize::try_from(inner.size()).unwrap_or(usize::MAX), // ARI-12
+            idle: inner.num_idle(),
+            max: Some(usize::try_from(inner.options().get_max_connections()).unwrap_or(usize::MAX)), // ARI-12
+        }
+    }
+    #[cfg(any(
+        axa_db = "postgres_diesel",
+        axa_db = "mysql_diesel",
+        axa_db = "sqlite_diesel"
+    ))]
+    {
+        let status = pool.status();
+        axa_prometheus_metrics::PoolSnapshot {
+            size: status.size,
+            idle: status.available,
+            max: Some(status.max_size),
+        }
+    }
+}
+
+/// Register live database pool saturation gauges (`axa_db_pool_connections` and
+/// `axa_db_pool_max_connections`) on `registry`, sampled on every scrape without
+/// wrapping `pool`.
+///
+/// # Errors
+///
+/// Fails when `registry` already holds a metric of one of those names.
+#[cfg(all(
+    feature = "prometheus",
+    any(
+        axa_db = "postgres_sqlx",
+        axa_db = "mysql_sqlx",
+        axa_db = "sqlite_sqlx",
+        axa_db = "postgres_seaorm",
+        axa_db = "mysql_seaorm",
+        axa_db = "sqlite_seaorm",
+        axa_db = "postgres_diesel",
+        axa_db = "mysql_diesel",
+        axa_db = "sqlite_diesel"
+    )
+))]
+pub fn register_prometheus_metrics(
+    registry: &axa_prometheus_metrics::Registry,
+    pool: crate::context::Db,
+) -> Result<axa_prometheus_metrics::PoolMetrics> {
+    axa_prometheus_metrics::PoolMetrics::register(registry, env!("AXA_SELECTED_DB"), move || {
+        pool_snapshot(&pool)
+    })
+    .map_err(crate::Error::wrap)
+}
+
 /// Verify that Postgres transaction-local settings (`set_config(..., true)`) persist
 /// across statements in a transaction and clear once it ends, catching statement-mode
 /// connection poolers (`PgBouncer` / `Odyssey` with `pool_mode = statement`).

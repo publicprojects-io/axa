@@ -281,6 +281,20 @@ impl fmt::Debug for Storage {
 }
 
 impl Storage {
+    /// Storage backend kind (`"s3"`, `"file"`, or `"memory"`), with no credentials.
+    #[must_use]
+    pub const fn backend_kind(&self) -> &'static str {
+        self.kind
+    }
+
+    /// Safe-to-print `(KEY, VALUE)` summary of this storage backend for `service check`.
+    ///
+    /// Reports only the backend kind and never reveals bucket credentials or keys.
+    #[must_use]
+    pub fn redacted_settings(&self, prefix: &str) -> Vec<(String, String)> {
+        vec![(format!("{prefix}_STORAGE_BACKEND"), self.kind.to_string())]
+    }
+
     /// The store a URL names: see [Stores](crate#stores). With `production` set, the
     /// memory store, and S3 over plain `http` or with its certificate unchecked, are
     /// refused.
@@ -714,6 +728,9 @@ mod tests {
         // `org%25257E1` and sign a different object key than `put`/`get_limited`.
         assert!(!url.contains("%25257E"), "prefix was double-encoded: {url}");
         assert!(url.contains("/org%257E1/doc.txt"), "{url}");
+
+        let summary = storage.redacted_settings("APP");
+        assert_eq!(summary, vec![("APP_STORAGE_BACKEND".into(), "s3".into())]);
     }
 }
 

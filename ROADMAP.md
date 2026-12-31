@@ -17,9 +17,12 @@ This document outlines the planned development path for axa. See
   advisory-locked `AuditLog::setup`, and same-transaction `AuditLog` + `Outbox` witness
   checkpoint verification (`ADL-3`–`ADL-5`, `T-223`)
 - Unified `service check` extension reporting (`cli::check_with_extra`,
-  `redacted_settings` on `OidcSettings`, `KeySetSource`, and `MacKeyRing`, `CLI-21`,
-  `T-225`) and live HTTP connection saturation gauges (`server::connection_stats`,
-  `SRV-26`)
+  `redacted_settings` across all seven auth and I/O subcrates, `CLI-21`, `T-225`,
+  `T-231`, `T-235`), live HTTP connection and DB pool saturation Prometheus collectors
+  (`server::connection_stats`, `server::register_prometheus_metrics`,
+  `db::pool_snapshot`, `db::register_prometheus_metrics`, `SRV-26`, `PRM-4`, `T-233`),
+  Postgres four-adapter parity suite (`DB-12`, `T-230`), feature-hygiene guard
+  (`T-229`), and deterministic fuzz-corpus replay on stable Rust (`T-234`)
 - Full explicit-pool `<D = Db>` support (`T-115`), first-class `axa::Error` subcrate
   conversions (`ERR-24`), `authentication_verifier` / `jsonwebtoken` re-exports,
   cross-crate PASETO/OIDC/Keycloak auth parity suite (`KCK-25`), upgraded

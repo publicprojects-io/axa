@@ -915,3 +915,59 @@ fn container_policy_holds_and_catches_planted_faults() {
         );
     }
 }
+
+#[test]
+fn feature_hygiene_and_redaction_contracts_hold() {
+    let root = repo_root();
+    let cargo_toml = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    let mut in_features = false;
+    let mut features: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    for line in cargo_toml.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_features = trimmed == "[features]";
+            continue;
+        }
+        if !in_features || trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((name, rhs)) = trimmed.split_once('=') {
+            features.insert(name.trim().to_string(), rhs.trim().to_string());
+        }
+    }
+    // Default features stay empty (P-1 / minimal compile-time critical path).
+    assert_eq!(features.get("default").map(String::as_str), Some("[]"));
+    // Non-network features never pull reqwest/key-fetch transitively.
+    for (feat, forbidden) in [
+        ("paseto", "key-fetch"),
+        ("audit-log", "reqwest"),
+        ("postgres-sqlx", "reqwest"),
+        ("queue", "reqwest"),
+        ("outbox", "reqwest"),
+    ] {
+        let rhs = features
+            .get(feat)
+            .unwrap_or_else(|| panic!("missing feature {feat}"));
+        assert!(
+            !rhs.contains(forbidden),
+            "feature `{feat}` must not pull `{forbidden}`: {rhs}"
+        );
+    }
+    // Every secret-bearing I/O & auth subcrate exposes `redacted_settings` for `cli::check_with_extra`.
+    for rel in [
+        "crates/axa-oidc-auth/src/lib.rs",
+        "crates/axa-paseto-auth/src/key_fetch.rs",
+        "crates/axa-audit-log/src/lib.rs",
+        "crates/axa-mail/src/lib.rs",
+        "crates/axa-opentelemetry/src/lib.rs",
+        "crates/axa-redis-cache/src/lib.rs",
+        "crates/axa-storage-with-apache-arrow-and-aws/src/lib.rs",
+    ] {
+        let src = std::fs::read_to_string(root.join(rel)).unwrap();
+        assert!(
+            src.contains("pub fn redacted_settings"),
+            "{rel} must expose `pub fn redacted_settings` (T-231/T-235)"
+        );
+    }
+}

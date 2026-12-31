@@ -50,8 +50,15 @@ pub use prometheus::{
     Counter, CounterVec, Gauge, GaugeVec, Histogram, HistogramOpts, HistogramVec, IntCounter,
     IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
 };
-use prometheus::{Encoder, TextEncoder};
-use std::time::Instant;
+use prometheus::{
+    Encoder, TextEncoder,
+    core::{Collector, Desc},
+    proto::MetricFamily,
+};
+use std::{
+    sync::{Arc, Mutex, PoisonError},
+    time::Instant,
+};
 
 /// The route label for a request that matched no route, so that a scanner's paths
 /// share one label rather than making one each.
@@ -185,6 +192,212 @@ pub fn response(body: String) -> Response {
 #[must_use]
 pub fn scrape(registry: &Registry) -> Response {
     response(render(registry))
+}
+
+/// Snapshot of live HTTP connections and saturation waits, sampled on each Prometheus
+/// scrape by [`ConnectionMetrics`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectionSnapshot {
+    /// Connections currently open.
+    pub open: usize,
+    /// Cumulative number of times the accept loop waited at `max_connections`.
+    pub limit_waits: u64,
+}
+
+/// Pull-based Prometheus collector for HTTP connection saturation, read live at each
+/// scrape without background polling tasks.
+///
+/// | Metric | Type | What it is |
+/// |---|---|---|
+/// | `axa_http_connections_open` | gauge | Open HTTP connections |
+/// | `axa_http_connection_limit_waits_total` | counter | Times the accept loop waited at `max_connections` |
+#[derive(Clone)]
+pub struct ConnectionMetrics {
+    inner: Arc<ConnectionMetricsInner>,
+}
+
+struct ConnectionMetricsInner {
+    snapshot: Box<dyn Fn() -> ConnectionSnapshot + Send + Sync>,
+    reported_waits: Mutex<u64>,
+    open: IntGauge,
+    limit_waits: IntCounter,
+}
+
+impl std::fmt::Debug for ConnectionMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionMetrics").finish_non_exhaustive()
+    }
+}
+
+impl ConnectionMetrics {
+    /// Register HTTP connection saturation metrics in `registry`, sampling `snapshot` on
+    /// every scrape.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `registry` already holds a metric of one of these names.
+    pub fn register(
+        registry: &Registry,
+        snapshot: impl Fn() -> ConnectionSnapshot + Send + Sync + 'static,
+    ) -> prometheus::Result<Self> {
+        let open = IntGauge::with_opts(Opts::new(
+            "axa_http_connections_open",
+            "HTTP connections currently open in this process.",
+        ))?;
+        let limit_waits = IntCounter::with_opts(Opts::new(
+            "axa_http_connection_limit_waits_total",
+            "Cumulative times the accept loop waited at max_connections.",
+        ))?;
+        let collector = Self {
+            inner: Arc::new(ConnectionMetricsInner {
+                snapshot: Box::new(snapshot),
+                reported_waits: Mutex::new(0),
+                open,
+                limit_waits,
+            }),
+        };
+        registry.register(Box::new(collector.clone()))?;
+        Ok(collector)
+    }
+}
+
+impl Collector for ConnectionMetrics {
+    fn desc(&self) -> Vec<&Desc> {
+        let mut descs = self.inner.open.desc();
+        descs.extend(self.inner.limit_waits.desc());
+        descs
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        let snap = (self.inner.snapshot)();
+        self.inner
+            .open
+            .set(i64::try_from(snap.open).unwrap_or(i64::MAX));
+        let mut reported = self
+            .inner
+            .reported_waits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(delta) = snap.limit_waits.checked_sub(*reported)
+            && delta > 0
+        {
+            self.inner.limit_waits.inc_by(delta);
+            *reported = snap.limit_waits;
+        }
+        drop(reported);
+        let mut families = self.inner.open.collect();
+        families.extend(self.inner.limit_waits.collect());
+        families
+    }
+}
+
+/// Snapshot of a database connection pool, sampled on each Prometheus scrape by
+/// [`PoolMetrics`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolSnapshot {
+    /// Total connections currently held by the pool (active + idle).
+    pub size: usize,
+    /// Idle connections ready to be acquired without opening a new connection.
+    pub idle: usize,
+    /// Configured upper bound on pool size, if known.
+    pub max: Option<usize>,
+}
+
+/// Pull-based Prometheus collector for database pool saturation, read live at each
+/// scrape without wrapping the underlying pool handle.
+///
+/// | Metric | Type | What it is |
+/// |---|---|---|
+/// | `axa_db_pool_connections{pool,state="active"\|"idle"}` | gauge | Active and idle connections in the pool |
+/// | `axa_db_pool_max_connections{pool}` | gauge | Configured maximum pool size, when known |
+#[derive(Clone)]
+pub struct PoolMetrics {
+    inner: Arc<PoolMetricsInner>,
+}
+
+struct PoolMetricsInner {
+    pool_name: String,
+    snapshot: Box<dyn Fn() -> PoolSnapshot + Send + Sync>,
+    connections: IntGaugeVec,
+    max_connections: IntGaugeVec,
+}
+
+impl std::fmt::Debug for PoolMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PoolMetrics")
+            .field("pool_name", &self.inner.pool_name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PoolMetrics {
+    /// Register database pool saturation gauges for `pool_name` in `registry`, sampling
+    /// `snapshot` on every scrape.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `registry` already holds a metric of one of these names.
+    pub fn register(
+        registry: &Registry,
+        pool_name: impl Into<String>,
+        snapshot: impl Fn() -> PoolSnapshot + Send + Sync + 'static,
+    ) -> prometheus::Result<Self> {
+        let connections = IntGaugeVec::new(
+            Opts::new(
+                "axa_db_pool_connections",
+                "Database pool connections by pool name and state (active or idle).",
+            ),
+            &["pool", "state"],
+        )?;
+        let max_connections = IntGaugeVec::new(
+            Opts::new(
+                "axa_db_pool_max_connections",
+                "Configured maximum connections for the database pool.",
+            ),
+            &["pool"],
+        )?;
+        let collector = Self {
+            inner: Arc::new(PoolMetricsInner {
+                pool_name: pool_name.into(),
+                snapshot: Box::new(snapshot),
+                connections,
+                max_connections,
+            }),
+        };
+        registry.register(Box::new(collector.clone()))?;
+        Ok(collector)
+    }
+}
+
+impl Collector for PoolMetrics {
+    fn desc(&self) -> Vec<&Desc> {
+        let mut descs = self.inner.connections.desc();
+        descs.extend(self.inner.max_connections.desc());
+        descs
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        let snap = (self.inner.snapshot)();
+        let active = snap.size.checked_sub(snap.idle).unwrap_or(0);
+        let pool = self.inner.pool_name.as_str();
+        self.inner
+            .connections
+            .with_label_values(&[pool, "active"])
+            .set(i64::try_from(active).unwrap_or(i64::MAX));
+        self.inner
+            .connections
+            .with_label_values(&[pool, "idle"])
+            .set(i64::try_from(snap.idle).unwrap_or(i64::MAX));
+        let mut families = self.inner.connections.collect();
+        if let Some(max) = snap.max {
+            self.inner
+                .max_connections
+                .with_label_values(&[pool])
+                .set(i64::try_from(max).unwrap_or(i64::MAX));
+            families.extend(self.inner.max_connections.collect());
+        }
+        families
+    }
 }
 
 #[cfg(test)]
@@ -359,5 +572,76 @@ mod tests {
             .await
             .unwrap();
         assert!(String::from_utf8_lossy(&bytes).contains("jobs_total 1"));
+    }
+
+    #[test]
+    fn connection_and_pool_metrics_sample_live_on_every_scrape() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        let registry = Registry::new();
+        let open = Arc::new(AtomicUsize::new(3));
+        let waits = Arc::new(AtomicU64::new(1));
+        let conn_metrics = ConnectionMetrics::register(&registry, {
+            let open = Arc::clone(&open);
+            let waits = Arc::clone(&waits);
+            move || ConnectionSnapshot {
+                open: open.load(Ordering::Relaxed),
+                limit_waits: waits.load(Ordering::Relaxed),
+            }
+        })
+        .unwrap();
+        assert!(format!("{conn_metrics:?}").contains("ConnectionMetrics"));
+
+        let size = Arc::new(AtomicUsize::new(8));
+        let idle = Arc::new(AtomicUsize::new(5));
+        let pool_metrics = PoolMetrics::register(&registry, "postgres_sqlx", {
+            let size = Arc::clone(&size);
+            let idle = Arc::clone(&idle);
+            move || PoolSnapshot {
+                size: size.load(Ordering::Relaxed),
+                idle: idle.load(Ordering::Relaxed),
+                max: Some(10),
+            }
+        })
+        .unwrap();
+        assert!(format!("{pool_metrics:?}").contains("postgres_sqlx"));
+
+        let first = render(&registry);
+        assert!(first.contains("axa_http_connections_open 3"), "{first}");
+        assert!(
+            first.contains("axa_http_connection_limit_waits_total 1"),
+            "{first}"
+        );
+        assert!(
+            first.contains(r#"axa_db_pool_connections{pool="postgres_sqlx",state="active"} 3"#),
+            "{first}"
+        );
+        assert!(
+            first.contains(r#"axa_db_pool_connections{pool="postgres_sqlx",state="idle"} 5"#),
+            "{first}"
+        );
+        assert!(
+            first.contains(r#"axa_db_pool_max_connections{pool="postgres_sqlx"} 10"#),
+            "{first}"
+        );
+
+        open.store(7, Ordering::Relaxed);
+        waits.store(4, Ordering::Relaxed);
+        size.store(10, Ordering::Relaxed);
+        idle.store(2, Ordering::Relaxed);
+        let second = render(&registry);
+        assert!(second.contains("axa_http_connections_open 7"), "{second}");
+        assert!(
+            second.contains("axa_http_connection_limit_waits_total 4"),
+            "{second}"
+        );
+        assert!(
+            second.contains(r#"axa_db_pool_connections{pool="postgres_sqlx",state="active"} 8"#),
+            "{second}"
+        );
+        assert!(
+            second.contains(r#"axa_db_pool_connections{pool="postgres_sqlx",state="idle"} 2"#),
+            "{second}"
+        );
     }
 }

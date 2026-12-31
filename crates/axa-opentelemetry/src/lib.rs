@@ -186,6 +186,30 @@ impl Config {
         }
     }
 
+    /// Safe-to-print `(KEY, VALUE)` summary of these settings for `service check`.
+    ///
+    /// Strips any embedded `user:password@` credentials from `OTLP_ENDPOINT` before
+    /// returning it.
+    #[must_use]
+    pub fn redacted_settings(&self) -> Vec<(String, String)> {
+        let endpoint = self
+            .endpoint
+            .as_deref()
+            .map_or_else(|| "<unset>".to_string(), redact_endpoint);
+        vec![
+            ("OTLP_ENDPOINT".to_string(), endpoint),
+            ("OTLP_SERVICE_NAME".to_string(), self.service_name.clone()),
+            (
+                "OTLP_SERVICE_VERSION".to_string(),
+                self.service_version.clone(),
+            ),
+            (
+                "OTLP_ALLOW_INSECURE".to_string(),
+                self.allow_insecure.to_string(),
+            ),
+        ]
+    }
+
     fn resource(&self) -> Resource {
         Resource::builder()
             .with_service_name(self.service_name.clone())
@@ -194,6 +218,22 @@ impl Config {
                 self.service_version.clone(),
             ))
             .build()
+    }
+}
+
+/// Strip any embedded `user:pass@` authority credentials from an endpoint URL.
+fn redact_endpoint(raw: &str) -> String {
+    let (scheme, rest) = match raw.split_once("://") {
+        Some((scheme, rest)) => (format!("{scheme}://"), rest),
+        None => (String::new(), raw),
+    };
+    let (authority, tail) = match rest.find(['/', '?', '#']) {
+        Some(idx) => rest.split_at(idx),
+        None => (rest, ""),
+    };
+    match authority.rsplit_once('@') {
+        Some((_, host)) => format!("{scheme}[redacted]@{host}{tail}"),
+        None => raw.to_string(),
     }
 }
 
@@ -639,5 +679,21 @@ mod tests {
         let _metrics = telemetry.http_metrics();
         telemetry.flush();
         telemetry.shutdown();
+
+        let cfg = Config {
+            service_name: "orders".to_string(),
+            service_version: "1.2.3".to_string(),
+            endpoint: Some("https://user:s3cr3t@otel.example.org:4317/v1".to_string()),
+            allow_insecure: false,
+        };
+        let summary = cfg.redacted_settings();
+        assert!(summary.contains(&(
+            "OTLP_ENDPOINT".to_string(),
+            "https://[redacted]@otel.example.org:4317/v1".to_string()
+        )));
+        assert!(summary.contains(&("OTLP_SERVICE_NAME".to_string(), "orders".to_string())));
+        for (_, v) in &summary {
+            assert!(!v.contains("s3cr3t"), "{v}");
+        }
     }
 }

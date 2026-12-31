@@ -10,6 +10,7 @@ mod client_address;
 mod conditional;
 mod constraint_errors;
 mod field_budget;
+mod fuzz_corpus_replay;
 mod idempotency;
 mod maud_policy;
 mod metadata_sync;
@@ -22,6 +23,7 @@ mod metadata_sync;
 mod migration_lock;
 mod minijinja_policy;
 mod other_databases;
+mod postgres_parity;
 #[cfg(all(
     feature = "queue",
     any(

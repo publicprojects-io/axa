@@ -28,6 +28,22 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   test (`tests/audit_outbox.rs`, `T-223`).
 - `axa::cli`: `check_with_extra` and `check_report_with_extra` so services can
   append redacted subcrate settings into `service check` (`CLI-21`, `T-225`).
+- `axa-prometheus-metrics`, `axa::server`, and `axa::db`: pull-based
+  `ConnectionMetrics` and `PoolMetrics` Prometheus collectors
+  (`ConnectionSnapshot`, `PoolSnapshot`) sampled live on every scrape, wired
+  with `axa::server::register_prometheus_metrics` and
+  `axa::db::{pool_snapshot, register_prometheus_metrics}` without wrapping pool
+  handles (`PRM-4`, `T-233`).
+- `axa-mail`, `axa-opentelemetry`, `axa-redis-cache`, and
+  `axa-storage-with-apache-arrow-and-aws`: `redacted_settings` helpers (plus
+  `Mailer::transport_kind` and `Storage::backend_kind`) so every external-I/O
+  subcrate participates uniformly in `axa::cli::check_with_extra` (`CLI-21`,
+  `T-231`, `T-235`).
+- Postgres four-adapter parity test (`tests/postgres_parity.rs`, `DB-12`,
+  `T-230`), feature-hygiene and redaction contract check in
+  `tests/metadata_sync.rs` (`T-229`, `T-235`), and deterministic stable-Rust
+  fuzz-corpus replay (`tests/fuzz_corpus_replay.rs`, `T-234`) with committed
+  `oidc_token` and `audit_canonical` seed corpora.
 - `axa::server`: `ConnectionStats` and `connection_stats()` exposing process-wide
   atomic gauges for live `open` HTTP connections and cumulative
   `max_connections` `limit_waits` (`SRV-26`, `T-221`).

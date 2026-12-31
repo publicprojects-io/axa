@@ -344,14 +344,32 @@ pub struct Mailer {
 
 impl fmt::Debug for Mailer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let kind = match self.transport {
+        f.debug_struct("Mailer")
+            .field("transport", &self.transport_kind())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Mailer {
+    /// Transport kind (`"smtp"`, `"file"`, or `"memory"`), with no URL or credentials.
+    #[must_use]
+    pub fn transport_kind(&self) -> &'static str {
+        match self.transport {
             Transport::Smtp(_) => "smtp",
             Transport::File(_) => "file",
             Transport::Memory(_) => "memory",
-        };
-        f.debug_struct("Mailer")
-            .field("transport", &kind)
-            .finish_non_exhaustive()
+        }
+    }
+
+    /// Safe-to-print `(KEY, VALUE)` summary of this mailer for `service check`.
+    ///
+    /// Reports only the transport kind and never reveals the SMTP URL or credentials.
+    #[must_use]
+    pub fn redacted_settings(&self, prefix: &str) -> Vec<(String, String)> {
+        vec![(
+            format!("{prefix}_MAIL_TRANSPORT"),
+            self.transport_kind().to_string(),
+        )]
     }
 }
 
@@ -701,6 +719,10 @@ mod tests {
         assert!(!address_is_safe("a\u{0080}b@example.com"));
         // Lowercase hex percent escapes decode in URL query parts.
         assert_eq!(decode_query_part("%3a%2f").unwrap(), ":/");
+        let smtp = Mailer::from_url("smtps://user:hunter2@smtp.example.com:465", true).unwrap();
+        let summary = smtp.redacted_settings("APP");
+        assert_eq!(summary, vec![("APP_MAIL_TRANSPORT".into(), "smtp".into())]);
+        assert!(!summary[0].1.contains("hunter2"));
     }
 }
 

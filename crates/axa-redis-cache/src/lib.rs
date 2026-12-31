@@ -163,6 +163,27 @@ impl CacheConfig {
             timeout: DEFAULT_TIMEOUT,
         }
     }
+
+    /// Safe-to-print `(KEY, VALUE)` summary of these cache settings for `service check`,
+    /// redacting any password or credential query parameters in `url`.
+    #[must_use]
+    pub fn redacted_settings(&self, prefix: &str) -> Vec<(String, String)> {
+        vec![
+            (
+                format!("{prefix}_REDIS_URL"),
+                without_credentials(&self.url),
+            ),
+            (format!("{prefix}_REDIS_PREFIX"), self.prefix.clone()),
+            (
+                format!("{prefix}_REDIS_DEFAULT_TTL_MS"),
+                self.default_ttl.as_millis().to_string(),
+            ),
+            (
+                format!("{prefix}_REDIS_TIMEOUT_MS"),
+                self.timeout.as_millis().to_string(),
+            ),
+        ]
+    }
 }
 
 /// Whether `id` is a tenant id, as the auth crates' `is_tenant_id` says: lower-case
@@ -1038,6 +1059,16 @@ mod tests {
             let text = format!("{config:?}");
             assert!(text.contains(&format!("url: {shown:?}")), "{text}");
             assert!(!text.contains("hunter2"), "{text}");
+        }
+        let config = CacheConfig::new("rediss://:hunter2@cache.example:6379", "svc", LIVE);
+        let summary = config.redacted_settings("APP");
+        assert!(summary.contains(&(
+            "APP_REDIS_URL".to_string(),
+            "rediss://REDACTED@cache.example:6379".to_string()
+        )));
+        assert!(summary.contains(&("APP_REDIS_PREFIX".to_string(), "svc".to_string())));
+        for (_, v) in &summary {
+            assert!(!v.contains("hunter2"), "{v}");
         }
     }
 

@@ -74,6 +74,27 @@ pub fn connection_stats() -> ConnectionStats {
     }
 }
 
+/// Register [`connection_stats`] on a Prometheus [`axa_prometheus_metrics::Registry`] as
+/// `axa_http_connections_open` and `axa_http_connection_limit_waits_total`, sampled live
+/// on every scrape without background polling.
+///
+/// # Errors
+///
+/// Fails when `registry` already holds a metric of one of those names.
+#[cfg(feature = "prometheus")]
+pub fn register_prometheus_metrics(
+    registry: &axa_prometheus_metrics::Registry,
+) -> Result<axa_prometheus_metrics::ConnectionMetrics> {
+    axa_prometheus_metrics::ConnectionMetrics::register(registry, || {
+        let stats = connection_stats();
+        axa_prometheus_metrics::ConnectionSnapshot {
+            open: stats.open,
+            limit_waits: stats.limit_waits,
+        }
+    })
+    .map_err(crate::Error::wrap)
+}
+
 /// RAII counter for one active connection task.
 struct ConnectionGuard;
 

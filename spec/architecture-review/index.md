@@ -59,17 +59,17 @@ Axa's strongest architectural asset is **discipline around boundaries**:
      `axum-keycloak-auth` with the lean discovery + `jsonwebtoken` 12 (`aws-lc-rs`)
      engine while preserving `KCK-9` standalone independence, eliminating `ring` from
      Keycloak builds.
-3. **Compile-time critical path and feature hygiene (`T-229`).**
+3. **Compile-time critical path and feature hygiene (`T-229`, shipped).**
    Heavy C/crypto builds (`aws-lc-sys`, `ring`, `zstd-sys`, `libsqlite3-sys`) dominate
-   cold builds. Keeping `zstd` opt-in was the right call; track per-feature dependency
-   counts and cold-build times in CI so accidental feature creep (for instance pulling
-   `reqwest` or `sqlx` into a non-network feature) is caught immediately.
-4. **Database adapter symmetry (`T-230`).**
-   All four Postgres adapters (`sqlx`, `seaorm`, `diesel`, `toasty`) now share
+   cold builds. Keeping `zstd` opt-in was the right call; `metadata_sync` now enforces
+   that `default = []` and non-network features (`paseto`, `audit-log`, `postgres-sqlx`,
+   `queue`, `outbox`) never pull `reqwest` or `key-fetch` transitively.
+4. **Database adapter symmetry (`T-230`, `DB-12`, shipped).**
+   All four Postgres adapters (`sqlx`, `seaorm`, `diesel`, `toasty`) share
    `begin_with` / `set_local`, `begin_with_role` / `set_local_with_role`,
    `verify_transaction_locals`, `row_security`, `row_security_for_role`, stale-plan
-   retirement, and snapshot-free advisory migration locks. Maintain a single checklist
-   for Postgres adapter parity whenever any new safety check lands.
+   retirement, and snapshot-free advisory migration locks, enforced at compile time and
+   behaviorally by `tests/postgres_parity.rs`.
 
 ### 2.2 Integration seams
 
@@ -96,14 +96,13 @@ Axa's strongest architectural asset is **discipline around boundaries**:
 
 ### 2.3 Usability and operator ergonomics
 
-1. **Unified preflight `service check` (`CLI-21`, `T-225`).**
-   `OidcSettings::redacted_settings`, `KeySetSource::redacted_settings`, and
-   `MacKeyRing::redacted_settings`, paired with `axa::cli::check_with_extra` and
-   `check_report_with_extra`, allow services to include optional subcrate settings in
-   the same redacted `service check` report before opening any network socket.
-   - **Next (`T-231`):** Add matching `redacted_settings` helpers to `axa-mail`,
-     `axa-opentelemetry`, `axa-redis-cache`, and `axa-storage-with-apache-arrow-and-aws`
-     so every I/O subcrate participates uniformly in `service check`.
+1. **Unified preflight `service check` (`CLI-21`, `T-225`, `T-231`, `T-235`, shipped).**
+   Every secret-bearing auth and I/O subcrate (`OidcSettings`, `KeySetSource`,
+   `MacKeyRing`, `axa-mail::Mailer`, `axa-opentelemetry::Config`,
+   `axa-redis-cache::CacheConfig`, and `axa-storage-with-apache-arrow-and-aws::Storage`)
+   exposes `redacted_settings`, enforced by `tests/metadata_sync.rs`, and plugs directly
+   into `axa::cli::check_with_extra` / `check_report_with_extra` before opening any
+   network socket.
 2. **Reference enterprise multi-tenant blueprint (`T-224`).**
    `examples/multi-tenant` now demonstrates PASETO + optional OIDC `Guard::with_verifier`,
    per-tenant rate limiting, `require_row_security` (including statement-mode pooler
@@ -129,10 +128,12 @@ Axa's strongest architectural asset is **discipline around boundaries**:
    Keyset pagination (`VERIFY_PAGE_SIZE = 1024`) keeps `verify_scope` and `verify_since`
    in bounded memory on million-row audit tables while `verify_since` checks only new
    entries since the last external witness checkpoint.
-3. **Live connection saturation observability (`SRV-26`, `T-221` part 1).**
-   `axa::server::connection_stats()` exposes lock-free atomic gauges for currently open
-   HTTP connections (`open`) and cumulative `max_connections` saturation waits
-   (`limit_waits`), ready to export to Prometheus or OpenTelemetry.
+3. **Live connection and DB pool saturation observability (`SRV-26`, `PRM-4`, `T-233`, shipped).**
+   `axa::server::connection_stats()` exposes lock-free atomic gauges (`open`,
+   `limit_waits`), and `axa-prometheus-metrics` provides pull-based
+   `ConnectionMetrics` and `PoolMetrics` collectors wired in one line via
+   `axa::server::register_prometheus_metrics` and `axa::db::register_prometheus_metrics`
+   without wrapping pool handles (P-1) or spawning background pollers.
 4. **Next scalability horizons (gated on P-2 where new APIs appear):**
    - **Multi-tenant fair claiming (`T-220`):** Prevent one tenant queueing 100k jobs or
      outbox events from starving other tenants via opt-in per-tenant round-robin or
@@ -142,24 +143,28 @@ Axa's strongest architectural asset is **discipline around boundaries**:
    - **Audit log batching and retention archiving (`T-232`):** Evaluate signed
      partition-archive handoff (`ChainHead` handover across Postgres monthly range
      partitions) once a second service runs multi-year audit logs past 50M rows.
-   - **Postgres connection pool gauges (`T-233`):** Export pool size / idle / acquire
-     wait histograms to `axa-prometheus-metrics` and `axa-opentelemetry` without
-     wrapping the underlying pool type.
+   - **Queue, outbox, and idempotency Prometheus collectors (`T-236`, `T-237`, `T-238`):**
+     Extend the pull-based `Collector` pattern to expose job-queue pending/running/dead
+     depth, outbox owed/oldest-age lag, and idempotency hit/miss/in-progress counters
+     with zero background threads.
+   - **Outbound HTTP client DNS/pool observability (`T-239`) and startup summary
+     diagnostics (`T-240`):** Expose SSRF-blocked/redirect-blocked counts from
+     `axa-http-client` and an opt-in structured startup summary line listing active
+     features, listen addresses, and probe paths.
 
 ### 2.5 Refactoring and quality assurance
 
 1. **Checked-arithmetic rule completion (`T-227`).**
    Record `ARI-15` in `spec/rust-checked-arithmetic/index.md` for `Queue::limit`'s
    `1..=Semaphore::MAX_PERMITS` cap (or introduce `try_limit`).
-2. **Continuous fuzzing and mutation regression gates (`T-234`).**
-   Keep `fuzz/` targets (`oidc_token`, `audit_canonical`, and existing parsers) under a
-   periodic smoke corpus run in CI (e.g. 10-second `cargo test` corpus replay without
-   requiring nightly libFuzzer) so every security parser keeps a committed regression
-   corpus.
-3. **Cross-crate config redaction contract (`T-235`).**
-   Standardize `"[redacted]"` (`axa::config::REDACTED`) and `Debug` secret-omission
-   tests across every crate carrying URLs, keys, or tokens, verified by one shared
-   checklist in `tests/metadata_sync.rs`.
+2. **Continuous fuzz-corpus regression replay (`T-234`, shipped).**
+   Committed seed corpora under `fuzz/corpus/*` (including `oidc_token` and
+   `audit_canonical`) now replay deterministically on stable Rust inside
+   `tests/fuzz_corpus_replay.rs` on every CI run.
+3. **Cross-crate config redaction contract (`T-235`, shipped).**
+   `tests/metadata_sync.rs` enforces `pub fn redacted_settings` across all seven
+   secret-bearing auth and I/O subcrates alongside their unit tests asserting secrets
+   never appear in `Debug` or `redacted_settings`.
 
 ---
 

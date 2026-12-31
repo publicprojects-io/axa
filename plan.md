@@ -61,26 +61,31 @@ refactoring).
    `IDM-18`'s `lease / 2` CI noise floor, added LibFuzzer targets `oidc_token` and
    `audit_canonical`, and added Criterion benchmarks for `audit_log`.
 
-### Next major improvements (`T-218` to `T-235` in `tasks.md`)
+### Next major improvements (`T-218` to `T-240` in `tasks.md`)
 
-1. **Architecture & deduplication without hiding SQL (T-218 part 2, T-219, T-229, T-230).**
+1. **Architecture & deduplication without hiding SQL (T-218 part 2, T-219).**
    - Extract zero-SQL `axa-job-queue-core` shared across Postgres, MySQL, and SQLite
      queues while keeping every SQL statement literal in each engine crate (P-1).
    - Migrate `axa-keycloak-auth` from `axum-keycloak-auth` / `jsonwebtoken` 9 (`ring`)
      onto `jsonwebtoken` 12 (`aws-lc-rs`) in a planned minor release (`SRV-24`).
-   - Add per-feature compile-time / dependency-count regression budgets (`T-229`) and a
-     Postgres adapter parity checklist (`T-230`).
-2. **Scalability & multi-tenant fairness (T-220, T-221, T-232, T-233).**
-   - Per-tenant fair job claiming and outbox scheduling (`T-220`, gated on P-2), bounded
-     queue admission (`max_queued` / `max_queued_per_tenant` -> `503 Retry-After`,
-     `T-221`), Postgres pool saturation gauges (`T-233`), and partitioned audit-log
-     archive handoff (`T-232`).
-3. **Usability & quality assurance (T-227, T-228, T-231, T-234, T-235).**
-   - Extend `redacted_settings` to `axa-mail`, `axa-opentelemetry`, `axa-redis-cache`,
-     and `axa-storage-with-apache-arrow-and-aws` (`T-231`), record `ARI-15` for
-     `Queue::limit` (`T-227`), evaluate structured Keycloak `organization` claim
-     extraction (`T-228`), add deterministic fuzz-corpus replay in CI (`T-234`), and
-     enforce workspace-wide `"[redacted]"` / `Debug` redaction checks (`T-235`).
+   - Shipped: feature-hygiene & redaction contract check (`T-229`, `T-235`), Postgres
+     four-adapter parity suite (`T-230`, `DB-12`), and stable-Rust committed fuzz-corpus
+     replay (`T-234`).
+2. **Scalability & observability (T-220, T-221, T-232, T-236 to T-239).**
+   - Shipped: pull-based `ConnectionMetrics` & `PoolMetrics` in `axa-prometheus-metrics`
+     with one-line `axa::server::register_prometheus_metrics` and
+     `axa::db::{pool_snapshot, register_prometheus_metrics}` (`PRM-4`, `T-233`).
+   - Next: per-tenant fair job claiming and outbox scheduling (`T-220`, gated on P-2),
+     bounded queue admission (`max_queued` / `max_queued_per_tenant` -> `503 Retry-After`,
+     `T-221`), partitioned audit-log archive handoff (`T-232`), and Prometheus
+     collectors/counters for job queue depth (`T-236`), outbox lag (`T-237`),
+     idempotency hits + sweep (`T-238`), and outbound SSRF refusals (`T-239`).
+3. **Usability & quality assurance (T-227, T-228, T-240).**
+   - Shipped: `redacted_settings` across all seven auth and I/O subcrates (`T-225`,
+     `T-231`, `CLI-21`).
+   - Next: record `ARI-15` for `Queue::limit` (`T-227`), evaluate structured Keycloak
+     `organization` claim extraction (`T-228`), and add an opt-in structured startup
+     summary log helper (`T-240`).
 
 ## After the audit, 24 December 2026
 

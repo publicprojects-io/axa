@@ -790,10 +790,13 @@ with `axa_test::{boot_test_for, boot_test_with_for, request_for, request_with_fo
   `http` to a remote collector unless `OTLP_ALLOW_INSECURE` is set. A log event inside
   a span travels with that span, so treat the collector as you treat the logs.
 - Use `axa_tracing::Redacted` for a field that must not reach a log.
-- Read `axa::server::connection_stats()` to export live open HTTP connections and
-  `max_connections` saturation waits to Prometheus or OpenTelemetry.
-- Pass subcrate redacted summaries (`OidcSettings::redacted_settings`,
-  `KeySetSource::redacted_settings`, `MacKeyRing::redacted_settings`) into
+- Read `axa::server::connection_stats()` or register live pull-based Prometheus
+  collectors with `axa::server::register_prometheus_metrics(&registry)` and
+  `axa::db::register_prometheus_metrics(&registry, ctx.db.clone())` (no pool wrapper or
+  background polling tasks).
+- Pass subcrate redacted summaries (`redacted_settings` on `OidcSettings`,
+  `KeySetSource`, `MacKeyRing`, `axa::mail::Mailer`, `axa::opentelemetry::Config`,
+  `axa::redis::CacheConfig`, and `axa::storage::Storage`) into
   `axa::cli::check_with_extra` so `service check` prints one complete, redacted
   effective configuration table before deployment.
 - When using `axa::oidc::OidcVerifier`, spawn `verifier.spawn_refresh(interval, shutdown)`
