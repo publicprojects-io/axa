@@ -114,8 +114,11 @@ impl Drop for ConnectionGuard {
 /// Whether the server serving this request has begun to shut down, for a handler to
 /// take as an extractor. A long-lived response, such as a WebSocket or a stream of
 /// server-sent events, waits on [`Shutdown::begun`] and ends itself, rather than being
-/// cut off at the shutdown time limit. A request served other than by this module's
-/// server, as in a test, gets one that never begins.
+/// cut off at the shutdown time limit. The server waits for an upgraded socket to be
+/// dropped as it waits for a request, up to the same limit, so one that never ends
+/// itself and whose client stays holds the shutdown for all of it, and under
+/// [`serve_until`], which has no limit, for as long as it is open. A request served
+/// other than by this module's server, as in a test, gets one that never begins.
 ///
 /// ```
 /// use axa::server::Shutdown;
@@ -222,7 +225,7 @@ pub async fn serve(router: Router, config: &Server) -> Result<()> {
 }
 
 /// Serve `router` on `listener` until `shutdown` resolves, letting in-flight
-/// requests finish. The limits on connections are the defaults: see [`Server`].
+/// requests finish and upgraded sockets close. The limits on connections are the defaults: see [`Server`].
 ///
 /// # Errors
 ///
@@ -415,12 +418,14 @@ async fn overdue(mut phase: watch::Receiver<Phase>) {
 }
 
 /// A connection that tells its [`Tracker`] when bytes move. It holds the connection's
-/// slot, because an upgrade outlives the task that serves the connection, and only the
-/// stream lasts as long as the socket.
+/// slot, and what shutdown waits for, because an upgrade outlives the task that serves
+/// the connection, and only the stream lasts as long as the socket.
 struct Tracked {
     stream: TcpStream,
     tracker: Tracker,
     _slot: OwnedSemaphorePermit,
+    /// The server waits for every one of these to be dropped before it returns.
+    _serving: watch::Receiver<bool>,
 }
 
 impl AsyncRead for Tracked {
@@ -597,7 +602,8 @@ async fn accept_with(
     // durations that overflow `Instant`).
     builder.header_read_timeout(None);
     let slots = Arc::new(Semaphore::new(limits.max_connections));
-    // Each connection holds a receiver, so the sender sees when the last has gone.
+    // Each connection, and each socket it upgrades to, holds a receiver, so the sender
+    // sees when the last has gone.
     let (stop, stopping) = watch::channel(false);
     // Every request holds one, so a handler and readiness can see shutdown begin.
     let (announce, announced) = watch::channel(false);
@@ -699,6 +705,7 @@ fn spawn_connection(
             stream,
             tracker,
             _slot: slot,
+            _serving: stopping.clone(),
         });
         let connection = builder.serve_connection(stream, service).with_upgrades();
         let mut connection = pin!(connection);
@@ -1219,6 +1226,130 @@ mod tests {
             .unwrap();
         assert!(response.ends_with("stream ended"), "{response}");
         server.await.unwrap().unwrap();
+    }
+
+    /// A route that upgrades, and hands the socket to `socket`, in a task of its own as a
+    /// WebSocket handler's is.
+    fn upgrading<F>(
+        socket: impl Fn(TokioIo<hyper::upgrade::Upgraded>, Shutdown) -> F
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    ) -> Router
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        Router::new().route(
+            "/",
+            get(
+                move |shutdown: Shutdown, request: axum::extract::Request| async move {
+                    let upgrade = hyper::upgrade::on(request);
+                    tokio::spawn(async move {
+                        let upgraded = upgrade.await.unwrap();
+                        socket(TokioIo::new(upgraded), shutdown).await;
+                    });
+                    axum::http::Response::builder()
+                        .status(axum::http::StatusCode::SWITCHING_PROTOCOLS)
+                        .header("connection", "upgrade")
+                        .header("upgrade", "test")
+                        .body(Body::empty())
+                        .unwrap()
+                },
+            ),
+        )
+    }
+
+    /// A client whose connection has been upgraded.
+    async fn upgraded_client(address: SocketAddr) -> TcpStream {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: test\r\n\r\n")
+            .await
+            .unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+        }
+        assert!(head.starts_with(b"HTTP/1.1 101"));
+        stream
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_an_upgraded_connection_that_is_ending_itself() {
+        let said = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let app = upgrading({
+            let said = said.clone();
+            move |mut socket, shutdown: Shutdown| {
+                let said = said.clone();
+                async move {
+                    shutdown.begun().await;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    socket.write_all(b"goodbye").await.unwrap();
+                    said.store(true, Ordering::SeqCst);
+                }
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(serve_until(app, listener, async {
+            let _ = stop_rx.await;
+        }));
+        let mut client = upgraded_client(address).await;
+        stop_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the server ended once the socket had")
+            .unwrap()
+            .unwrap();
+        assert!(
+            said.load(Ordering::SeqCst),
+            "the server returned before the socket had said goodbye"
+        );
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, b"goodbye");
+    }
+
+    #[tokio::test]
+    async fn an_upgraded_connection_that_ignores_shutdown_is_held_to_the_time_limit() {
+        let app = upgrading(|socket, _| async move {
+            let _socket = socket;
+            std::future::pending::<()>().await;
+        });
+        let (port, config) = {
+            let port = free_port().await;
+            (
+                port,
+                Server {
+                    port,
+                    shutdown_timeout_seconds: 1,
+                    max_connections: 4,
+                    ..local()
+                },
+            )
+        };
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            bind_and_serve(app, &config, async {
+                let _ = stop_rx.await;
+            })
+            .await
+        });
+        let address = SocketAddr::from(([127, 0, 0, 1], port));
+        while TcpStream::connect(address).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _client = upgraded_client(address).await;
+        let told = Instant::now();
+        stop_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the time limit ended the wait")
+            .unwrap()
+            .unwrap();
+        assert!(told.elapsed() >= Duration::from_secs(1));
     }
 
     #[tokio::test]
@@ -2463,6 +2594,7 @@ mod tests {
             stream: client,
             tracker: tracker.clone(),
             _slot: sem.acquire_owned().await.unwrap(),
+            _serving: watch::channel(false).1,
         };
         assert!(wrapped.is_write_vectored());
         wrapped.shutdown().await.unwrap();
