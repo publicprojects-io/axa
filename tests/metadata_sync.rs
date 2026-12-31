@@ -949,44 +949,46 @@ fn container_policy_holds_and_catches_planted_faults() {
     }
 }
 
+/// The crates `cargo tree` shows `axa` building with `feature` alone, besides its own
+/// defaults, without dev-dependencies.
+fn built_with(root: &Path, feature: &str) -> String {
+    let out = std::process::Command::new(env!("CARGO"))
+        .args(["tree", "--locked", "-p", "axa", "-e", "normal,build"])
+        .args(["--prefix", "none", "--features", feature])
+        .current_dir(root)
+        .output()
+        .expect("cargo tree");
+    assert!(
+        out.status.success(),
+        "cargo tree --features {feature}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
 #[test]
-fn feature_hygiene_and_redaction_contracts_hold() {
+fn features_that_fetch_nothing_build_no_http_client() {
     let root = repo_root();
     let cargo_toml = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
-    let mut in_features = false;
-    let mut features: std::collections::BTreeMap<String, String> =
-        std::collections::BTreeMap::new();
-    for line in cargo_toml.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            in_features = trimmed == "[features]";
-            continue;
-        }
-        if !in_features || trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some((name, rhs)) = trimmed.split_once('=') {
-            features.insert(name.trim().to_string(), rhs.trim().to_string());
-        }
-    }
     // Default features stay empty (P-1 / minimal compile-time critical path).
-    assert_eq!(features.get("default").map(String::as_str), Some("[]"));
-    // Non-network features never pull reqwest/key-fetch transitively.
-    for (feat, forbidden) in [
-        ("paseto", "key-fetch"),
-        ("audit-log", "reqwest"),
-        ("postgres-sqlx", "reqwest"),
-        ("queue", "reqwest"),
-        ("outbox", "reqwest"),
-    ] {
-        let rhs = features
-            .get(feat)
-            .unwrap_or_else(|| panic!("missing feature {feat}"));
-        assert!(
-            !rhs.contains(forbidden),
-            "feature `{feat}` must not pull `{forbidden}`: {rhs}"
-        );
+    assert!(cargo_toml.contains("\ndefault = []\n"), "default features");
+    let http_client = |tree: &str| {
+        tree.lines()
+            .any(|line| line.starts_with("reqwest v") || line.starts_with("axa-http-client v"))
+    };
+    // What is looked for is found where it is meant to be.
+    assert!(http_client(&built_with(root, "http-client")));
+    for feature in ["paseto", "audit-log", "postgres-sqlx", "queue", "outbox"] {
+        let tree = built_with(root, feature);
+        assert!(!http_client(&tree), "feature `{feature}` builds:\n{tree}");
     }
+}
+
+/// That each of these crates hides its secrets is what its own tests show (CLI-21): this
+/// shows only that none has lost its summary.
+#[test]
+fn every_secret_bearing_crate_exposes_redacted_settings() {
+    let root = repo_root();
     // Every secret-bearing I/O & auth subcrate exposes `redacted_settings` for `cli::check_with_extra`.
     for rel in [
         "crates/axa-oidc-auth/src/lib.rs",
