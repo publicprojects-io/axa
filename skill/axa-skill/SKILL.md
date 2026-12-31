@@ -683,8 +683,10 @@ optionally HKDF/HMAC-SHA256-keyed) audit rows inside the caller's Postgres trans
   `SET search_path = pg_catalog`), with zero unguarded window during rolling deploys.
 - Load optional active and retired MAC keys from `{PREFIX}_AUDIT_MAC_KEY` / `_FILE`,
   `_AUDIT_MAC_KEY_ID`, and `_AUDIT_MAC_RETIRED_KEYS` / `_FILE` with
-  `MacKeyRing::from_env("APP", "orders-service")?`, and attach with
-  `AuditLog::new().with_mac_keys(ring)`. Keep MAC keys outside Postgres.
+  `MacKeyRing::from_lookup("APP", "orders-service", |name| std::env::var(name).ok())?`.
+  It gives `None` when no key is set, so attach a ring with
+  `AuditLog::new().with_mac_keys(ring)` when there is one. Keep MAC keys outside
+  Postgres.
 - Call `audit_log.append(&mut *tx, &NewEntry { scope: tenant.as_str(), ... }).await?`
   before `tx.commit().await?` so the domain change and its chained audit record commit
   together. `AuditError` converts into `axa::Error` via `?`, preserving `503` with

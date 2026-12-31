@@ -530,6 +530,39 @@ fn guide_listings_are_the_services_the_tests_run() {
 /// An operator sets a service up from the configuration page, so every variable that
 /// `Config::settings` reports, which is every one `check` prints, is named on it.
 #[test]
+fn the_skill_names_functions_that_exist() {
+    let root = repo_root();
+    let skill = std::fs::read_to_string(root.join("skill/axa-skill/SKILL.md")).unwrap();
+    for (kind, source) in [
+        ("AuditLog", "crates/axa-audit-log/src/lib.rs"),
+        ("MacKeyRing", "crates/axa-audit-log/src/lib.rs"),
+        ("OidcSettings", "crates/axa-oidc-auth/src/lib.rs"),
+        ("OidcVerifier", "crates/axa-oidc-auth/src/lib.rs"),
+        ("KeySetSource", "crates/axa-paseto-auth/src/key_fetch.rs"),
+    ] {
+        let mut defined = BTreeSet::new();
+        collect_fn_names(
+            &std::fs::read_to_string(root.join(source)).unwrap(),
+            &mut defined,
+        );
+        let path = format!("{kind}::");
+        let named: Vec<String> = skill
+            .split(&path)
+            .skip(1)
+            .map(|rest| {
+                rest.chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect()
+            })
+            .collect();
+        assert!(!named.is_empty(), "the skill names nothing of {kind}");
+        for name in named {
+            assert!(defined.contains(&name), "{kind}::{name} is not in {source}");
+        }
+    }
+}
+
+#[test]
 fn every_setting_is_on_the_configuration_page() {
     use axa::{
         Environment,
