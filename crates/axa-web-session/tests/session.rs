@@ -777,6 +777,10 @@ mod replicas {
         checks_to_fail: Arc<AtomicUsize>,
         loads_to_hang: Arc<AtomicUsize>,
         deletes_to_fail: Arc<AtomicUsize>,
+        /// The next so many writes wait, saying so on `holding`, until told to on `go_on`.
+        stores_to_hold: Arc<AtomicUsize>,
+        holding: Arc<Notify>,
+        go_on: Arc<Notify>,
     }
 
     /// Let the other requests run, as waiting for a real database does, for longer some times
@@ -802,8 +806,16 @@ mod replicas {
     }
 
     impl Rows {
-        fn all(&self) -> HashMap<String, String> {
+        /// Every row, those that mark a session ended among them.
+        fn raw(&self) -> HashMap<String, String> {
             self.held.lock().unwrap().clone()
+        }
+
+        /// The rows that hold a session.
+        fn all(&self) -> HashMap<String, String> {
+            let mut rows = self.raw();
+            rows.retain(|id, _| id.rsplit_once('.').is_none_or(|(_, mark)| mark != "ended"));
+            rows
         }
     }
 
@@ -823,6 +835,10 @@ mod replicas {
             _: &str,
         ) -> Result<(), DatabaseError> {
             answering().await;
+            if take_one(&self.stores_to_hold) {
+                self.holding.notify_one();
+                self.go_on.notified().await;
+            }
             self.held
                 .lock()
                 .unwrap()
@@ -838,7 +854,7 @@ mod replicas {
             if take_one(&self.loads_to_fail) {
                 return Err(down());
             }
-            Ok(self.all().get(id).cloned())
+            Ok(self.raw().get(id).cloned())
         }
         async fn delete_one_by_id(&self, id: &str, table: &str) -> Result<(), DatabaseError> {
             assert_eq!(table, "crm_sessions");
@@ -855,7 +871,7 @@ mod replicas {
             if take_one(&self.checks_to_fail) {
                 return Err(down());
             }
-            Ok(self.all().contains_key(id))
+            Ok(self.raw().contains_key(id))
         }
         async fn delete_by_expiry(&self, _: &str) -> Result<Vec<String>, DatabaseError> {
             Ok(Vec::new())
@@ -1468,6 +1484,51 @@ mod replicas {
         assert_eq!(slow.await.unwrap().status(), StatusCode::OK);
         assert_eq!(rows.all().len(), 0);
         assert_eq!(stolen.get(&second, "/read").await, "");
+    }
+
+    /// The sign-out lands between a request on another replica finding the row there and
+    /// writing it.
+    #[tokio::test]
+    async fn a_write_that_follows_a_sign_out_does_not_bring_the_session_back() {
+        let (rows, gate) = (Rows::default(), Gate::default());
+        let first = replica(Some(rows.clone()), &options(), &gate).await;
+        let second = replica(Some(rows.clone()), &options(), &gate).await;
+        let mut browser = Browser::new();
+        browser.get(&first, "/put").await;
+        let mut stolen = browser.clone();
+        rows.stores_to_hold.store(1, Ordering::SeqCst);
+        let read = {
+            let (app, browser) = (second.clone(), browser.clone());
+            tokio::spawn(async move { browser.send(&app, "/read").await })
+        };
+        rows.holding.notified().await;
+        browser.get(&first, "/sign-out").await;
+        rows.go_on.notify_one();
+        assert_eq!(read.await.unwrap().status(), StatusCode::OK);
+        assert_eq!(stolen.clone().get(&first, "/read").await, "");
+        assert_eq!(stolen.get(&second, "/read").await, "");
+    }
+
+    /// A request that only reads must not undo what another replica changed meanwhile,
+    /// nor must one that joins it and is answered from what it read.
+    #[tokio::test]
+    async fn a_request_that_changes_nothing_does_not_undo_a_change_on_another_replica() {
+        let (rows, gate) = (Rows::default(), Gate::default());
+        let first = replica(Some(rows.clone()), &options(), &gate).await;
+        let second = replica(Some(rows.clone()), &options(), &gate).await;
+        for joining in [false, true] {
+            let mut browser = Browser::new();
+            browser.get(&first, "/put").await;
+            let slow = start_slow(&second, &browser, &gate).await;
+            browser.get(&first, "/rename").await;
+            if joining {
+                browser.get(&second, "/read").await;
+                assert_eq!(browser.get(&first, "/read").await, "grace", "joined");
+            }
+            gate.go.notify_one();
+            assert_eq!(slow.await.unwrap().status(), StatusCode::OK);
+            assert_eq!(browser.get(&first, "/read").await, "grace");
+        }
     }
 
     #[tokio::test]

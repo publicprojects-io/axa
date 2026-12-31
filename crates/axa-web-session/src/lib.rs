@@ -67,7 +67,7 @@
 //!
 //! With a database, each request reads its session's row and writes it back, and
 //! nothing of a session stays in memory between requests. So a session ended or
-//! changed on one replica is ended or changed on all of them, for about three short
+//! changed on one replica is ended or changed on all of them, for about five short
 //! queries a request that carries a session cookie. [`layer`] also covers what
 //! `axum_session` leaves open:
 //!
@@ -78,7 +78,12 @@
 //!   reading it and at writing it, and their handlers run together. Where it is not,
 //!   they run one at a time: see [Requests at once](#requests-at-once).
 //! - A request still running when its session is signed out elsewhere does not write
-//!   the session back.
+//!   the session back. A sign-out also leaves a row named for the session with
+//!   `.ended` after it, which a write already on its way cannot take away. It expires
+//!   with the sessions, and [`SessionStore::count`] counts it until it is cleared.
+//! - A request that changes nothing in its session does not write it back over what
+//!   another replica wrote while it ran. Two requests that both change one session on
+//!   different replicas do not merge: the later write stands.
 //! - If sign-in replaces a stored session during another handler, the older response
 //!   leaves the new session cookies alone. This includes a delayed read carrying
 //!   the old identifier in opt-in mode, even with in-memory sessions.
@@ -628,6 +633,14 @@ where
         table_name: options.table_name.clone(),
         fresh_ids: Arc::clone(&options.fresh_ids),
         ids: Arc::default(),
+        // A row lives for a lifetime from its last write; the day more covers the
+        // write itself and replicas whose clocks differ.
+        row_lifetime_secs: options
+            .lifetime
+            .max(options.max_lifetime)
+            .as_secs()
+            .checked_add(86_400)
+            .unwrap_or(u64::MAX),
         pool: PhantomData,
     };
     let scope = SessionScope {
@@ -1155,6 +1168,8 @@ pub struct SignInDeadline<T> {
     table_name: String,
     fresh_ids: Arc<Mutex<FreshIds>>,
     ids: Ids,
+    /// The longest a session's row can last after it is written, in seconds.
+    row_lifetime_secs: u64,
     pool: PhantomData<fn() -> T>,
 }
 
@@ -1168,6 +1183,7 @@ impl<T> Clone for SignInDeadline<T> {
             table_name: self.table_name.clone(),
             fresh_ids: Arc::clone(&self.fresh_ids),
             ids: Arc::clone(&self.ids),
+            row_lifetime_secs: self.row_lifetime_secs,
             pool: PhantomData,
         }
     }
@@ -1251,6 +1267,64 @@ enum Settlement {
     Replaced,
 }
 
+/// What a request can change of a session that a database keeps: its data, and whether
+/// it is to be kept long, renewed or destroyed. `axum_session` gives no way to ask but
+/// its `Debug` text, so this is `None` if that is not as expected, and the session is
+/// then taken to have changed.
+fn snapshot<T>(session: &Session<T>) -> Option<String>
+where
+    T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
+{
+    let text = format!("{session:?}");
+    let start = format!(
+        "SessionData {{ id: {:?}, data: {{",
+        session.get_session_id()
+    );
+    let (_, rest) = text.split_once(&start)?;
+    let (data, rest) = rest.split_at_checked(closing_brace(rest)?)?;
+    let (_, rest) = rest.split_once(", destroy: ")?;
+    let (flags, _) = rest.split_once(", store: ")?;
+    Some(format!("{data}|{flags}"))
+}
+
+/// Where the map that `text` is inside of closes, passing over quoted strings.
+fn closing_brace(text: &str) -> Option<usize> {
+    let mut quoted = false;
+    let mut escaped = false;
+    for (at, byte) in text.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+        } else if quoted {
+            escaped = byte == b'\\';
+            quoted = byte != b'"';
+        } else if byte == b'"' {
+            quoted = true;
+        } else if byte == b'}' {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// The row that says the session `id` has ended. A request that was writing the session
+/// as it ended can put its row back, but not take this one away.
+fn ended_id(id: &str) -> String {
+    format!("{id}.ended")
+}
+
+/// What a request found before its handler ran.
+struct Before {
+    /// Whether the session was in the database.
+    kept: bool,
+    /// When it had been signed in, if it had.
+    signed_in: Option<u64>,
+    /// Its row, and what could be changed of it.
+    row: Option<String>,
+    snapshot: Option<String>,
+    /// Whether it was read for an earlier request, which this one joined.
+    joined: bool,
+}
+
 impl<T> SignInDeadline<T>
 where
     T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
@@ -1299,6 +1373,47 @@ where
                 session.renew();
             }
         }
+    }
+
+    /// Ready `session` for its handler: end one marked as ended or past its time, and
+    /// note how it is, for [`Self::settle`].
+    async fn ready(
+        &self,
+        client: Option<&T>,
+        session: &Session<T>,
+        sent_cookie: bool,
+        joined: bool,
+    ) -> Result<Before, DatabaseError> {
+        if let Some(client) = client
+            && is_marked(session)
+        {
+            let id = session.get_session_id();
+            // Ended, and its row put back by a request that was writing it.
+            if client.exists(&ended_id(&id), &self.table_name).await? {
+                client.delete_one_by_id(&id, &self.table_name).await?;
+                self.forget(session);
+            }
+        }
+        self.apply(session, sent_cookie);
+        let mut before = Before {
+            kept: is_marked(session),
+            signed_in: session.get::<u64>(SIGNED_IN_KEY),
+            row: None,
+            snapshot: None,
+            joined,
+        };
+        if let Some(client) = client
+            && before.kept
+        {
+            before.snapshot = snapshot(session);
+            // One that joins an earlier request is answered from what that one read, so
+            // the row now says nothing about what it holds.
+            if !joined {
+                let id = session.get_session_id();
+                before.row = client.load(&id, &self.table_name).await?;
+            }
+        }
+        Ok(before)
     }
 
     /// Run the handler, and ask for the new identifier if it signed in. The response is
@@ -1350,30 +1465,64 @@ where
         Ok(response)
     }
 
+    /// Say in the database that the session `id` has ended.
+    async fn mark_ended(&self, client: &T, id: &str) -> Result<(), DatabaseError> {
+        // No row of the session can outlast this: none is written once it is marked,
+        // bar by a request already writing it.
+        let expires = now_ms()
+            .checked_div(1000)
+            .and_then(|now| now.checked_add(self.row_lifetime_secs))
+            .and_then(|expires| i64::try_from(expires).ok())
+            .unwrap_or(i64::MAX);
+        client
+            .store(&ended_id(id), "{}", expires, &self.table_name)
+            .await
+    }
+
+    /// End a session found to have ended already, as an expired one is ended.
+    fn forget(&self, session: &Session<T>) {
+        session.clear();
+        session.set_store(false);
+        if self.store_every_visitor {
+            session.renew();
+        }
+    }
+
     /// Settle `session` with the database once the handler has run, before
-    /// `axum_session` writes it. `kept` is whether it was in the database when the
-    /// request began, and `signed_in` when it had been signed in by then.
+    /// `axum_session` writes it.
     async fn settle(
         &self,
         client: &T,
         session: &Session<T>,
-        kept: bool,
-        signed_in: Option<u64>,
+        before: &Before,
     ) -> Result<Settlement, DatabaseError> {
         let id = session.get_session_id();
         if session.get::<bool>(SIGNED_OUT_KEY).is_some() {
+            // The row first: should that fail, the session has not ended.
             client.delete_one_by_id(&id, &self.table_name).await?;
+            self.mark_ended(client, &id).await?;
             return Ok(Settlement::WriteBack);
         }
-        // A handler that signed in gives the session a new identifier and row.
-        if kept
-            && signed_in == session.get::<u64>(SIGNED_IN_KEY)
-            && !client.exists(&id, &self.table_name).await?
-        {
-            // It ended elsewhere while the handler ran. Writing it would bring it back.
-            session.clear();
-            session.destroy();
-            return Ok(Settlement::Replaced);
+        let signed_in = session.get::<u64>(SIGNED_IN_KEY);
+        if before.kept && before.signed_in == signed_in {
+            if !client.exists(&id, &self.table_name).await? {
+                // It ended elsewhere while the handler ran. Writing it would bring it
+                // back.
+                session.clear();
+                session.destroy();
+                return Ok(Settlement::Replaced);
+            }
+            // A request that changed nothing has nothing to write, and what it holds is
+            // out of date if the row has been written since it was read.
+            if before.snapshot.is_some()
+                && before.snapshot == snapshot(session)
+                && (before.joined || client.load(&id, &self.table_name).await? != before.row)
+            {
+                return Ok(Settlement::Replaced);
+            }
+        } else if before.signed_in.is_some() && signed_in.is_some() {
+            // Signed in again: the identifier it is leaving is over.
+            self.mark_ended(client, &id).await?;
         }
         if session.get::<bool>(KEPT_KEY).is_none() {
             session.set(KEPT_KEY, true);
@@ -1457,9 +1606,11 @@ where
                     Err(error) => return stop.unavailable(&error).await,
                 }
             }
-            deadline.apply(&session, sent_cookie);
-            let kept = is_marked(&session);
-            let signed_in = session.get::<u64>(SIGNED_IN_KEY);
+            let readied = deadline.ready(client.as_ref(), &session, sent_cookie, stop.joined);
+            let before = match readied.await {
+                Ok(before) => before,
+                Err(error) => return stop.unavailable(&error).await,
+            };
             let handled = deadline.handle(inner, request, &session, turns, &stop);
             let mut response = handled.await?;
             // Writing now would keep what another request's sign-in stored under the
@@ -1473,7 +1624,7 @@ where
                 return stop.stop(Stopped::Replaced(response)).await;
             }
             if let Some(client) = &client {
-                match deadline.settle(client, &session, kept, signed_in).await {
+                match deadline.settle(client, &session, &before).await {
                     Ok(Settlement::WriteBack) => {}
                     Ok(Settlement::Replaced) => {
                         return stop.stop(Stopped::Replaced(response)).await;
@@ -1500,6 +1651,37 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_snapshot_tells_whether_a_session_was_changed() {
+        use tower::{Layer as _, ServiceExt as _};
+
+        let store = memory_store(&SessionOptions::development()).await.unwrap();
+        let service = SessionLayer::new(store).layer(tower::service_fn(
+            |request: http::Request<()>| async move {
+                let session = request
+                    .extensions()
+                    .get::<Session<SessionNullPool>>()
+                    .unwrap();
+                session.set("a", "one } , destroy: \" two");
+                let first = snapshot(session).expect("the Debug text of a session has changed");
+                let _ = session.get::<String>("a");
+                session.set("a", "one } , destroy: \" two");
+                assert_eq!(snapshot(session).unwrap(), first);
+                session.set("a", "three");
+                assert_ne!(snapshot(session).unwrap(), first);
+                session.set("a", "one } , destroy: \" two");
+                assert_eq!(snapshot(session).unwrap(), first);
+                session.set_longterm(true);
+                assert_ne!(snapshot(session).unwrap(), first);
+                session.set_longterm(false);
+                session.renew();
+                assert_ne!(snapshot(session).unwrap(), first);
+                Ok::<_, Infallible>(http::Response::new(String::new()))
+            },
+        ));
+        service.oneshot(http::Request::new(())).await.unwrap();
+    }
 
     #[test]
     fn fresh_ids_deduplicates_and_evicts_oldest_at_capacity() {
@@ -1544,6 +1726,7 @@ mod tests {
             table_name: "sessions".to_string(),
             fresh_ids: std::sync::Arc::default(),
             ids: Arc::default(),
+            row_lifetime_secs: 60,
             pool: std::marker::PhantomData,
         };
         let mut service = deadline.layer(tower::service_fn(|_req: http::Request<()>| async {
@@ -1591,6 +1774,7 @@ mod tests {
             table_name: "sessions".to_string(),
             fresh_ids: std::sync::Arc::default(),
             ids: Arc::default(),
+            row_lifetime_secs: 60,
             pool: std::marker::PhantomData,
         };
         assert_eq!(
@@ -1728,6 +1912,7 @@ mod tests {
             table_name: "sessions".to_string(),
             fresh_ids: Arc::default(),
             ids: Arc::default(),
+            row_lifetime_secs: 60,
             pool: PhantomData,
         };
         let mut service = deadline.layer(PendingService);
@@ -1789,6 +1974,7 @@ mod tests {
             table_name: "sessions".to_string(),
             fresh_ids: Arc::default(),
             ids: Arc::default(),
+            row_lifetime_secs: 60,
             pool: PhantomData,
         };
         let check_service = SessionLayer::new(mem_store).layer(tower::service_fn(
@@ -1869,6 +2055,7 @@ mod tests {
                 table_name: "sessions".to_string(),
                 fresh_ids: Arc::clone(&fresh_ids),
                 ids: Arc::default(),
+                row_lifetime_secs: 60,
                 pool: PhantomData,
             };
             let service = SessionLayer::new(db_store).layer(tower::service_fn(
