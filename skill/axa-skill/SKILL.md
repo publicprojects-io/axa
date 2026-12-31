@@ -663,7 +663,8 @@ settings with `axa::oidc::OidcSettings::from_env("APP")?`, build
 `guard.with_verifier(oidc_verifier)`. Once a registered verifier's `matches` returns
 `true` (by unverified JWT `iss` routing), any verification failure returns `401`
 immediately with zero fallthrough. Decoded JWKS keys stay behind a non-blocking `RwLock`
-while unknown-`kid` refetches coalesce behind a cooldown-gated refresh lock. A fetched key
+while unknown-`kid` refetches coalesce behind a cooldown-gated refresh lock, as does the
+refetch for a token with no `kid` that the one cached key refuses. A fetched key
 set with no usable key is refused, at boot by `discover`, and afterwards the last good keys
 stay in use. For PASETO
 key sets loaded from `_PASETO_KEYS_FILE` or a remote HTTPS endpoint with rotation

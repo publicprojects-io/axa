@@ -19,6 +19,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 pub use jsonwebtoken;
 use jsonwebtoken::{
     Algorithm, DecodingKey, Validation,
+    errors::ErrorKind,
     jwk::{AlgorithmParameters, JwkSet},
 };
 use serde::Deserialize;
@@ -735,22 +736,23 @@ impl OidcVerifier {
         Ok(())
     }
 
-    async fn refresh_if_needed(&self, kid: Option<&str>) {
+    /// Fetch the keys again, unless the cache holds one for `kid` in a set other than
+    /// `stale`, the set that has just refused the token.
+    async fn refresh_if_needed(&self, kid: Option<&str>, stale: Option<&Arc<PreparedJwks>>) {
         let Some(http) = self.http.as_ref() else {
             return;
         };
-        if self
-            .cached_keys()
-            .is_some_and(|keys| keys.lookup(kid).is_some())
-        {
+        let held = || {
+            self.cached_keys().is_some_and(|keys| {
+                keys.lookup(kid).is_some() && !stale.is_some_and(|stale| Arc::ptr_eq(stale, &keys))
+            })
+        };
+        if held() {
             return;
         }
         let mut last_fetched = Arc::clone(&self.refresh_lock).lock_owned().await;
         // Re-check after acquiring refresh_lock so concurrent callers coalesce onto one fetch.
-        if self
-            .cached_keys()
-            .is_some_and(|keys| keys.lookup(kid).is_some())
-        {
+        if held() {
             return;
         }
         if last_fetched.is_some_and(|when| when.elapsed() < self.settings.jwks_refresh_cooldown) {
@@ -783,6 +785,10 @@ impl OidcVerifier {
     /// Cryptographically verify a JWT bearer token and map its claims into
     /// [`authentication_verifier::Claims`].
     ///
+    /// The keys are fetched again, at most once in each `jwks_refresh_cooldown`, for a
+    /// `kid` the cache does not hold, or for a token with no `kid` that the one cached key
+    /// refuses.
+    ///
     /// # Errors
     ///
     /// Returns [`OidcError::Token`] for any malformed, unsupported-algorithm,
@@ -802,38 +808,72 @@ impl OidcVerifier {
             .cached_keys()
             .is_none_or(|keys| keys.lookup(requested_kid).is_none())
         {
-            self.refresh_if_needed(requested_kid).await;
+            self.refresh_if_needed(requested_kid, None).await;
         }
-        let key = {
-            let keys = self
+        let keys = self
+            .cached_keys()
+            .ok_or_else(|| OidcError::Token("provider keys are not available".to_string()))?;
+        let mut outcome = self.signed_claims(&keys, header.alg, requested_kid, token);
+        // With no `kid`, the one key held is tried whether or not it is the right one, so
+        // its refusal is the only sign that the provider has changed it.
+        if requested_kid.is_none() && outcome.as_ref().is_err_and(|refused| refused.wrong_key) {
+            self.refresh_if_needed(None, Some(&keys)).await;
+            if let Some(fresh) = self
                 .cached_keys()
-                .ok_or_else(|| OidcError::Token("provider keys are not available".to_string()))?;
-            let entry = keys
-                .lookup(requested_kid)
-                .ok_or_else(|| OidcError::Token("no key matches the token".to_string()))?;
-            match entry {
-                PreparedEntry::Valid(dk) => Arc::clone(dk),
-                PreparedEntry::Symmetric => {
-                    return Err(OidcError::Token(
-                        "symmetric keys are not accepted".to_string(),
-                    ));
-                }
-                PreparedEntry::Unusable(msg) => return Err(OidcError::Token(msg.clone())),
+                .filter(|fresh| !Arc::ptr_eq(fresh, &keys))
+            {
+                outcome = self.signed_claims(&fresh, header.alg, None, token);
             }
+        }
+        let claims = outcome.map_err(|refused| refused.error)?;
+        time_claims_are_numbers(&claims)?;
+        claims_from(&claims, &self.settings)
+    }
+
+    /// The claims of `token`, checked against the key that `keys` holds for `kid`.
+    fn signed_claims(
+        &self,
+        keys: &PreparedJwks,
+        algorithm: Algorithm,
+        kid: Option<&str>,
+        token: &str,
+    ) -> Result<Value, Refused> {
+        let wrong_key = |message: &str| Refused {
+            error: OidcError::Token(message.to_string()),
+            wrong_key: true,
+        };
+        let key = match keys.lookup(kid) {
+            Some(PreparedEntry::Valid(key)) => key,
+            Some(PreparedEntry::Symmetric) => {
+                return Err(wrong_key("symmetric keys are not accepted"));
+            }
+            Some(PreparedEntry::Unusable(message)) => return Err(wrong_key(message)),
+            None => return Err(wrong_key("no key matches the token")),
         };
 
-        let mut validation = Validation::new(header.alg);
+        let mut validation = Validation::new(algorithm);
         validation.set_issuer(&[&self.settings.issuer]);
         validation.set_audience(&self.settings.audiences);
         validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
         validation.validate_nbf = true;
         validation.leeway = LEEWAY_SECONDS;
 
-        let data = jsonwebtoken::decode::<Value>(token, &key, &validation)
-            .map_err(|error| OidcError::Token(format!("signature or claims rejected: {error}")))?;
-        time_claims_are_numbers(&data.claims)?;
-        claims_from(&data.claims, &self.settings)
+        jsonwebtoken::decode::<Value>(token, key, &validation)
+            .map(|data| data.claims)
+            .map_err(|error| Refused {
+                wrong_key: matches!(
+                    error.kind(),
+                    ErrorKind::InvalidSignature | ErrorKind::InvalidAlgorithm
+                ),
+                error: OidcError::Token(format!("signature or claims rejected: {error}")),
+            })
     }
+}
+
+/// Why a token was refused, and whether another key might accept it.
+struct Refused {
+    error: OidcError,
+    wrong_key: bool,
 }
 
 impl TokenVerifier for OidcVerifier {
@@ -1307,6 +1347,36 @@ mod tests {
                 "{useless}"
             );
         }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_token_with_no_kid_is_retried_once_the_keys_have_changed() {
+        let mut before = jwks_value();
+        before["keys"][0]["x"] = json!(OTHER_X);
+        before["keys"][0]["y"] = json!(OTHER_Y);
+        before["keys"][0].as_object_mut().unwrap().remove("kid");
+        let published = Arc::new(std::sync::Mutex::new(before));
+        let (issuer, server) = published_provider(Arc::clone(&published)).await;
+        let cfg = OidcSettings::new(&issuer, vec!["svc".to_string()]).unwrap();
+        let verifier = OidcVerifier::discover(cfg).await.unwrap();
+        let token = mint(
+            &json!({"iss": issuer, "sub": "u1", "aud": "svc", "email_verified": true, "exp": FAR_FUTURE}),
+            None,
+        );
+
+        // The provider rotates to another key, still with no `kid`.
+        let mut after = jwks_value();
+        after["keys"][0].as_object_mut().unwrap().remove("kid");
+        *published.lock().unwrap() = after;
+
+        // Within the cooldown nothing is fetched.
+        assert!(verifier.verify(&token).await.is_err());
+        // Once it has passed, the callers that arrive together share one fetch.
+        *verifier.refresh_lock.lock().await = None;
+        let (first, second) = tokio::join!(verifier.verify(&token), verifier.verify(&token));
+        assert_eq!(first.unwrap().sub, "u1");
+        assert_eq!(second.unwrap().sub, "u1");
         server.abort();
     }
 
