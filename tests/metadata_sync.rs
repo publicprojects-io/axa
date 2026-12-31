@@ -1004,3 +1004,272 @@ fn feature_hygiene_and_redaction_contracts_hold() {
         );
     }
 }
+
+/// Every `#[ignore]` test of the root crate is run by a command CI runs, with the
+/// features it needs. One that none selects shows only as `ignored`, and guards nothing.
+#[cfg(unix)]
+#[test]
+fn every_ignored_root_test_is_run_by_ci() {
+    let root = repo_root();
+    let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
+    let cargo_toml = read("Cargo.toml");
+    let commands = ci_ignored_test_commands(root);
+
+    // Each test target's files: the modules of `main`, and the targets of their own.
+    let mut targets: Vec<(String, String, Vec<String>)> = Vec::new();
+    for (attributes, line) in items(&read("tests/main.rs")) {
+        if let Some(module) = line.strip_prefix("mod ").and_then(|m| m.strip_suffix(';')) {
+            targets.push(("main".into(), module.into(), cfgs(&attributes)));
+        }
+    }
+    for table in cargo_toml.split("[[test]]").skip(1) {
+        let name = table
+            .split_once("name = \"")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(name, _)| name.to_string())
+            .expect("a [[test]] name");
+        if name != "main" {
+            targets.push((name.clone(), name, Vec::new()));
+        }
+    }
+
+    let mut found = 0_usize;
+    let mut unrun = Vec::new();
+    for (target, file, module_cfgs) in &targets {
+        let source = read(&format!("tests/{file}.rs"));
+        let file_cfgs: Vec<String> = source
+            .split("#![cfg(")
+            .skip(1)
+            .map(|rest| rest.split_once(")]").expect("a closed cfg").0.to_string())
+            .collect();
+        for (attributes, line) in items(&source) {
+            if !attributes.iter().any(|a| a.starts_with("#[ignore")) {
+                continue;
+            }
+            let test = line
+                .split_once("fn ")
+                .and_then(|(_, rest)| rest.split_once('('))
+                .map(|(name, _)| name)
+                .expect("an ignored test function");
+            found += 1;
+            let path = if target == "main" {
+                format!("{file}::{test}")
+            } else {
+                test.to_string()
+            };
+            let mut needs = module_cfgs.clone();
+            needs.extend(file_cfgs.iter().cloned());
+            needs.extend(cfgs(&attributes));
+            let run = commands.iter().any(|command| {
+                (command.targets.is_empty() || command.targets.contains(target))
+                    && (command.filters.is_empty()
+                        || command.filters.iter().any(|f| path.contains(f.as_str())))
+                    && needs.iter().all(|cfg| cfg_holds(cfg, &command.features))
+            });
+            if !run {
+                unrun.push(format!("{target}: {path}"));
+            }
+        }
+    }
+    // A test in a file this did not read would pass unchecked.
+    let mut files = Vec::new();
+    collect_files(&root.join("tests"), "rs", &|_| false, &mut files);
+    let written = files
+        .iter()
+        .flat_map(|file| {
+            let source = std::fs::read_to_string(file).unwrap();
+            source
+                .lines()
+                .filter(|line| line.starts_with("#[ignore"))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .count();
+    assert_eq!(
+        found, written,
+        "an ignored test in a file of no known target"
+    );
+    assert!(
+        unrun.is_empty(),
+        "no command in bin/test-ignored that CI runs selects:\n{}",
+        unrun.join("\n")
+    );
+}
+
+/// What one `cargo test ... -- --ignored` of the root crate selects.
+#[cfg(unix)]
+struct TestCommand {
+    features: BTreeSet<String>,
+    targets: Vec<String>,
+    filters: Vec<String>,
+}
+
+/// The root crate's commands in the suites of `bin/test-ignored` that CI runs.
+#[cfg(unix)]
+fn ci_ignored_test_commands(root: &Path) -> Vec<TestCommand> {
+    let ci = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+    let suites: Vec<&str> = ci
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .filter_map(|line| line.split_once("bin/test-ignored "))
+        .filter_map(|(_, rest)| rest.split_whitespace().next())
+        .collect();
+    let listed = std::process::Command::new("sh")
+        .arg("bin/test-ignored")
+        .arg("--list")
+        .args(&suites)
+        .current_dir(root)
+        .output()
+        .expect("bin/test-ignored --list");
+    assert!(listed.status.success(), "{listed:?}");
+
+    let table = feature_table(&std::fs::read_to_string(root.join("Cargo.toml")).unwrap());
+    let mut commands = Vec::new();
+    for line in String::from_utf8(listed.stdout).unwrap().lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let Some(split) = words.iter().position(|word| *word == "--") else {
+            continue;
+        };
+        let (cargo, harness) = words.split_at(split);
+        if cargo.contains(&"-p") || !harness.contains(&"--ignored") {
+            continue;
+        }
+        let after = |flag: &str| {
+            cargo
+                .windows(2)
+                .filter(|pair| pair[0] == flag)
+                .map(|pair| pair[1].to_string())
+                .collect::<Vec<_>>()
+        };
+        let mut wanted: Vec<String> = after("--features")
+            .iter()
+            .flat_map(|list| list.split(',').map(str::to_string))
+            .collect();
+        if cargo.contains(&"--all-features") {
+            wanted.extend(table.keys().cloned());
+        }
+        let mut features = BTreeSet::new();
+        while let Some(feature) = wanted.pop() {
+            if let Some(implied) = table.get(&feature)
+                && features.insert(feature)
+            {
+                wanted.extend(implied.iter().cloned());
+            }
+        }
+        commands.push(TestCommand {
+            features,
+            targets: after("--test"),
+            filters: harness
+                .iter()
+                .filter(|word| !word.starts_with('-'))
+                .map(ToString::to_string)
+                .collect(),
+        });
+    }
+    assert!(!commands.is_empty(), "no root test command in {suites:?}");
+    commands
+}
+
+/// Each feature of `[features]`, with what it turns on.
+#[cfg(unix)]
+fn feature_table(cargo_toml: &str) -> BTreeMap<String, Vec<String>> {
+    let section = cargo_toml
+        .split_once("\n[features]\n")
+        .expect("[features]")
+        .1;
+    let section = section.split("\n[").next().unwrap_or(section);
+    let mut table = BTreeMap::new();
+    let mut name = String::new();
+    for line in section.lines().map(str::trim) {
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, _)) = line.split_once(" = [") {
+            name = key.to_string();
+            table.insert(name.clone(), Vec::new());
+        }
+        let quoted = line.split('"').skip(1).step_by(2);
+        table
+            .get_mut(&name)
+            .into_iter()
+            .for_each(|list| list.extend(quoted.clone().map(str::to_string)));
+    }
+    table
+}
+
+/// Each line of code in `source`, with the outer attributes written over it.
+#[cfg(unix)]
+fn items(source: &str) -> Vec<(Vec<String>, &str)> {
+    let mut found = Vec::new();
+    let mut attributes: Vec<String> = Vec::new();
+    let mut open: Option<String> = None;
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if open.is_none() && line.starts_with("#[") {
+            open = Some(String::new());
+        }
+        if let Some(mut attribute) = open.take() {
+            attribute.push_str(trimmed);
+            if attribute.matches('[').count() == attribute.matches(']').count() {
+                attributes.push(attribute);
+            } else {
+                open = Some(attribute);
+            }
+        } else if !trimmed.is_empty() && !trimmed.starts_with("//") {
+            found.push((std::mem::take(&mut attributes), line));
+        }
+    }
+    found
+}
+
+/// The predicates of the `#[cfg(..)]` attributes among `attributes`.
+#[cfg(unix)]
+fn cfgs(attributes: &[String]) -> Vec<String> {
+    attributes
+        .iter()
+        .filter_map(|a| a.strip_prefix("#[cfg(")?.strip_suffix(")]"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether a `cfg` predicate holds on Unix with `features` on. `axa_db` is chosen as
+/// `build.rs` chooses it.
+#[cfg(unix)]
+fn cfg_holds(predicate: &str, features: &BTreeSet<String>) -> bool {
+    let predicate = predicate.trim();
+    if predicate == "unix" {
+        return true;
+    }
+    if let Some((operator, rest)) = predicate.split_once('(') {
+        let rest = rest.strip_suffix(')').expect("a closed predicate");
+        // The brackets open at each character, so that only the outer commas split.
+        let mut open = Vec::new();
+        let mut parts = rest
+            .split(|c| {
+                match c {
+                    '(' => open.push(c),
+                    ')' => drop(open.pop()),
+                    _ => {}
+                }
+                c == ',' && open.is_empty()
+            })
+            .filter(|part| !part.trim().is_empty());
+        return match operator.trim() {
+            "all" => parts.all(|part| cfg_holds(part, features)),
+            "any" => parts.any(|part| cfg_holds(part, features)),
+            "not" => !parts.all(|part| cfg_holds(part, features)),
+            other => panic!("unknown cfg operator {other}"),
+        };
+    }
+    let (key, value) = predicate.split_once('=').expect("key = value");
+    let value = value.trim().trim_matches('"');
+    match key.trim() {
+        "feature" => features.contains(value),
+        "axa_db" => ["postgres", "mysql", "sqlite"]
+            .iter()
+            .flat_map(|db| ["sqlx", "seaorm", "diesel", "toasty"].map(|library| (db, library)))
+            .find(|(db, library)| features.contains(&format!("{db}-{library}")))
+            .is_some_and(|(db, library)| value == format!("{db}_{library}")),
+        other => panic!("unknown cfg key {other}"),
+    }
+}

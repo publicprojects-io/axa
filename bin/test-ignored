@@ -46,6 +46,7 @@ run_suite() {
       emit cargo test -p axa-idempotency-key -- --ignored --test-threads=1
       emit cargo test -p axa-audit-log -- --ignored --test-threads=1
       emit cargo test --features idempotency --test main -- --ignored --test-threads=1 idempotency::
+      emit cargo test --features audit-log,outbox --test main -- --ignored --test-threads=1 audit_outbox::
       ;;
     shared-rate-limit)
       emit cargo test -p axa-request-rate-limit --all-features --test shared -- --ignored --test-threads=1

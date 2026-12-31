@@ -1306,6 +1306,7 @@ AXA_TEST_DB_URL=postgres://... cargo test -p axa-web-session --all-features -- -
 AXA_TEST_DB_URL=postgres://... cargo test -p axa-idempotency-key -- --ignored --test-threads=1
 AXA_TEST_DB_URL=postgres://... cargo test -p axa-audit-log -- --ignored --test-threads=1
 AXA_TEST_DB_URL=postgres://... cargo test --features idempotency --test main -- --ignored --test-threads=1 idempotency::
+AXA_TEST_DB_URL=postgres://... cargo test --features audit-log,outbox --test main -- --ignored --test-threads=1 audit_outbox::
 AXA_TEST_MYSQL_URL=mysql://... cargo test -p axa-mysql-job-queue -- --ignored --test-threads=1
 AXA_TEST_MYSQL_URL=mysql://... cargo test -p axa-mysql-sqlx -- --ignored --test-threads=1
 AXA_TEST_MYSQL_URL=mysql://... cargo test -p axa-mysql-seaorm -- --ignored --test-threads=1
@@ -1319,6 +1320,10 @@ AXA_TEST_REDIS_URL=redis://... cargo test -p axa-redis-cache -- --ignored
 AXA_TEST_S3_URL=http://KEY:SECRET@host/bucket cargo test -p axa-storage-with-apache-arrow-and-aws --test storage -- --ignored
 AXA_TEST_DB_URL=postgres://... AXA_TEST_REDIS_URL=redis://... cargo test -p axa-request-rate-limit --all-features --test shared -- --ignored --test-threads=1
 ```
+
+`every_ignored_root_test_is_run_by_ci` checks that each `#[ignore]` test of `axa`, not of
+its subcrates, is selected, with the features it needs, by a command in a suite of
+`bin/test-ignored` that CI runs.
 
 A job of its own builds and tests the examples and the service template, which are
 standalone packages the workspace does not hold. The template builds against this
