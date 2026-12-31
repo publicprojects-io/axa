@@ -635,7 +635,8 @@ second fence, open the request's transaction with
 `axa_postgres_sqlx::begin_with(pool, &[("app.tenant", tenant.as_str())])` (or
 `begin_with_role(pool, "app_tenant", &[("app.tenant", tenant.as_str())])` when the pool
 connects as an owner/migrator role and drops privileges per transaction via
-`SET LOCAL ROLE`), or the same functions in `axa_postgres_seaorm` or `axa_postgres_toasty`, or call
+`SET LOCAL ROLE`, which from Postgres 16 needs a membership granted with the `SET`
+option), or the same functions in `axa_postgres_seaorm` or `axa_postgres_toasty`, or call
 `axa_postgres_diesel::set_local` / `set_local_with_role` first inside a Diesel transaction, run every query on it, and connect as (or assume) a role that is not a superuser and has no `BYPASSRLS`. Call
 `axa::db::require_row_security(&pool, &["todos"], &environment).await?` (or
 `require_row_security_for_role(&pool, "app_tenant", &["todos"], &environment).await?`) at boot, after

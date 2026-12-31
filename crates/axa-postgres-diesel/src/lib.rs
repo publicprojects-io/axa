@@ -940,7 +940,10 @@ pub async fn row_security_for_role<S: AsRef<str>>(
     let found: Vec<TargetRole> = diesel::sql_query(
         "SELECT rolname::text AS role,
                 rolsuper OR rolbypassrls AS bypasses,
-                pg_has_role(current_user, oid, 'MEMBER') AS can_set
+                CASE WHEN current_setting('server_version_num')::int >= 160000
+                     THEN pg_has_role(current_user, oid, 'SET')
+                     ELSE pg_has_role(current_user, oid, 'MEMBER')
+                END AS can_set
          FROM pg_roles WHERE rolname = $1",
     )
     .bind::<Text, _>(role)

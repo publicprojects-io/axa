@@ -101,7 +101,8 @@ service on either keeps the first fence only: the tenant in every query.
 current_user`, and `relforcerowsecurity` from `pg_class` for each table the service names.
 In 0.33.0 (T-216), `axa::db::require_row_security_for_role` and each crate's
 `row_security_for_role` added the same check for a target role assumed per transaction
-with `begin_with_role`, verifying `pg_has_role(current_user, role, 'USAGE')` as well as
+with `begin_with_role`, verifying that the pool's role may `SET ROLE` to it, `pg_has_role(current_user, role, 'SET')`
+from Postgres 16, where a member may lack that right, and `'MEMBER'` before, as well as
 `!rolsuper && !rolbypassrls` and `relforcerowsecurity`.
 Production refuses to boot when either fails. Development warns, so that a local
 superuser still works, but `axa-test` can run the isolation tests as a role the policies

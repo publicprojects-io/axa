@@ -878,6 +878,46 @@ async fn conn_deref_and_deref_mut_work_for_both_pooled_and_borrowed() {
     waiter.await.unwrap().unwrap();
 }
 
+/// Since Postgres 16 a member of a role may lack the right to `SET ROLE` to it, which
+/// is what `begin_with_role` needs.
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL, as a role that may create roles"]
+async fn row_security_for_role_refuses_a_member_that_may_not_set_the_role() {
+    use axa_postgres_sqlx::row_security_for_role;
+
+    let url = std::env::var("AXA_TEST_DB_URL").expect("AXA_TEST_DB_URL");
+    let admin = connect(&PoolConfig::new(url.as_str())).await.unwrap();
+    for statement in [
+        "DROP ROLE IF EXISTS axa_sqlx_unset_login",
+        "DROP ROLE IF EXISTS axa_sqlx_unset_target",
+        "CREATE ROLE axa_sqlx_unset_login LOGIN PASSWORD 'axa'",
+        "CREATE ROLE axa_sqlx_unset_target NOLOGIN",
+        "GRANT axa_sqlx_unset_target TO axa_sqlx_unset_login WITH SET FALSE",
+    ] {
+        sqlx::query(statement).execute(&admin).await.unwrap();
+    }
+
+    let (scheme, rest) = url.split_once("://").expect("postgres scheme");
+    let server = rest.rsplit_once('@').map_or(rest, |(_, server)| server);
+    let mut config = PoolConfig::new(format!("{scheme}://axa_sqlx_unset_login:axa@{server}"));
+    config.max_connections = 1;
+    let member = connect(&config).await.unwrap();
+
+    let refused = row_security_for_role(&member, "axa_sqlx_unset_target", &[""; 0])
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("cannot SET ROLE"), "{refused}");
+
+    sqlx::query("GRANT axa_sqlx_unset_target TO axa_sqlx_unset_login WITH SET TRUE")
+        .execute(&admin)
+        .await
+        .unwrap();
+    let allowed = row_security_for_role(&member, "axa_sqlx_unset_target", &[""; 0])
+        .await
+        .unwrap();
+    assert!(allowed.holds(), "{allowed:?}");
+}
+
 /// Read one Postgres v3 tagged message `(tag, payload)` from `stream`.
 fn read_pg_message(stream: &mut std::net::TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
     use std::io::Read as _;
