@@ -551,7 +551,7 @@
     },
     {
       "name": "axa-web-session",
-      "version": "0.4.2",
+      "version": "0.4.3",
       "description": "Web sessions over axum_session with cookie rotation at sign-in and concurrent request handling.",
       "feature": "session",
       "readme": "crates/axa-web-session/README.md"

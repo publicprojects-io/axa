@@ -50,7 +50,10 @@
 //! anonymous visitor is forgotten at the end of the request.
 //!
 //! - Call [`sign_in`] when someone signs in. It starts storing the session and
-//!   gives it a new identifier, so one planted beforehand is worthless.
+//!   gives it a new identifier, so one planted beforehand is worthless. Under
+//!   [`layer`] that identifier goes to the signing request alone, once its handler has
+//!   returned, and a request dropped before then signs nobody in. So call it in the
+//!   handler's own task, not in one it spawns.
 //! - Call [`sign_out`] when someone signs out. It ends the session on every replica
 //!   that shares the database: see [Replicas](#replicas).
 //! - A session in use stays alive past its [`SessionOptions::lifetime`], as each
@@ -71,8 +74,9 @@
 //! - A request dropped part way, as when a client goes away or a timeout ends it, does
 //!   not stop a later [`sign_out`] from deleting the session.
 //! - Requests sent at once with one cookie, as a page sends them, share the session, and
-//!   none ends it for the others. They take turns at reading it and at writing it, and
-//!   their handlers run together.
+//!   none ends it for the others. Where the session is signed in, they take turns at
+//!   reading it and at writing it, and their handlers run together. Where it is not,
+//!   they run one at a time: see [Requests at once](#requests-at-once).
 //! - A request still running when its session is signed out elsewhere does not write
 //!   the session back.
 //! - If sign-in replaces a stored session during another handler, the older response
@@ -84,6 +88,21 @@
 //! For predictable removal of expired rows, schedule `store.cleanup().await` for
 //! each database store and retry failures. The upstream sweeper runs for only one
 //! store per process and can stop after an error. Expired sessions remain invalid.
+//!
+//! # Requests at once
+//!
+//! Someone who plants a session in another's browser holds its cookie too, and can
+//! send it while that person signs in. So a process runs the requests of a stored
+//! session that is **not signed in** one at a time, handlers and all, and none of them
+//! sees what a sign-in stores. A visitor with no stored session is not held up. Keep
+//! such handlers short: one that waits a long time, as a long poll does, holds the
+//! others of its session until it answers, and one that calls this service again with
+//! the same cookie waits for itself.
+//!
+//! Where a session is **already signed in**, its handlers run together. If one calls
+//! [`sign_in`] again, the others get no new cookie and write nothing while it runs,
+//! but one still running can read what it stores. To change who is signed in, call
+//! [`sign_out`] in one request and [`sign_in`] in the next.
 //!
 //! # Forms
 //!
@@ -104,7 +123,7 @@ use std::{
     pin::{Pin, pin},
     sync::{
         Arc, Mutex, PoisonError, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -420,8 +439,38 @@ where
     session.set(STORED_KEY, true);
 }
 
+/// The request whose handler is running, as [`sign_in`] marks it.
+struct Signing {
+    /// The identifier its session came with.
+    id: String,
+    /// The lock for that identifier, which counts the sign-ins not yet over.
+    turns: Arc<IdTurns>,
+    asked: AtomicBool,
+}
+
+impl Signing {
+    fn ask(&self) {
+        if !self.asked.swap(true, Ordering::SeqCst) {
+            self.turns.signing.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn asked(&self) -> bool {
+        self.asked.load(Ordering::SeqCst)
+    }
+}
+
+tokio::task_local! {
+    /// The request whose handler is running in this task, under [`layer`].
+    static SIGNING: Arc<Signing>;
+}
+
 /// Start storing `session`, and give it a new identifier, so one planted before
 /// sign-in is worthless. Any form token from before is dropped too.
+///
+/// Under [`layer`] the new identifier is made once the handler has returned, and goes
+/// to this request alone, so call this in the handler's own task. A request dropped
+/// before then signs nobody in.
 pub fn sign_in<T>(session: &Session<T>)
 where
     T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
@@ -429,7 +478,20 @@ where
     persist(session);
     session.remove(CSRF_KEY);
     session.set(SIGNED_IN_KEY, now_ms());
-    session.renew();
+    // `renew` only flags the session, which other requests share, and the first of them to
+    // end would take the new identifier. So [`SignInDeadlineService`] sets the flag, for
+    // this request.
+    let id = session.get_session_id();
+    let deferred = SIGNING.try_with(|signing| {
+        let own = signing.id == id;
+        if own {
+            signing.ask();
+        }
+        own
+    });
+    if !deferred.is_ok_and(|own| own) {
+        session.renew();
+    }
 }
 
 /// End `session`, here and in the store. Its data is gone at once, and [`layer`]
@@ -565,6 +627,7 @@ where
         cookie_name: options.cookie_name.clone(),
         table_name: options.table_name.clone(),
         fresh_ids: Arc::clone(&options.fresh_ids),
+        ids: Arc::default(),
         pool: PhantomData,
     };
     let scope = SessionScope {
@@ -631,6 +694,99 @@ impl Turn {
         self.take().await;
         output
     }
+}
+
+/// The lock for one session identifier, shared by the requests now using it.
+struct IdTurns {
+    lock: Arc<AsyncMutex<()>>,
+    /// How many requests have signed in and not yet ended.
+    signing: AtomicUsize,
+    id: String,
+    ids: Ids,
+}
+
+/// The lock for each session identifier a running request uses.
+///
+/// The cookie a request sends names its session in more than one way, and requests of
+/// a store held in this process do not take turns by cookie, so this is by identifier.
+type Ids = Arc<Mutex<HashMap<String, Weak<IdTurns>>>>;
+
+impl Drop for IdTurns {
+    fn drop(&mut self) {
+        let mut ids = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
+        // Another may have taken the identifier up since the last hold on this one went.
+        if ids
+            .get(&self.id)
+            .is_some_and(|held| held.strong_count() == 0)
+        {
+            ids.remove(&self.id);
+        }
+    }
+}
+
+/// A request's turn at its session's identifier.
+struct IdTurn {
+    _guard: OwnedMutexGuard<()>,
+    turns: Arc<IdTurns>,
+}
+
+impl IdTurn {
+    async fn take(ids: &Ids, id: String) -> Self {
+        let turns = {
+            let mut held = ids.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(turns) = held.get(&id).and_then(Weak::upgrade) {
+                turns
+            } else {
+                let turns = Arc::new(IdTurns {
+                    lock: Arc::default(),
+                    signing: AtomicUsize::new(0),
+                    id: id.clone(),
+                    ids: Arc::clone(ids),
+                });
+                held.insert(id, Arc::downgrade(&turns));
+                turns
+            }
+        };
+        Self {
+            _guard: Arc::clone(&turns.lock).lock_owned().await,
+            turns,
+        }
+    }
+}
+
+/// Ends a request's sign-in, however the request ends.
+struct Unfinished<T>
+where
+    T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
+{
+    session: Session<T>,
+    signing: Arc<Signing>,
+}
+
+impl<T> Drop for Unfinished<T>
+where
+    T: DatabasePool + Clone + fmt::Debug + Sync + Send + 'static,
+{
+    fn drop(&mut self) {
+        if self.signing.asked() {
+            // Renewal moves the data. What is still here was not given a new identifier,
+            // as the request was dropped or failed, and must not be left signed in.
+            self.session.clear();
+            self.signing.turns.signing.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Marks a response whose request must not write its session, as another is signing in.
+#[derive(Clone, Copy)]
+struct Displaced;
+
+/// What a request holds until `axum_session` has finished with it. The fields drop in this
+/// order, so a sign-in is ended before the identifier is anyone else's turn.
+#[derive(Default)]
+struct End {
+    sign_in: Option<Box<dyn Send>>,
+    by_id: Option<IdTurn>,
 }
 
 /// The part of [`layer`] that runs `axum_session`, and decides how long what it holds in
@@ -817,6 +973,8 @@ struct Stop<B, A> {
     may_repeat: bool,
     /// Whether the session may have been in memory already, for a request still running.
     joined: bool,
+    // Before `turn`, so that it is dropped while the turn is still held.
+    end: Arc<Mutex<End>>,
     turn: Turn,
     slot: Arc<Mutex<Option<Stopped<B, A>>>>,
 }
@@ -826,6 +984,7 @@ impl<B, A> Clone for Stop<B, A> {
         Self {
             may_repeat: self.may_repeat,
             joined: self.joined,
+            end: Arc::clone(&self.end),
             turn: self.turn.clone(),
             slot: Arc::clone(&self.slot),
         }
@@ -833,6 +992,22 @@ impl<B, A> Clone for Stop<B, A> {
 }
 
 impl<B, A> Stop<B, A> {
+    /// Keep `by_id` until the request is over, or give up the one kept.
+    fn keep(&self, by_id: Option<IdTurn>) {
+        let given_up = {
+            let mut end = self.end.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::replace(&mut end.by_id, by_id)
+        };
+        drop(given_up);
+    }
+
+    fn keep_sign_in(&self, sign_in: Box<dyn Send>) {
+        self.end
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .sign_in = Some(sign_in);
+    }
+
     async fn stop<R>(&self, why: Stopped<B, A>) -> R {
         *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
         std::future::pending().await
@@ -937,6 +1112,7 @@ where
                 let stop = Stop::<B, Self::Response> {
                     may_repeat,
                     joined: hold.shared.read.swap(true, Ordering::SeqCst),
+                    end: Arc::default(),
                     turn,
                     slot: Arc::default(),
                 };
@@ -978,6 +1154,7 @@ pub struct SignInDeadline<T> {
     cookie_name: String,
     table_name: String,
     fresh_ids: Arc<Mutex<FreshIds>>,
+    ids: Ids,
     pool: PhantomData<fn() -> T>,
 }
 
@@ -990,6 +1167,7 @@ impl<T> Clone for SignInDeadline<T> {
             cookie_name: self.cookie_name.clone(),
             table_name: self.table_name.clone(),
             fresh_ids: Arc::clone(&self.fresh_ids),
+            ids: Arc::clone(&self.ids),
             pool: PhantomData,
         }
     }
@@ -1123,6 +1301,55 @@ where
         }
     }
 
+    /// Run the handler, and ask for the new identifier if it signed in. The response is
+    /// marked [`Displaced`] if another request's sign-in keeps this one from writing.
+    async fn handle<S, B, R>(
+        &self,
+        mut inner: S,
+        request: http::Request<B>,
+        session: &Session<T>,
+        turns: Arc<IdTurns>,
+        stop: &Stop<B, S::Response>,
+    ) -> Result<S::Response, S::Error>
+    where
+        S: Service<http::Request<B>, Response = http::Response<R>>,
+        S::Future: Send,
+    {
+        let together = session.get::<u64>(SIGNED_IN_KEY).is_some();
+        let signing = Arc::new(Signing {
+            id: session.get_session_id(),
+            turns: Arc::clone(&turns),
+            asked: AtomicBool::new(false),
+        });
+        stop.keep_sign_in(Box::new(Unfinished {
+            session: session.clone(),
+            signing: Arc::clone(&signing),
+        }));
+        let handler = SIGNING.scope(
+            Arc::clone(&signing),
+            async move { inner.call(request).await },
+        );
+        let mut response = if together {
+            stop.keep(None);
+            let response = stop.turn.pause(handler).await?;
+            stop.keep(Some(IdTurn::take(&self.ids, signing.id.clone()).await));
+            response
+        } else {
+            // A visitor's session may have been planted by someone who holds its cookie
+            // too. Nothing else sees it until this request has ended, so a sign-in made
+            // now is seen by this request alone.
+            handler.await?
+        };
+        if signing.asked() {
+            session.renew();
+        } else if turns.signing.load(Ordering::SeqCst) > 0
+            && session.get::<bool>(SIGNED_OUT_KEY).is_none()
+        {
+            response.extensions_mut().insert(Displaced);
+        }
+        Ok(response)
+    }
+
     /// Settle `session` with the database once the handler has run, before
     /// `axum_session` writes it. `kept` is whether it was in the database when the
     /// request began, and `signed_in` when it had been signed in by then.
@@ -1188,6 +1415,13 @@ where
                 (_, None) => return inner.call(request).await,
             };
             let client = session.get_store().client.clone();
+            let by_id = IdTurn::take(&deadline.ids, session.get_session_id()).await;
+            let turns = Arc::clone(&by_id.turns);
+            stop.keep(Some(by_id));
+            // Another request renewed the session while this one waited for it.
+            if !session.data_exists() && stop.may_repeat {
+                return stop.stop(Stopped::Again(request)).await;
+            }
             let mut old_cookie = sent_cookie && !is_marked(&session);
             if let Some(client) = &client
                 && old_cookie
@@ -1226,7 +1460,13 @@ where
             deadline.apply(&session, sent_cookie);
             let kept = is_marked(&session);
             let signed_in = session.get::<u64>(SIGNED_IN_KEY);
-            let mut response = stop.turn.pause(inner.call(request)).await?;
+            let handled = deadline.handle(inner, request, &session, turns, &stop);
+            let mut response = handled.await?;
+            // Writing now would keep what another request's sign-in stored under the
+            // identifier it is leaving. Signing out still ends the session.
+            if response.extensions_mut().remove::<Displaced>().is_some() {
+                return stop.stop(Stopped::Replaced(response)).await;
+            }
             // Renewal moves the data to a new id in this store. On another
             // replica only the missing database row tells us the old id is gone.
             if !session.data_exists() {
@@ -1303,6 +1543,7 @@ mod tests {
             cookie_name: "session".to_string(),
             table_name: "sessions".to_string(),
             fresh_ids: std::sync::Arc::default(),
+            ids: Arc::default(),
             pool: std::marker::PhantomData,
         };
         let mut service = deadline.layer(tower::service_fn(|_req: http::Request<()>| async {
@@ -1321,6 +1562,7 @@ mod tests {
         let stop = Stop::<(), http::Response<()>> {
             may_repeat: false,
             joined: false,
+            end: Arc::default(),
             turn,
             slot: Arc::default(),
         };
@@ -1348,6 +1590,7 @@ mod tests {
             cookie_name: "session".to_string(),
             table_name: "sessions".to_string(),
             fresh_ids: std::sync::Arc::default(),
+            ids: Arc::default(),
             pool: std::marker::PhantomData,
         };
         assert_eq!(
@@ -1484,6 +1727,7 @@ mod tests {
             cookie_name: "session".to_string(),
             table_name: "sessions".to_string(),
             fresh_ids: Arc::default(),
+            ids: Arc::default(),
             pool: PhantomData,
         };
         let mut service = deadline.layer(PendingService);
@@ -1544,6 +1788,7 @@ mod tests {
             cookie_name: "session".to_string(),
             table_name: "sessions".to_string(),
             fresh_ids: Arc::default(),
+            ids: Arc::default(),
             pool: PhantomData,
         };
         let check_service = SessionLayer::new(mem_store).layer(tower::service_fn(
@@ -1623,6 +1868,7 @@ mod tests {
                 cookie_name: "session".to_string(),
                 table_name: "sessions".to_string(),
                 fresh_ids: Arc::clone(&fresh_ids),
+                ids: Arc::default(),
                 pool: PhantomData,
             };
             let service = SessionLayer::new(db_store).layer(tower::service_fn(

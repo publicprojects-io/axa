@@ -604,8 +604,10 @@ every change.
 ## Authentication
 
 For browser sessions, use `axa::session::layer` and call `sign_in` when the user
-signs in. If a second handler is still using the previous session when sign-in
-replaces it, the layer leaves the new cookies alone. Keep session cookie handling
+signs in, in the handler's own task. Only that request gets the new identifier. A
+process runs the requests of a stored session that is not signed in one at a time,
+so keep their handlers short, and do not call the same service with the same cookie
+from one. To change who is signed in, sign out first, in a request of its own. Keep session cookie handling
 in the layer. Finish the request after `sign_out` and use a separate request to sign
 in again. Schedule `store.cleanup().await` for each database store and retry failures
 if expired rows must be removed on a schedule.

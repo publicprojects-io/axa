@@ -95,6 +95,24 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `zero_job_timeout_allows_completion_after_http_drains` so shutdown cannot
   fire between `claim` and `round`'s pre-execution refund check.
 
+## Subcrates - 2026-12-31
+
+`axa-web-session` 0.4.3, a security fix, with no new `axa`: `cargo update -p
+axa-web-session` takes it.
+
+### Security
+
+- `axa-web-session` 0.4.3: fixes how `sign_in` behaves beside other requests of
+  the same session. Upgrade. Under `layer`, only the request that calls
+  `sign_in` gets the new identifier, after its handler returns, and a request
+  dropped before then signs nobody in (`SES-18`).
+
+### Changed
+
+- `axa-web-session`: a process now runs the requests of a stored session that is
+  not signed in one at a time, handlers and all. Keep those handlers short, and
+  call `sign_in` in the handler's own task.
+
 ## [0.33.0] - 2026-12-30
 
 This release covers `axa` 0.33.0, `axa-test` 0.24.0, first releases of

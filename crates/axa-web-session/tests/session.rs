@@ -95,7 +95,7 @@ fn production() -> SessionOptions {
 }
 
 /// A browser: it sends the cookies it was given, from one address.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Browser {
     cookies: Vec<String>,
     ip: [u8; 4],
@@ -872,11 +872,14 @@ mod replicas {
         }
     }
 
-    /// What `/slow` waits on: it says it has begun, then waits to be let go.
+    /// What `/slow` waits on: it says it has begun, then waits to be let go. The `signed`
+    /// and `finish` pair does the same for `/sign-in-slow`, once it has signed in.
     #[derive(Clone, Default)]
     struct Gate {
         begun: Arc<Notify>,
         go: Arc<Notify>,
+        signed: Arc<Notify>,
+        finish: Arc<Notify>,
     }
 
     async fn replica<T>(client: Option<T>, options: &SessionOptions, gate: &Gate) -> Router
@@ -884,7 +887,17 @@ mod replicas {
         T: DatabasePool + Clone + std::fmt::Debug + Send + Sync + 'static,
     {
         let gate = gate.clone();
+        let signing = gate.clone();
         Router::new()
+            .route(
+                "/sign-in-slow",
+                get(move |session: Session<T>| async move {
+                    sign_in(&session);
+                    session.set("name", "ada");
+                    signing.signed.notify_one();
+                    signing.finish.notified().await;
+                }),
+            )
             .route(
                 "/put",
                 get(|session: Session<T>| async move {
@@ -955,10 +968,12 @@ mod replicas {
         slow
     }
 
-    async fn sign_in_during_request(app: &Router, login: &Router, gate: &Gate) {
+    /// `first` stores the session. A visitor's requests run one at a time in a process, so
+    /// only one already signed in can have a request running at a sign-in beside it.
+    async fn sign_in_during_request(app: &Router, login: &Router, gate: &Gate, first: &str) {
         let mut browser = Browser::new();
-        browser.get(app, "/raw").await;
-        assert_eq!(browser.get(app, "/read").await, "raw");
+        browser.get(app, first).await;
+        assert_ne!(browser.get(app, "/read").await, "");
         let mut old = browser.clone();
         let slow = start_slow(app, &browser, gate).await;
         browser.get(login, "/put").await;
@@ -987,13 +1002,162 @@ mod replicas {
         let gate = Gate::default();
         let options = options().cookie_name("crm");
         let memory = replica(None::<SessionNullPool>, &options, &gate).await;
-        sign_in_during_request(&memory, &memory, &gate).await;
+        sign_in_during_request(&memory, &memory, &gate, "/put").await;
 
         let rows = Rows::default();
         let first = replica(Some(rows.clone()), &options, &gate).await;
         let second = replica(Some(rows), &options, &gate).await;
-        sign_in_during_request(&first, &first, &gate).await;
-        sign_in_during_request(&first, &second, &gate).await;
+        sign_in_during_request(&first, &first, &gate, "/put").await;
+        sign_in_during_request(&first, &second, &gate, "/raw").await;
+    }
+
+    /// Start `/sign-in-slow` as `browser`, and answer once it has signed in.
+    async fn start_sign_in(
+        app: &Router,
+        browser: &Browser,
+        gate: &Gate,
+    ) -> tokio::task::JoinHandle<Browser> {
+        let (app, mut browser) = (app.clone(), browser.clone());
+        let login = tokio::spawn(async move {
+            browser.get(&app, "/sign-in-slow").await;
+            browser
+        });
+        gate.signed.notified().await;
+        login
+    }
+
+    /// Start `/read` as `browser`, and give it time to answer, if nothing holds it back.
+    async fn start_read(
+        app: &Router,
+        browser: &Browser,
+    ) -> tokio::task::JoinHandle<(String, Browser)> {
+        let (app, mut browser) = (app.clone(), browser.clone());
+        let read = tokio::spawn(async move {
+            let body = browser.get(&app, "/read").await;
+            (body, browser)
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        read
+    }
+
+    /// Whoever planted a visitor's session holds its cookie, and sends it while the victim
+    /// signs in. They must get neither what sign-in stores, nor the new cookie.
+    async fn planted_session_at_sign_in<T>(client: Option<T>)
+    where
+        T: DatabasePool + Clone + std::fmt::Debug + Send + Sync + 'static,
+    {
+        let gate = Gate::default();
+        let app = replica(client, &options(), &gate).await;
+        let mut planted = Browser::new();
+        planted.get(&app, "/raw").await;
+        // Sent twice over, the same cookie names the same session another way.
+        let mut doubled = planted.clone();
+        doubled.cookies.extend(planted.cookies.clone());
+        for attacker in [planted.clone(), doubled] {
+            let login = start_sign_in(&app, &planted, &gate).await;
+            let read = start_read(&app, &attacker).await;
+            gate.finish.notify_one();
+            let mut victim = login.await.unwrap();
+            let (body, mut attacker) = read.await.unwrap();
+            assert_ne!(body, "ada", "read during sign-in");
+            assert_ne!(attacker.get(&app, "/read").await, "ada", "kept a session");
+            assert_eq!(victim.get(&app, "/read").await, "ada", "lost the sign-in");
+            planted = Browser::new();
+            planted.get(&app, "/raw").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_planted_session_gains_nothing_from_a_sign_in() {
+        planted_session_at_sign_in(None::<SessionNullPool>).await;
+        planted_session_at_sign_in(Some(Rows::default())).await;
+    }
+
+    /// A sign-in that never answers must not leave the identifier it began with signed in,
+    /// for those waiting on it or those who come after.
+    async fn dropped_sign_in<T>(client: Option<T>)
+    where
+        T: DatabasePool + Clone + std::fmt::Debug + Send + Sync + 'static,
+    {
+        let gate = Gate::default();
+        let app = replica(client, &options(), &gate).await;
+        for first in ["/raw", "/add/basket"] {
+            let mut planted = Browser::new();
+            planted.get(&app, first).await;
+            let login = start_sign_in(&app, &planted, &gate).await;
+            let read = start_read(&app, &planted).await;
+            login.abort();
+            assert!(login.await.unwrap_err().is_cancelled());
+            let (body, mut attacker) = read.await.unwrap();
+            assert_ne!(body, "ada", "read by one waiting");
+            assert_ne!(attacker.get(&app, "/read").await, "ada", "left signed in");
+            assert_ne!(planted.get(&app, "/read").await, "ada", "left signed in");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_sign_in_signs_nobody_in() {
+        dropped_sign_in(None::<SessionNullPool>).await;
+        dropped_sign_in(Some(Rows::default())).await;
+    }
+
+    /// The same where the planted session is signed in already, so its requests run beside
+    /// the sign-in. One that ends first must not take the new cookie with it, nor keep what
+    /// the sign-in stored under the old identifier.
+    async fn planted_signed_in_session<T>(client: Option<T>)
+    where
+        T: DatabasePool + Clone + std::fmt::Debug + Send + Sync + 'static,
+    {
+        let gate = Gate::default();
+        let app = replica(client, &options(), &gate).await;
+        for finishes in [true, false] {
+            let mut planted = Browser::new();
+            planted.get(&app, "/put").await;
+            planted.get(&app, "/rename").await;
+            let slow = start_slow(&app, &planted, &gate).await;
+            let login = start_sign_in(&app, &planted, &gate).await;
+            gate.go.notify_one();
+            let response = slow.await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let cookies: Vec<_> = response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .collect();
+            assert_eq!(cookies, ["theme=blue"]);
+            if finishes {
+                gate.finish.notify_one();
+                let mut victim = login.await.unwrap();
+                assert_eq!(victim.get(&app, "/read").await, "ada");
+                assert_eq!(planted.get(&app, "/read").await, "");
+            } else {
+                login.abort();
+                assert!(login.await.unwrap_err().is_cancelled());
+                assert_ne!(planted.get(&app, "/read").await, "ada");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sign_out_beside_a_sign_in_still_deletes_the_row() {
+        let (rows, gate) = (Rows::default(), Gate::default());
+        let app = replica(Some(rows.clone()), &options(), &gate).await;
+        let mut browser = Browser::new();
+        browser.get(&app, "/put").await;
+        let mut stolen = browser.clone();
+        let login = start_sign_in(&app, &browser, &gate).await;
+        browser.get(&app, "/sign-out").await;
+        assert_eq!(rows.all().len(), 0);
+        login.abort();
+        assert!(login.await.unwrap_err().is_cancelled());
+        assert_eq!(stolen.get(&app, "/read").await, "");
+        assert_eq!(rows.all().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_request_beside_a_sign_in_takes_neither_its_cookie_nor_its_data() {
+        planted_signed_in_session(None::<SessionNullPool>).await;
+        planted_signed_in_session(Some(Rows::default())).await;
     }
 
     #[cfg(feature = "postgres")]
@@ -1007,8 +1171,25 @@ mod replicas {
         let client = axa_web_session::SessionPgPool::from(pool.clone());
         let first = replica(Some(client.clone()), &options, &gate).await;
         let second = replica(Some(client), &options, &gate).await;
-        sign_in_during_request(&first, &second, &gate).await;
+        sign_in_during_request(&first, &second, &gate, "/raw").await;
         sqlx::query("DROP TABLE axa_test_sign_in")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    /// The store is named `crm_sessions`, as the other tests of these scenarios have it.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    #[ignore = "needs AXA_TEST_DB_URL"]
+    async fn a_sign_in_is_kept_to_its_own_request_on_postgres() {
+        let url = std::env::var("AXA_TEST_DB_URL").expect("AXA_TEST_DB_URL");
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let client = axa_web_session::SessionPgPool::from(pool.clone());
+        planted_session_at_sign_in(Some(client.clone())).await;
+        dropped_sign_in(Some(client.clone())).await;
+        planted_signed_in_session(Some(client)).await;
+        sqlx::query("DROP TABLE crm_sessions")
             .execute(&pool)
             .await
             .unwrap();
