@@ -506,6 +506,24 @@ const CODINGS: &[&str] = &[
     "zstd",
 ];
 
+/// Whether a weight, the `q=` part of an `accept-encoding` entry, asks for its coding:
+/// `None` where it is not a weight, which is `0` or `1` with at most three places, and
+/// no more than one. The compression layer reads them so.
+fn wanted_by(weight: &str) -> Option<bool> {
+    let weight = weight.trim().to_ascii_lowercase();
+    let value = weight.strip_prefix("q=")?;
+    let (whole, places) = value.split_once('.').unwrap_or((value, ""));
+    if places.len() > 3 || !places.bytes().all(|place| place.is_ascii_digit()) {
+        return None;
+    }
+    let none_set = places.bytes().all(|place| place == b'0');
+    match whole {
+        "0" => Some(!none_set),
+        "1" if none_set => Some(true),
+        _ => None,
+    }
+}
+
 /// Whether the `accept-encoding` lines in `headers` leave nothing this service can
 /// answer in, neither a coding of [`CODINGS`] nor the plain body.
 fn refuses_every_encoding(headers: &HeaderMap) -> bool {
@@ -522,21 +540,27 @@ fn refuses_every_encoding(headers: &HeaderMap) -> bool {
                 "x-gzip" => "gzip".to_string(),
                 coding => coding.to_string(),
             };
-            let weight = weight.trim().to_ascii_lowercase();
-            let weight: f32 = weight.strip_prefix("q=")?.parse().ok()?;
-            Some((coding, weight > 0.0_f32))
+            Some((coding, wanted_by(weight)?))
         })
         .collect();
-    let named = |coding: &str| {
-        let mut found = entries.iter().filter(|(name, _)| name == coding).peekable();
-        found.peek()?;
-        Some(found.any(|(_, wanted)| *wanted))
+    let answers = || std::iter::once("identity").chain(CODINGS.iter().copied());
+    let first = |coding: &str| {
+        entries
+            .iter()
+            .find(|(name, _)| name == coding)
+            .map(|(_, wanted)| *wanted)
     };
-    let any = named("*");
-    let coded = CODINGS
-        .iter()
-        .any(|coding| named(coding).or(any).unwrap_or(false));
-    !coded && !named("identity").or(any).unwrap_or(true)
+    // With a `*`, the compression layer takes the first entry of each coding, and the
+    // first `*` for one not named. Without, any entry that asks for a coding is enough,
+    // and the plain body goes unless it is refused.
+    if let Some(any) = first("*") {
+        !answers().any(|coding| first(coding).unwrap_or(any))
+    } else {
+        let asked = entries
+            .iter()
+            .any(|(name, wanted)| *wanted && answers().any(|coding| coding == name));
+        !asked && first("identity").is_some()
+    }
 }
 
 /// Drop an `accept-encoding` that nothing here can meet, as RFC 9110 section 12.5.3
@@ -1315,6 +1339,13 @@ mod tests {
             (&["gzip;q=0, br;q=0"], false),
             (&["identity;q=0, *"], false),
             (&["identity;q=0, gzip;q=x"], true),
+            (&["identity;q=0, gzip;q=1.5"], true),
+            (&["identity;q=0, gzip;q=1.0000"], true),
+            (&["identity;q=0, gzip;q=1."], false),
+            (&["identity;q=0, gzip;Q=0.001"], false),
+            (&["*;q=0, gzip;q=1.001"], true),
+            (&["*;q=0, gzip;q=0, gzip"], true),
+            (&["*;q=0, *"], true),
         ] {
             let mut headers = HeaderMap::new();
             for line in lines {
@@ -1329,7 +1360,28 @@ mod tests {
     #[tokio::test]
     async fn no_accept_encoding_turns_an_answer_into_a_406() {
         let app = apply(Router::new().route("/", get(an_error)), &compressing()).unwrap();
-        let weights = [None, Some("q=0"), Some("q=0.5"), Some("q=x")];
+        // The last two are no weights: above one, and with four places.
+        let weights = [
+            None,
+            Some("q=0"),
+            Some("q=0.5"),
+            Some("q=x"),
+            Some("q=1.5"),
+            Some("q=1.0000"),
+        ];
+        // A coding named twice, which the compression layer reads by its first entry
+        // where there is a `*`.
+        let repeated = [
+            "*;q=0, gzip;q=0, gzip",
+            "*;q=0, identity;q=0, identity",
+            "*;q=0, *",
+        ];
+        for accept in repeated {
+            let request = Request::get("/").header("accept-encoding", accept);
+            let request = request.body(Body::empty()).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{accept}");
+        }
         let mut tried = 0_usize;
         for identity in weights {
             for any in weights {
@@ -1361,7 +1413,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(tried, 256);
+        assert_eq!(tried, 1296);
         // One that can be met is met.
         let response = app
             .oneshot(
