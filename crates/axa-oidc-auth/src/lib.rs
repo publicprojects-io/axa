@@ -25,6 +25,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::Mutex;
+use tracing::Instrument as _;
 use url::{Host, Url};
 
 /// Default JWT claim read for caller roles when `{PREFIX}_OIDC_ROLES_CLAIM` is unset.
@@ -424,11 +425,14 @@ impl PreparedJwks {
 /// Decoded verification keys are cached behind an in-memory [`RwLock`] that is never
 /// held across network I/O, while unknown-`kid` JWKS refetches are serialized and
 /// cooldown-gated behind a separate async mutex so neither cache stampedes nor
-/// bogus-`kid` requests block concurrent verification of valid tokens.
+/// bogus-`kid` requests block concurrent verification of valid tokens. A refetch runs
+/// in a task of its own, so it finishes and stores the keys even when the request that
+/// started it is dropped.
 pub struct OidcVerifier {
     settings: OidcSettings,
-    keys: RwLock<Option<Arc<PreparedJwks>>>,
-    refresh_lock: Mutex<Option<Instant>>,
+    // Both shared with the refetch task, which outlives a caller that goes away.
+    keys: Arc<RwLock<Option<Arc<PreparedJwks>>>>,
+    refresh_lock: Arc<Mutex<Option<Instant>>>,
     http: Option<reqwest::Client>,
 }
 
@@ -522,6 +526,39 @@ async fn fetch_bounded_json<T: serde::de::DeserializeOwned>(
     Ok((parsed, max_age))
 }
 
+/// Fetch the provider's discovery document and then its JWKS.
+async fn fetch_keys(
+    http: &reqwest::Client,
+    issuer: &str,
+) -> Result<(JwkSet, Option<Duration>), OidcError> {
+    let discovery_raw = format!(
+        "{}/.well-known/openid-configuration",
+        issuer.trim_end_matches('/')
+    );
+    let discovery_url = validate_jwks_url(&discovery_raw)?;
+    let (doc, _): (DiscoveryDocument, _) =
+        fetch_bounded_json(http, discovery_url, "OIDC discovery document").await?;
+    if doc.issuer != issuer {
+        return Err(OidcError::Discovery(
+            "discovery document issuer does not match configured issuer".to_string(),
+        ));
+    }
+    let jwks_url = validate_jwks_url(&doc.jwks_uri)?;
+    fetch_bounded_json(http, jwks_url, "OIDC JWKS").await
+}
+
+/// Replace the cached keys with those of `jwk_set`.
+fn store_keys(
+    slot: &RwLock<Option<Arc<PreparedJwks>>>,
+    jwk_set: JwkSet,
+    max_age: Option<Duration>,
+) {
+    let prepared = Arc::new(PreparedJwks::from_jwk_set(jwk_set, max_age));
+    if let Ok(mut guard) = slot.write() {
+        *guard = Some(prepared);
+    }
+}
+
 impl OidcVerifier {
     /// Build a verifier whose keys are fetched lazily on first verification (or via
     /// [`OidcVerifier::ready`]).
@@ -539,8 +576,8 @@ impl OidcVerifier {
         let http = build_http_client(settings.request_timeout)?;
         Ok(Self {
             settings,
-            keys: RwLock::new(None),
-            refresh_lock: Mutex::new(None),
+            keys: Arc::new(RwLock::new(None)),
+            refresh_lock: Arc::new(Mutex::new(None)),
             http: Some(http),
         })
     }
@@ -556,8 +593,8 @@ impl OidcVerifier {
         let Some(http) = verifier.http.as_ref() else {
             return Ok(verifier);
         };
-        let (keys, max_age) = verifier.fetch_keys(http).await?;
-        verifier.store_keys(keys, max_age);
+        let (keys, max_age) = fetch_keys(http, &verifier.settings.issuer).await?;
+        store_keys(&verifier.keys, keys, max_age);
         *verifier.refresh_lock.lock().await = Some(Instant::now());
         Ok(verifier)
     }
@@ -578,8 +615,8 @@ impl OidcVerifier {
         let prepared = Arc::new(PreparedJwks::from_jwk_set(keys, None));
         Ok(Self {
             settings,
-            keys: RwLock::new(Some(prepared)),
-            refresh_lock: Mutex::new(Some(Instant::now())),
+            keys: Arc::new(RwLock::new(Some(prepared))),
+            refresh_lock: Arc::new(Mutex::new(Some(Instant::now()))),
             http: None,
         })
     }
@@ -663,13 +700,6 @@ impl OidcVerifier {
         self.keys.read().ok().and_then(|guard| guard.clone())
     }
 
-    fn store_keys(&self, jwk_set: JwkSet, max_age: Option<Duration>) {
-        let prepared = Arc::new(PreparedJwks::from_jwk_set(jwk_set, max_age));
-        if let Ok(mut guard) = self.keys.write() {
-            *guard = Some(prepared);
-        }
-    }
-
     /// Check that the provider's discovery document and JWKS are reachable and valid.
     ///
     /// # Errors
@@ -680,30 +710,10 @@ impl OidcVerifier {
             return Ok(());
         };
         let mut fetched = self.refresh_lock.lock().await;
-        let (keys, max_age) = self.fetch_keys(http).await?;
-        self.store_keys(keys, max_age);
+        let (keys, max_age) = fetch_keys(http, &self.settings.issuer).await?;
+        store_keys(&self.keys, keys, max_age);
         *fetched = Some(Instant::now());
         Ok(())
-    }
-
-    async fn fetch_keys(
-        &self,
-        http: &reqwest::Client,
-    ) -> Result<(JwkSet, Option<Duration>), OidcError> {
-        let discovery_raw = format!(
-            "{}/.well-known/openid-configuration",
-            self.settings.issuer.trim_end_matches('/')
-        );
-        let discovery_url = validate_jwks_url(&discovery_raw)?;
-        let (doc, _): (DiscoveryDocument, _) =
-            fetch_bounded_json(http, discovery_url, "OIDC discovery document").await?;
-        if doc.issuer != self.settings.issuer {
-            return Err(OidcError::Discovery(
-                "discovery document issuer does not match configured issuer".to_string(),
-            ));
-        }
-        let jwks_url = validate_jwks_url(&doc.jwks_uri)?;
-        fetch_bounded_json(http, jwks_url, "OIDC JWKS").await
     }
 
     async fn refresh_if_needed(&self, kid: Option<&str>) {
@@ -716,7 +726,7 @@ impl OidcVerifier {
         {
             return;
         }
-        let mut last_fetched = self.refresh_lock.lock().await;
+        let mut last_fetched = Arc::clone(&self.refresh_lock).lock_owned().await;
         // Re-check after acquiring refresh_lock so concurrent callers coalesce onto one fetch.
         if self
             .cached_keys()
@@ -728,15 +738,27 @@ impl OidcVerifier {
             return;
         }
         *last_fetched = Some(Instant::now());
-        match self.fetch_keys(http).await {
-            Ok((keys, max_age)) => self.store_keys(keys, max_age),
-            Err(error) => {
-                tracing::error!(
-                    issuer = %self.settings.issuer,
-                    %error,
-                    "oidc_jwks_refresh_failed"
-                );
+        // In a task of its own: the cooldown is spent by now, so a request that is
+        // dropped must not take the fetch with it. The task holds the lock, so other
+        // callers still wait for this one fetch.
+        let http = http.clone();
+        let issuer = self.settings.issuer.clone();
+        let slot = Arc::clone(&self.keys);
+        let fetch = async move {
+            let _held = last_fetched;
+            match fetch_keys(&http, &issuer).await {
+                Ok((keys, max_age)) => store_keys(&slot, keys, max_age),
+                Err(error) => {
+                    tracing::error!(%issuer, %error, "oidc_jwks_refresh_failed");
+                }
             }
+        };
+        if let Err(error) = tokio::spawn(fetch.in_current_span()).await {
+            tracing::error!(
+                issuer = %self.settings.issuer,
+                %error,
+                "oidc_jwks_refresh_failed"
+            );
         }
     }
 
@@ -1755,6 +1777,74 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         (issuer, server)
+    }
+
+    #[tokio::test]
+    async fn a_dropped_caller_does_not_cancel_the_key_refetch() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let app = Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                get({
+                    let issuer = issuer.clone();
+                    move || {
+                        let issuer = issuer.clone();
+                        async move {
+                            Json(json!({ "issuer": issuer, "jwks_uri": format!("{issuer}/jwks") }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/jwks",
+                get({
+                    let arrived = Arc::clone(&arrived);
+                    let release = Arc::clone(&release);
+                    move || {
+                        let hits = Arc::clone(&hits);
+                        let arrived = Arc::clone(&arrived);
+                        let release = Arc::clone(&release);
+                        async move {
+                            let mut doc = jwks_value();
+                            if hits.fetch_add(1, Ordering::SeqCst) > 0 {
+                                // The rotated set, held back until the first caller has gone.
+                                arrived.notify_one();
+                                release.notified().await;
+                                doc["keys"][0]["kid"] = json!("k2");
+                            }
+                            Json(doc)
+                        }
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let cfg = OidcSettings::new(&issuer, vec!["svc".to_string()]).unwrap();
+        let verifier = Arc::new(OidcVerifier::discover(cfg).await.unwrap());
+        // The cooldown since discovery has passed.
+        *verifier.refresh_lock.lock().await = None;
+
+        let token = mint(
+            &json!({"iss": issuer, "sub": "u2", "aud": "svc", "email_verified": true, "exp": FAR_FUTURE}),
+            Some("k2"),
+        );
+        let first = tokio::spawn({
+            let verifier = Arc::clone(&verifier);
+            let token = token.clone();
+            async move { verifier.verify(&token).await }
+        });
+        arrived.notified().await;
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        release.notify_one();
+
+        assert_eq!(verifier.verify(&token).await.unwrap().sub, "u2");
+        server.abort();
     }
 
     #[tokio::test]
