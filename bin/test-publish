@@ -41,10 +41,17 @@ esac
         self.stub("cargo", """
 case "$*" in
     "pkgid -p axa") echo 'axa@1.2.3' ;;
-    "publish "*) test "$FAIL_PUBLISH" != yes ;;
+    "publish "*)
+        if [ "$*" = "publish -p $LIMITED" ] && [ ! -f limited ]; then
+            touch limited
+            echo 'error: status 429 Too Many Requests'
+            exit 1
+        fi
+        test "$FAIL_PUBLISH" != yes ;;
     *) exit 2 ;;
 esac
 """)
+        self.stub("sleep", "")
 
     def stub(self, name, command):
         script = self.bin / name
@@ -84,6 +91,13 @@ esac
         self.assertLess(calls.index("gh run list"), calls.index(" tag -v "))
         self.assertLess(calls.index(" tag -v "), calls.index("cargo publish"))
         self.assertLess(calls.index("cargo publish -p axa-test"), calls.index("git push"))
+
+    def test_a_429_for_axa_is_waited_out(self):
+        result, calls = self.release(LIMITED="axa")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls.count("cargo publish -p axa\n"), 2)
+        self.assertIn("sleep 70", calls)
+        self.assertLess(calls.index("sleep 70"), calls.index("cargo publish -p axa-test"))
 
 
 if __name__ == "__main__":

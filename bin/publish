@@ -158,40 +158,44 @@ sign_tag() {
   fi
 }
 
+# Publish the crate $1, passing cargo the flags after it. A 429 from crates.io is waited
+# out, and a version already there is skipped.
+publish_crate() {
+  name=$1
+  shift
+  echo "== publish: $name"
+  try=1
+  while :; do
+    if out=$(cargo publish -p "$name" "$@" 2>&1); then
+      echo "$out" | tail -2
+      return 0
+    elif echo "$out" | grep -q 'already exists'; then
+      echo "$name is already published; skipping"
+      return 0
+    elif echo "$out" | grep -q '429 Too Many Requests' && [ "$try" -lt 10 ]; then
+      echo "crates.io asked for a pause (attempt $try); waiting 70 s"
+      try=$((try + 1))
+      sleep 70
+    else
+      echo "$out" | tail -20 >&2
+      echo "$name did not publish; stopping" >&2
+      exit 1
+    fi
+  done
+}
+
 publish_all() {
   trap 'git checkout -- Cargo.lock; echo "restored Cargo.lock"' EXIT
   # A compiler cache between cargo and rustc can stall a long run of package builds.
   export RUSTC_WRAPPER=""
 
   for crate in $order; do
-    echo "== publish: $crate"
-    try=1
-    while :; do
-      if out=$(cargo publish -p "$crate" --locked 2>&1); then
-        echo "$out" | tail -2
-        break
-      elif echo "$out" | grep -q 'already exists'; then
-        echo "$crate is already published; skipping"
-        break
-      elif echo "$out" | grep -q '429 Too Many Requests' && [ "$try" -lt 10 ]; then
-        echo "crates.io asked for a pause (attempt $try); waiting 70 s"
-        try=$((try + 1))
-        sleep 70
-      else
-        echo "$out" | tail -20 >&2
-        echo "$crate did not publish; stopping" >&2
-        exit 1
-      fi
-    done
+    publish_crate "$crate" --locked
   done
 
   echo "== dry run: axa"
   cargo publish --dry-run -p axa
-  echo "== publish: axa"
-  if ! out=$(cargo publish -p axa 2>&1); then
-    echo "$out" | grep -q 'already exists' || { echo "$out" | tail -20 >&2; exit 1; }
-    echo "axa is already published; skipping"
-  fi
+  publish_crate axa
 
   echo "== publish: axa-test"
   for try in 1 2 3 4 5 6 7 8 9 10; do
