@@ -744,6 +744,9 @@ async fn fragment_uri_empty_truncate_and_closed_pool_migration_lock_fail_cleanly
     assert!(uri.contains("application_name=axa_test"), "{uri}");
 
     let db = database().await;
+    axa_postgres_seaorm::verify_transaction_locals(&db)
+        .await
+        .unwrap();
     truncate(&db, &[""; 0]).await.unwrap();
     db.close_by_ref().await.unwrap();
     assert!(migrate::<EmptyMigrator>(&db).await.is_err());

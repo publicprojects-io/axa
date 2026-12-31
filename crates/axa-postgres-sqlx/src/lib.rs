@@ -599,8 +599,61 @@ impl RowSecurity {
     }
 }
 
-/// Ask Postgres whether row-level security can apply to `pool`'s role, and whether
-/// each of `tables`, such as `todos` or `app.todos`, has it enabled and forced.
+/// Verify that transaction-local settings (`set_config(..., true)`) persist across
+/// separate statements in a transaction and reset when the transaction ends.
+///
+/// A connection pooler in statement mode (`pool_mode = statement` in `PgBouncer` or
+/// `Odyssey`) dispatches consecutive statements to different backend connections or
+/// resets session state between statements, silently breaking Postgres row-level
+/// security policies that read `current_setting('app.tenant', true)`. [`row_security`]
+/// and [`row_security_for_role`] run this check automatically so multi-tenant services
+/// refuse to boot behind a statement-mode pooler.
+///
+/// # Errors
+///
+/// [`sqlx::Error::Configuration`] when a transaction-local canary disappears between
+/// statements or leaks past rollback, or any database error from the probe queries.
+pub async fn verify_transaction_locals(pool: &PgPool) -> Result<(), sqlx::Error> {
+    use sqlx::Connection as _;
+
+    static NEXT_CANARY: AtomicU64 = AtomicU64::new(1);
+    let canary = format!("axa-tx-{}", NEXT_CANARY.fetch_add(1, Ordering::Relaxed));
+    let mut connection = pool.acquire().await?;
+    let mut tx = connection.begin().await?;
+    sqlx::query("SELECT set_config('axa.tx_canary', $1, true)")
+        .bind(&canary)
+        .execute(&mut *tx)
+        .await?;
+    let observed: String =
+        sqlx::query_scalar("SELECT COALESCE(current_setting('axa.tx_canary', true), '')")
+            .fetch_one(&mut *tx)
+            .await?;
+    tx.rollback().await?;
+    if observed != canary {
+        return Err(sqlx::Error::Configuration(
+            "transaction-local settings did not persist across statements; \
+             check for a connection pooler in statement mode"
+                .into(),
+        ));
+    }
+    let after: String =
+        sqlx::query_scalar("SELECT COALESCE(current_setting('axa.tx_canary', true), '')")
+            .fetch_one(&mut *connection)
+            .await?;
+    if after == canary {
+        return Err(sqlx::Error::Configuration(
+            "transaction-local settings persisted after rollback; \
+             connection state is not transaction-scoped"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Ask Postgres whether row-level security can apply to `pool`'s role, whether
+/// transaction-local settings persist across statements (catching statement-mode
+/// connection poolers), and whether each of `tables`, such as `todos` or `app.todos`,
+/// has it enabled and forced.
 ///
 /// A policy does nothing for a superuser or a role with `BYPASSRLS`, and nothing for a
 /// table's owner unless the table has `FORCE ROW LEVEL SECURITY`. Each failure is
@@ -609,11 +662,13 @@ impl RowSecurity {
 ///
 /// # Errors
 ///
-/// Any error from the queries.
+/// [`sqlx::Error::Configuration`] when transaction-local settings do not persist across
+/// statements, or any error from the queries.
 pub async fn row_security<S: AsRef<str>>(
     pool: &PgPool,
     tables: &[S],
 ) -> Result<RowSecurity, sqlx::Error> {
+    verify_transaction_locals(pool).await?;
     let role = sqlx::query(
         "SELECT current_user::text AS role, rolsuper OR rolbypassrls AS bypasses
          FROM pg_roles WHERE rolname = current_user",
@@ -661,6 +716,7 @@ pub async fn row_security_for_role<S: AsRef<str>>(
             "invalid role name: {role}"
         )));
     }
+    verify_transaction_locals(pool).await?;
     let Some(found) = sqlx::query(
         "SELECT rolname::text AS role,
                 rolsuper OR rolbypassrls AS bypasses,

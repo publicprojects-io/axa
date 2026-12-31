@@ -290,10 +290,48 @@ use axa_mysql_toasty::toasty as toasty_models;
 #[cfg(axa_db = "postgres_toasty")]
 use axa_postgres_toasty::toasty as toasty_models;
 
+/// Verify that Postgres transaction-local settings (`set_config(..., true)`) persist
+/// across statements in a transaction and clear once it ends, catching statement-mode
+/// connection poolers (`PgBouncer` / `Odyssey` with `pool_mode = statement`).
+///
+/// [`require_row_security`] and [`require_row_security_for_role`] run this probe
+/// automatically; call it directly when a service relies on transaction-local settings
+/// outside row-level security.
+///
+/// # Errors
+///
+/// Fails when transaction-local settings disappear between statements, persist past
+/// rollback, or the database cannot be queried.
+#[cfg(any(
+    axa_db = "postgres_sqlx",
+    axa_db = "postgres_seaorm",
+    axa_db = "postgres_diesel",
+    axa_db = "postgres_toasty"
+))]
+pub async fn verify_transaction_locals(pool: &crate::context::Db) -> Result<()> {
+    #[cfg(axa_db = "postgres_sqlx")]
+    return axa_postgres_sqlx::verify_transaction_locals(pool)
+        .await
+        .map_err(Into::into);
+    #[cfg(axa_db = "postgres_seaorm")]
+    return axa_postgres_seaorm::verify_transaction_locals(pool)
+        .await
+        .map_err(Into::into);
+    #[cfg(axa_db = "postgres_diesel")]
+    return axa_postgres_diesel::verify_transaction_locals(pool)
+        .await
+        .map_err(Into::into);
+    #[cfg(axa_db = "postgres_toasty")]
+    return axa_postgres_toasty::verify_transaction_locals(pool)
+        .await
+        .map_err(Into::into);
+}
+
 /// Refuse to serve where Postgres row-level security cannot keep tenants apart: the
-/// pool's role is a superuser or has `BYPASSRLS`, or one of `tables` lacks row-level
-/// security or `FORCE ROW LEVEL SECURITY`. Call it at boot, after migrating, naming
-/// each table a policy guards. It works with whichever Postgres crate
+/// pool's role is a superuser or has `BYPASSRLS`, a statement-mode connection pooler
+/// drops transaction-local settings between statements, or one of `tables` lacks
+/// row-level security or `FORCE ROW LEVEL SECURITY`. Call it at boot, after migrating,
+/// naming each table a policy guards. It works with whichever Postgres crate
 /// [`crate::AppContext::db`] holds.
 ///
 /// A production-like environment fails, so a misconfigured deployment never serves

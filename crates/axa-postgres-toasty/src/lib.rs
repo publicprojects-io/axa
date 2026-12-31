@@ -798,14 +798,69 @@ fn first_record(rows: &[Value]) -> Option<&[Value]> {
     }
 }
 
-/// Ask Postgres whether row-level security can apply to `pool`'s role, and whether
-/// each of `tables`, such as `todos` or `app.todos`, has it enabled and forced. Call it
-/// at boot, after migrating, and refuse to serve when it does not hold.
+/// Verify that transaction-local settings (`set_config(..., true)`) persist across
+/// separate statements in a transaction and reset when the transaction ends.
+///
+/// A connection pooler in statement mode (`pool_mode = statement` in `PgBouncer` or
+/// `Odyssey`) dispatches consecutive statements to different backend connections or
+/// resets session state between statements, silently breaking Postgres row-level
+/// security policies that read `current_setting('app.tenant', true)`. [`row_security`]
+/// and [`row_security_for_role`] run this check automatically so multi-tenant services
+/// refuse to boot behind a statement-mode pooler.
 ///
 /// # Errors
 ///
-/// Any error from the queries.
+/// An invalid-statement error when a transaction-local canary disappears between
+/// statements or leaks past rollback, or any database error from the probe queries.
+pub async fn verify_transaction_locals(pool: &Pool) -> Result<(), Error> {
+    static NEXT_CANARY: AtomicU64 = AtomicU64::new(1);
+    let canary = format!("axa-tx-{}", NEXT_CANARY.fetch_add(1, Ordering::Relaxed));
+    let mut db = pool.clone();
+    let mut tx = db.transaction().await?;
+    toasty::sql::query("SELECT set_config('axa.tx_canary', $1, true)")
+        .bind(canary.as_str())
+        .exec(&mut tx)
+        .await?;
+    let rows = toasty::sql::query("SELECT COALESCE(current_setting('axa.tx_canary', true), '')")
+        .column_types([Type::String])
+        .exec(&mut tx)
+        .await?;
+    let observed = match first_record(&rows) {
+        Some([Value::String(value)]) => value.clone(),
+        _ => String::new(),
+    };
+    tx.rollback().await?;
+    if observed != canary {
+        return Err(Error::invalid_statement(
+            "transaction-local settings did not persist across statements; \
+             check for a connection pooler in statement mode",
+        ));
+    }
+    let rows = toasty::sql::query("SELECT COALESCE(current_setting('axa.tx_canary', true), '')")
+        .column_types([Type::String])
+        .exec(&mut db)
+        .await?;
+    if matches!(first_record(&rows), Some([Value::String(after)]) if after == &canary) {
+        return Err(Error::invalid_statement(
+            "transaction-local settings persisted after rollback; \
+             connection state is not transaction-scoped",
+        ));
+    }
+    Ok(())
+}
+
+/// Ask Postgres whether row-level security can apply to `pool`'s role, whether
+/// transaction-local settings persist across statements (catching statement-mode
+/// connection poolers), and whether each of `tables`, such as `todos` or `app.todos`,
+/// has it enabled and forced. Call it at boot, after migrating, and refuse to serve
+/// when it does not hold.
+///
+/// # Errors
+///
+/// An invalid-statement error when transaction-local settings do not persist across
+/// statements, or any error from the queries.
 pub async fn row_security<S: AsRef<str>>(pool: &Pool, tables: &[S]) -> Result<RowSecurity, Error> {
+    verify_transaction_locals(pool).await?;
     let mut db = pool.clone();
     let rows = toasty::sql::query(
         "SELECT current_user::text AS role, rolsuper OR rolbypassrls AS bypasses
@@ -858,6 +913,7 @@ pub async fn row_security_for_role<S: AsRef<str>>(
             "invalid role name: {role}"
         )));
     }
+    verify_transaction_locals(pool).await?;
     let mut db = pool.clone();
     let rows = toasty::sql::query(
         "SELECT rolname::text AS role,

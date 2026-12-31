@@ -15,63 +15,72 @@ principles P-1 to P-10.
 
 ### Immediate improvements shipped on `main` (post-0.33.0, semver-compatible)
 
-1. **Scalability & DoS resilience in `axa-oidc-auth` (OIDC-4).** Replaced the single
-   `tokio::sync::Mutex` around `JwkSet` (which held an exclusive async lock across up to
-   10 seconds of outbound HTTP discovery/JWKS I/O whenever an unauthenticated request
-   carried an unknown `kid`, and re-parsed `DecodingKey::from_jwk` on every request) with
-   pre-decoded `PreparedJwks` behind a non-blocking `std::sync::RwLock` plus a separate
-   coalescing `refresh_lock` mutex. Cached valid tokens verify with zero network waits
-   even during a slow unknown-`kid` refresh.
-2. **Constant-memory streaming, `O(delta)` incremental verification, and atomic DDL in
-   `axa-audit-log` (ADL-3 to ADL-5).** Wrapped `AuditLog::setup` in one transaction
-   serialized by `pg_advisory_xact_lock` with `SET search_path = pg_catalog` and
-   `CREATE OR REPLACE TRIGGER` (closing the rolling-deploy unguarded trigger window and
-   multi-replica `XX000` DDL races), converted `verify_scope` from unbounded `fetch_all`
-   to bounded keyset pagination (`O(1)` memory), and added `verify_since` so periodic
-   verifiers check new entries from a witnessed `ChainHead` anchor in `O(delta)` time.
-3. **Fail-closed PASETO key-set loading (PST-21).** `load_verifier` and
-   `spawn_key_refresh` now reject key-set payloads that yield zero usable keys whenever
-   `!allow_empty_keys`, preserving inline boot fallback and preventing background refresh
-   from wiping live keys on malformed remote payloads, and reject URL fragments.
-4. **Complete explicit-pool lifecycle (T-115, TSK-5, TST-13) and subcrate error mappings
-   (ERR-24).** Carried `<D = Db>` across `TestApp<D = Db>`, `Task<D = Db>`,
-   `Tasks<D = Db>`, `BackgroundWorker<A, D = Db>`, `Queue::register_for`,
-   `queue::{job_for, enqueue_on_for}`, and `axa_test::{boot_test_for,
-   boot_test_with_for, request_for, request_with_for}`, and added `From<SecretError>`,
-   `From<AuditError>` (preserving `503 Retry-After` via `Error::Sqlx`), `From<OidcError>`,
-   and `From<KeyLoadError>` on `axa::Error`.
-5. **Specification and fuzz/benchmark assurance.** Resolved the duplicate `AUD-1`/`AUD-2`
-   requirement IDs in `spec/index.md` by numbering `axa-audit-log` as `ADL-1`–`ADL-5`,
-   added a duplicate-ID CI check in `tests/metadata_sync.rs`, added LibFuzzer targets
-   `oidc_token` and `audit_canonical`, and added Criterion benchmarks for `audit_log`.
+See [`spec/architecture-review/index.md`](spec/architecture-review/index.md) for the
+full five-axis assessment (architecture, integration, usability, scalability, and
+refactoring).
 
-### Next major improvements (`T-218` to `T-228` in `tasks.md`)
+1. **Scalability & DoS resilience in `axa-oidc-auth` (OIDC-4, OIDC-5, T-226).** Replaced
+   the single `tokio::sync::Mutex` around `JwkSet` (which held an exclusive async lock
+   across up to 10 seconds of outbound HTTP discovery/JWKS I/O whenever an
+   unauthenticated request carried an unknown `kid`, and re-parsed
+   `DecodingKey::from_jwk` on every request) with pre-decoded `PreparedJwks` behind a
+   non-blocking `std::sync::RwLock` plus a separate coalescing `refresh_lock` mutex.
+   Added `Cache-Control: max-age` parsing (`jwks_max_age`) and proactive
+   shutdown-aware `OidcVerifier::spawn_refresh`, plus `pub use jsonwebtoken`.
+2. **Constant-memory streaming, `O(delta)` incremental verification, atomic DDL, and
+   outbox witness composition in `axa-audit-log` (ADL-3 to ADL-5, T-223).** Wrapped
+   `AuditLog::setup` in one transaction serialized by `pg_advisory_xact_lock` with
+   `SET search_path = pg_catalog` and `CREATE OR REPLACE TRIGGER`, converted
+   `verify_scope` from unbounded `fetch_all` to bounded keyset pagination (`O(1)`
+   memory), added `verify_since`, and added the live `AuditLog` + `Outbox` witness
+   checkpoint integration test (`tests/audit_outbox.rs`).
+3. **Statement-mode connection pooler detection across all four Postgres adapters
+   (SQX-17, SOR-9, DSL-11, TOA-9, DB-9, T-222).** Added `verify_transaction_locals`
+   (invoked automatically by `row_security` and `row_security_for_role` across `sqlx`,
+   `seaorm`, `diesel`, and `toasty`, and exposed on `axa::db`), proving in one
+   `BEGIN ... ROLLBACK` probe that `set_config(..., true)` survives across round-trips
+   and clears on transaction end, with a live TCP statement-mode proxy test.
+4. **Fail-closed PASETO key-set loading, re-exports, and cross-crate auth parity
+   (PST-21, KCK-25, T-218 part 1).** `load_verifier` and `spawn_key_refresh` reject
+   zero-key payloads when `!allow_empty_keys` and reject URL fragments;
+   `axa-paseto-auth` re-exports `authentication_verifier`; `tests/auth_parity.rs`
+   enforces identical security contracts across `axa-paseto-auth` (+ `axa-oidc-auth`)
+   and `axa-keycloak-auth`.
+5. **Complete explicit-pool lifecycle (T-115, TSK-5, TST-13), subcrate error mappings
+   (ERR-24), unified `service check` (CLI-21, T-225), connection saturation gauges
+   (SRV-26), and upgraded `examples/multi-tenant` (T-224).** Carried `<D = Db>` across
+   all boot/task/worker/queue/test helpers; added `From<{Secret,Audit,Oidc,KeyLoad}Error>`
+   on `axa::Error`; added `cli::check_with_extra` / `check_report_with_extra` +
+   `redacted_settings` on `OidcSettings`, `KeySetSource`, and `MacKeyRing`; added
+   `server::connection_stats()`; and upgraded `examples/multi-tenant` to showcase
+   PASETO + optional OIDC `Guard::with_verifier` and per-tenant same-transaction
+   `AuditLog` chaining.
+6. **Specification, CI stability, and fuzz/benchmark assurance.** Renumbered
+   `axa-audit-log` requirements to `ADL-1`–`ADL-5`, enforced requirement-ID uniqueness
+   in `tests/metadata_sync.rs`, widened sub-second idempotency lease test windows above
+   `IDM-18`'s `lease / 2` CI noise floor, added LibFuzzer targets `oidc_token` and
+   `audit_canonical`, and added Criterion benchmarks for `audit_log`.
 
-1. **Architecture & deduplication without hiding SQL (T-218, T-219).**
-   - `axa-postgres-job-queue`, `axa-mysql-job-queue`, and `axa-sqlite-job-queue` (~6,500
-     lines) duplicate pure validation, backoff, cron advancing, and supervision state
-     types three times. Extracting a zero-SQL `axa-job-queue-core` crate keeps every SQL
-     statement visible in each engine crate (P-1) while eliminating 3x bug-fix drift.
-   - `axa-keycloak-auth` (kept standalone by KCK-9) and `axa-paseto-auth` share copied
-     ABAC/path/tenant logic, and `axa-keycloak-auth` still pulls `jsonwebtoken` 9 (`ring`,
-     SRV-24). A parity conformance suite plus an assessment of moving `axa-keycloak-auth`
-     to `jsonwebtoken` 12 (`aws_lc_rs`) in a minor release would eliminate `ring` from
-     Keycloak builds.
-2. **Scalability & multi-tenant fairness (T-220, T-221, T-226).**
-   - Queue claiming and outbox relaying currently order by priority/id across all tenants;
-     per-tenant fair claiming prevents a single tenant queueing 100k jobs from starving
-     others (`spec/tenancy/index.md`, gated on P-2).
-   - Queue admission backpressure (`max_queued` / per-tenant queue budget answering `503`
-     with `Retry-After`, T-153/T-221) and proactive OIDC JWKS background refresh / HTTP
-     `Cache-Control` expiry awareness (T-226) remove remaining tail-latency spikes.
-3. **Security, integration, and usability (T-222 to T-225, T-227, T-228).**
-   - Boot-time detection of statement-mode connection poolers in `row_security` (T-222),
-     a compiled `ChainHead` -> `axa-transactional-outbox` + `verify_since` witness recipe
-     (T-223), upgrading `examples/multi-tenant` to demonstrate `begin_with_role`,
-     multi-verifier PASETO+OIDC `Guard`, and `axa-audit-log` together (T-224), subcrate
-     redacted preflight summaries in `service check` (T-225), recording `ARI-15` for
-     `Queue::limit` (T-155/T-227), and structured Keycloak `organization` claim extraction
-     (T-228).
+### Next major improvements (`T-218` to `T-235` in `tasks.md`)
+
+1. **Architecture & deduplication without hiding SQL (T-218 part 2, T-219, T-229, T-230).**
+   - Extract zero-SQL `axa-job-queue-core` shared across Postgres, MySQL, and SQLite
+     queues while keeping every SQL statement literal in each engine crate (P-1).
+   - Migrate `axa-keycloak-auth` from `axum-keycloak-auth` / `jsonwebtoken` 9 (`ring`)
+     onto `jsonwebtoken` 12 (`aws-lc-rs`) in a planned minor release (`SRV-24`).
+   - Add per-feature compile-time / dependency-count regression budgets (`T-229`) and a
+     Postgres adapter parity checklist (`T-230`).
+2. **Scalability & multi-tenant fairness (T-220, T-221, T-232, T-233).**
+   - Per-tenant fair job claiming and outbox scheduling (`T-220`, gated on P-2), bounded
+     queue admission (`max_queued` / `max_queued_per_tenant` -> `503 Retry-After`,
+     `T-221`), Postgres pool saturation gauges (`T-233`), and partitioned audit-log
+     archive handoff (`T-232`).
+3. **Usability & quality assurance (T-227, T-228, T-231, T-234, T-235).**
+   - Extend `redacted_settings` to `axa-mail`, `axa-opentelemetry`, `axa-redis-cache`,
+     and `axa-storage-with-apache-arrow-and-aws` (`T-231`), record `ARI-15` for
+     `Queue::limit` (`T-227`), evaluate structured Keycloak `organization` claim
+     extraction (`T-228`), add deterministic fuzz-corpus replay in CI (`T-234`), and
+     enforce workspace-wide `"[redacted]"` / `Debug` redaction checks (`T-235`).
 
 ## After the audit, 24 December 2026
 

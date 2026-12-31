@@ -7,10 +7,34 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- `axa-audit-log`: `AuditLog::verify_since` for `O(delta)` incremental chain
-  verification starting from a previously witnessed `ChainHead` anchor,
-  re-verifying the anchor row's existence, linkage, hash, and MAC before
-  streaming subsequent entries in bounded keyset pages.
+- `axa-postgres-sqlx`, `axa-postgres-seaorm`, `axa-postgres-diesel`,
+  `axa-postgres-toasty`, and `axa::db`: `verify_transaction_locals` probes a
+  `BEGIN ... ROLLBACK` transaction with an atomic canary (`axa.tx_canary`) to
+  confirm `set_config(..., true)` survives across round-trips and clears on
+  transaction end, catching statement-mode connection poolers
+  (`pool_mode = statement`). `row_security` and `row_security_for_role` run it
+  automatically (`SQX-17`, `SOR-9`, `DSL-11`, `TOA-9`, `DB-9`, `T-222`).
+- `axa-oidc-auth`: `OidcVerifier::jwks_max_age` (parsed from JWKS
+  `Cache-Control: max-age`, ignoring `no-store`/`no-cache`) and shutdown-aware
+  background `OidcVerifier::spawn_refresh` (`OIDC-5`, `T-226`), plus
+  `OidcSettings::redacted_settings` and `pub use jsonwebtoken`.
+- `axa-paseto-auth`: `pub use authentication_verifier`, and with `key-fetch`,
+  `KeySetSource::redacted_settings`.
+- `axa-audit-log`: `MacKeyRing::redacted_settings`, `AuditLog::verify_since`
+  for `O(delta)` incremental chain verification starting from a previously
+  witnessed `ChainHead` anchor, re-verifying the anchor row's existence,
+  linkage, hash, and MAC before streaming subsequent entries in bounded keyset
+  pages, and a live `AuditLog` + `axa::outbox` witness checkpoint integration
+  test (`tests/audit_outbox.rs`, `T-223`).
+- `axa::cli`: `check_with_extra` and `check_report_with_extra` so services can
+  append redacted subcrate settings into `service check` (`CLI-21`, `T-225`).
+- `axa::server`: `ConnectionStats` and `connection_stats()` exposing process-wide
+  atomic gauges for live `open` HTTP connections and cumulative
+  `max_connections` `limit_waits` (`SRV-26`, `T-221`).
+- Cross-crate auth parity conformance test (`tests/auth_parity.rs`, `KCK-25`,
+  `T-218`), upgraded `examples/multi-tenant` with optional OIDC `Guard`
+  integration and per-tenant same-transaction `AuditLog` chaining (`T-224`),
+  and the workspace architectural review (`spec/architecture-review/index.md`).
 - `axa`: `From<axa_environment::SecretError>`,
   `From<axa_audit_log::AuditError>` (preserving `Error::Sqlx` `503` with
   `Retry-After` on Postgres outages, including when `audit-log` is enabled
@@ -47,6 +71,10 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   zero usable verification keys when `allow_empty_keys` is `false` (preserving
   inline boot fallback and preventing background refresh from wiping live keys)
   and reject URL fragments in `PASETO_KEYS_URL`.
+- `tests/idempotency.rs`, `crates/axa-idempotency-key/tests/postgres.rs`, and
+  `crates/axa-idempotency-key/tests/logging.rs`: widen sub-second lease windows
+  (`200ms` -> `600ms`) on non-slow-commit tests so `IDM-18`'s `lease / 2`
+  slow-commit guard does not flake under shared CI runner jitter.
 - `tests/queue.rs`: synchronize `SlowWorker` start inside `perform()` in
   `zero_job_timeout_allows_completion_after_http_drains` so shutdown cannot
   fire between `claim` and `round`'s pre-execution refund check.

@@ -40,12 +40,13 @@
 - [examples/hello-world/](examples/hello-world/README.md): The smallest Axa service, one route and the health probes
 - [examples/basic-service/](examples/basic-service/README.md): Minimal axa service
 - [examples/todo-api/](examples/todo-api/README.md): RESTful Todo API with database
-- [examples/multi-tenant/](examples/multi-tenant/README.md): Multi-tenant todo API: tenant from the verified PASETO token, a tenant filter on every query, and Postgres row-level security
+- [examples/multi-tenant/](examples/multi-tenant/README.md): Multi-tenant todo API: PASETO + optional OIDC guard, tenant from the verified token, per-tenant rate limit, same-transaction per-tenant hash-chained audit log, and Postgres row-level security
 - [examples/webhooks/](examples/webhooks/README.md): Verifying signed webhooks, and signing and sending them with a client that refuses private addresses
 - [examples/file-drop/](examples/file-drop/README.md): Bounded uploads with `upload::read`, and safe downloads with `format::download`
 
 ### Comparison Documents
 
+- [spec/architecture-review](spec/architecture-review/index.md): Five-axis architectural assessment and advisory (architecture, integration, usability, scalability, refactoring)
 - [spec/tenancy](spec/tenancy/index.md): Multi-tenancy study, proposing TN-1 to TN-11
 - [spec/containerization-with-podman](spec/containerization-with-podman/index.md): Rootless Podman and OCI containerization rules
 - [spec/post-quantum-cryptography](spec/post-quantum-cryptography/index.md): Post-quantum cryptography guidance and language-specific notes
@@ -124,7 +125,7 @@
 ## Modules
 
 - [boot](src/boot.rs): Test boot helpers, including `TestApp<D = Db>`
-- [cli](src/cli.rs): The shared command line, pool diagnostics and bounded HTTP/1 health probes
+- [cli](src/cli.rs): The shared command line, `check_with_extra` subcrate reporting, pool diagnostics and bounded HTTP/1 health probes
 - [client](src/client.rs): Client IP resolution, PROXY protocol v2, and trusted proxies
 - [conditional](src/conditional.rs): `ETag`, `304`, and `If-Match`, as RFC 9110 has them
 - [config](src/config.rs): Configuration from the process environment, and `Settings` for a service's own variables, with `_FILE` secrets
@@ -142,7 +143,7 @@
 - [prelude](src/prelude.rs): Common imports
 - [queue](src/queue.rs): The supervised Postgres job queue with transactional batches, over `axa-postgres-job-queue` (feature `queue`)
 - [routes](src/routes.rs): Route tables that become an ordinary `Router`
-- [server](src/server.rs): Serving, wrong-port request logging, connection limits and graceful shutdown of HTTP requests and jobs
+- [server](src/server.rs): Serving, wrong-port request logging, connection limits, live `connection_stats()` saturation gauges, and graceful shutdown of HTTP requests and jobs
 - [store](src/store.rs): Shared in-process store
 - [task](src/task.rs): Command-line tasks (`Task<D = Db>` and `Tasks<D = Db>`)
 - [tls](src/tls.rs): The one rustls crypto provider, aws-lc-rs, installed before a connection
@@ -178,7 +179,7 @@ SQLite Diesel shares named in-memory databases unless the URL requests a private
 ### Authentication
 
 - [axa-paseto-auth](crates/axa-paseto-auth/README.md) (feature `paseto`, and `paseto-key-fetch` for `_FILE`/HTTPS key-set loading and shutdown-aware rotation polling): PASETO bearer authentication, multi-verifier dispatch, ABAC enforcement, and a tenant from the verified token, for Axum services
-- [axa-oidc-auth](crates/axa-oidc-auth/README.md) (feature `oidc`): OIDC JWT access-token verification with discovery, non-blocking pre-decoded JWKS caching and coalesced unknown-`kid` refetching, and role-claim mapping for `axa-paseto-auth::Guard`
+- [axa-oidc-auth](crates/axa-oidc-auth/README.md) (feature `oidc`): OIDC JWT access-token verification with discovery, non-blocking pre-decoded JWKS caching, `Cache-Control` proactive background refresh (`spawn_refresh`), coalesced unknown-`kid` refetching, and role-claim mapping for `axa-paseto-auth::Guard`
 - [axa-keycloak-auth](crates/axa-keycloak-auth/README.md) (feature `keycloak`): Keycloak bearer authentication, ABAC enforcement, and a tenant from the verified token, for Axum services, standing alone
 
 ### Templates

@@ -602,6 +602,9 @@ async fn truncate_empty_migration_errors_and_advisory_lock_wait() {
     }
 
     let pool = pool().await;
+    axa_postgres_diesel::verify_transaction_locals(&pool)
+        .await
+        .unwrap();
     truncate(&pool, &[""; 0]).await.unwrap();
 
     dangerously_recreate(&pool, migrations()).await.unwrap();

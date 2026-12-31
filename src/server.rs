@@ -8,7 +8,10 @@ use std::{
     io,
     net::SocketAddr,
     pin::{Pin, pin},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -47,6 +50,45 @@ use crate::{
 /// The most connections a server holds open at once unless `MAX_CONNECTIONS` says
 /// otherwise. More wait to be accepted.
 pub const MAX_CONNECTIONS: usize = 10_000;
+
+/// Process-wide HTTP connection gauges for saturation observability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectionStats {
+    /// Connections currently open inside this process's [`serve`] / [`serve_until`] loops.
+    pub open: usize,
+    /// Cumulative number of times the accept loop hit its `max_connections` limit and
+    /// had to wait for an existing connection to close before accepting the next one.
+    pub limit_waits: u64,
+}
+
+static OPEN_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+static CONNECTION_LIMIT_WAITS: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of live HTTP connections and connection-limit saturation waits in this
+/// process, suitable for exporting to Prometheus, OpenTelemetry, or diagnostics.
+#[must_use]
+pub fn connection_stats() -> ConnectionStats {
+    ConnectionStats {
+        open: OPEN_CONNECTIONS.load(Ordering::Relaxed),
+        limit_waits: CONNECTION_LIMIT_WAITS.load(Ordering::Relaxed),
+    }
+}
+
+/// RAII counter for one active connection task.
+struct ConnectionGuard;
+
+impl ConnectionGuard {
+    fn enter() -> Self {
+        OPEN_CONNECTIONS.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        OPEN_CONNECTIONS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// Whether the server serving this request has begun to shut down, for a handler to
 /// take as an extractor. A long-lived response, such as a WebSocket or a stream of
@@ -472,6 +514,7 @@ where
     let slot = if let Ok(slot) = slots.clone().try_acquire_owned() {
         slot
     } else {
+        CONNECTION_LIMIT_WAITS.fetch_add(1, Ordering::Relaxed);
         tracing::warn!("at the connection limit, so new connections wait");
         match slots.clone().acquire_owned().await {
             Ok(slot) => slot,
@@ -590,6 +633,7 @@ fn spawn_connection(
     let router = TowerToHyperService::new(router.clone());
     let proxied = proxy_from.iter().any(|net| net.contains(address.ip()));
     tokio::spawn(async move {
+        let _connection = ConnectionGuard::enter();
         if proxied {
             let read = crate::proxy_protocol::read_header(&mut stream, address);
             let read = async {
@@ -2428,5 +2472,46 @@ mod tests {
                 .expect("AbortOnDrop should cancel its task promptly")
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn connection_stats_tracks_open_connections_and_limit_waits() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let limits = Limits::new(5, 5, 5, 1);
+        let router = Router::new().route("/ok", axum::routing::get(|| async { "ok" }));
+        let server = tokio::spawn(accept_until(router, listener, limits, async move {
+            let _ = stop_rx.await;
+        }));
+
+        let before = connection_stats();
+        let mut first = TcpStream::connect(addr).await.unwrap();
+        // Wait briefly for the accept loop to spawn the first connection and hit the 1-slot cap.
+        let mut observed_open = false;
+        let mut observed_wait = false;
+        let second = TcpStream::connect(addr).await.unwrap();
+        for _ in 0..40_u8 {
+            let snap = connection_stats();
+            if snap.open > before.open {
+                observed_open = true;
+            }
+            if snap.limit_waits > before.limit_waits {
+                observed_wait = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(observed_open, "expected open connection gauge to rise");
+        assert!(
+            observed_wait,
+            "expected limit_waits to increment when max_connections=1 is saturated"
+        );
+
+        first.shutdown().await.unwrap();
+        drop(first);
+        drop(second);
+        let _ = stop_tx.send(());
+        server.await.unwrap().unwrap();
     }
 }

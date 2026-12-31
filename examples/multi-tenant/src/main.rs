@@ -11,13 +11,17 @@
 
 use std::{num::NonZeroU32, path::Path as FilePath, sync::Arc};
 
-use authentication_verifier::{Policy, ReloadablePolicy, ReloadableVerifier, Verifier};
 use axa::{
     Environment, Error, Result,
+    audit_log::{AuditLog, NewEntry},
     config::{Config, Defaults},
     extract::{Json, Path},
     logger, middleware,
-    paseto::{self, Guard, GuardConfig, Tenant},
+    oidc::{OidcSettings, OidcVerifier},
+    paseto::{
+        self, AuthUser, Guard, GuardConfig, Tenant,
+        authentication_verifier::{Policy, ReloadablePolicy, ReloadableVerifier, Verifier},
+    },
     postgres_sqlx::{
         self, Pool,
         sqlx::{self, Postgres, Transaction, migrate::Migrator},
@@ -30,6 +34,7 @@ use axa::{
 };
 use axum::extract::Request;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 /// How many reads, and how many writes, one tenant may make in a minute, from all its
 /// callers together, so that one tenant's burst never uses up another's.
@@ -103,6 +108,7 @@ async fn list(State(ctx): State<AppContext>, tenant: Tenant) -> Result<Response>
 async fn create(
     State(ctx): State<AppContext>,
     tenant: Tenant,
+    AuthUser(claims): AuthUser,
     Json(todo): Json<NewTodo>,
 ) -> Result<Response> {
     let title = checked_title(&todo.title)?;
@@ -111,9 +117,24 @@ async fn create(
         "INSERT INTO todos (tenant_id, title) VALUES ($1, $2) RETURNING id, title, completed",
     )
     .bind(tenant.as_str())
-    .bind(title)
+    .bind(&title)
     .fetch_one(&mut *tx)
     .await?;
+    let detail = json!({ "title": title });
+    let subject = format!("todo/{}", row.0);
+    AuditLog::new()
+        .append(
+            &mut tx,
+            &NewEntry {
+                scope: tenant.as_str(),
+                actor: &claims.sub,
+                action: "todo.create",
+                subject: &subject,
+                detail: &detail,
+                at_micros: None,
+            },
+        )
+        .await?;
     tx.commit().await?;
     format::json(Todo::from(row))
 }
@@ -139,6 +160,7 @@ async fn show(
 async fn update(
     State(ctx): State<AppContext>,
     tenant: Tenant,
+    AuthUser(claims): AuthUser,
     Path(id): Path<i64>,
     Json(change): Json<TodoChange>,
 ) -> Result<Response> {
@@ -150,10 +172,27 @@ async fn update(
     )
     .bind(tenant.as_str())
     .bind(id)
-    .bind(title)
+    .bind(&title)
     .bind(change.completed)
     .fetch_optional(&mut *tx)
     .await?;
+    if let Some((updated_id, ref updated_title, completed)) = row {
+        let detail = json!({ "title": updated_title, "completed": completed });
+        let subject = format!("todo/{updated_id}");
+        AuditLog::new()
+            .append(
+                &mut tx,
+                &NewEntry {
+                    scope: tenant.as_str(),
+                    actor: &claims.sub,
+                    action: "todo.update",
+                    subject: &subject,
+                    detail: &detail,
+                    at_micros: None,
+                },
+            )
+            .await?;
+    }
     tx.commit().await?;
     row.map_or_else(not_found, |row| format::json(Todo::from(row)))
 }
@@ -161,6 +200,7 @@ async fn update(
 async fn remove(
     State(ctx): State<AppContext>,
     tenant: Tenant,
+    AuthUser(claims): AuthUser,
     Path(id): Path<i64>,
 ) -> Result<Response> {
     let mut tx = in_tenant(&ctx.db, &tenant).await?;
@@ -170,6 +210,23 @@ async fn remove(
         .execute(&mut *tx)
         .await?
         .rows_affected();
+    if deleted > 0 {
+        let detail = json!({});
+        let subject = format!("todo/{id}");
+        AuditLog::new()
+            .append(
+                &mut tx,
+                &NewEntry {
+                    scope: tenant.as_str(),
+                    actor: &claims.sub,
+                    action: "todo.delete",
+                    subject: &subject,
+                    detail: &detail,
+                    at_micros: None,
+                },
+            )
+            .await?;
+    }
     tx.commit().await?;
     if deleted == 0 {
         return not_found();
@@ -222,10 +279,11 @@ fn app(ctx: AppContext, guard: Guard, limit: NonZeroU32) -> Result<axum::Router>
     middleware::apply(router, &http)
 }
 
-/// A guard that verifies tokens against the key set in `PASETO_KEYS_FILE`, for
-/// `PASETO_ISSUER` and `PASETO_AUDIENCE`, under the default policy: reads for any
-/// verified caller, writes for `access=write`, deletes for `access=admin`.
-fn guard_from_env() -> Result<Guard> {
+/// A guard that verifies PASETO tokens against `PASETO_KEYS_FILE` (for `PASETO_ISSUER`
+/// and `PASETO_AUDIENCE`) and, when `MULTI_TENANT_OIDC_ISSUER` is configured, also
+/// verifies OIDC JWT bearer tokens under the same default ABAC policy and `Tenant`
+/// extractor.
+async fn guard_from_env() -> Result<Guard> {
     let variable =
         |name: &str| std::env::var(name).map_err(|_| Error::string(&format!("{name} must be set")));
     let keys = std::fs::read_to_string(variable("PASETO_KEYS_FILE")?)?;
@@ -236,11 +294,16 @@ fn guard_from_env() -> Result<Guard> {
         &variable("PASETO_AUDIENCE")?,
     )
     .map_err(Error::wrap)?;
-    Ok(Guard::new(
+    let mut guard = Guard::new(
         GuardConfig::new("todo"),
         Arc::new(ReloadableVerifier::new(verifier)),
         Arc::new(ReloadablePolicy::new(Policy::default_policy())),
-    ))
+    );
+    if let Some(oidc_settings) = OidcSettings::from_env("MULTI_TENANT")? {
+        let oidc = Arc::new(OidcVerifier::discover(oidc_settings).await?);
+        guard = guard.with_verifier(oidc);
+    }
+    Ok(guard)
 }
 
 /// The settings for `environment`, with a database named `multi_tenant`.
@@ -269,16 +332,17 @@ async fn run() -> Result<()> {
     let environment = Environment::from_env();
     let config = config(&environment)?;
     logger::init("multi_tenant", &config.logger);
-    let guard = guard_from_env()?;
+    let guard = guard_from_env().await?;
 
     let pool = axa::db::connect(&config.database).await?;
     if config.database.auto_migrate {
         postgres_sqlx::migrate(&pool, &migrator().await?)
             .await
             .map_err(Error::wrap)?;
+        AuditLog::new().setup(&pool).await?;
     }
 
-    // Refuse to serve, in production, where the policy would not keep tenants apart.
+    // Refuse to serve, in production, where RLS or transaction-local settings do not hold.
     axa::db::require_row_security(&pool, &["todos"], &environment).await?;
 
     let server_config = config.server.clone();
@@ -291,7 +355,7 @@ async fn run() -> Result<()> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use authentication_verifier::Claims;
+    use axa::paseto::authentication_verifier::Claims;
 
     use super::*;
     use axa_test::paseto::TestKeys;
@@ -588,13 +652,14 @@ mod tests {
             .connect(&url)
             .await
             .unwrap();
-        sqlx::query("DROP TABLE IF EXISTS todos, _sqlx_migrations")
+        sqlx::query("DROP TABLE IF EXISTS todos, _sqlx_migrations, axa_audit_log")
             .execute(&pool)
             .await
             .unwrap();
         postgres_sqlx::migrate(&pool, &migrator().await.unwrap())
             .await
             .unwrap();
+        AuditLog::new().setup(&pool).await.unwrap();
         let app = test_app(pool.clone());
         let acme = token(&json!({ "tenant": ["acme"], "access": ["admin"] }));
         let globex = token(&json!({ "tenant": ["globex"], "access": ["admin"] }));
@@ -655,5 +720,82 @@ mod tests {
             [("Globex's own".to_string(),)],
             "row-level security does not apply to this role"
         );
+
+        // Per-tenant hash-chained audit logs committed inside the same transactions verify cleanly.
+        let mut conn = pool.acquire().await.unwrap();
+        for (scope, expected_entries) in [("acme", 1_u64), ("globex", 1_u64)] {
+            let report = AuditLog::new()
+                .verify_scope(&mut conn, scope, None)
+                .await
+                .unwrap();
+            assert!(report.verified, "{scope}: {report:?}");
+            assert_eq!(report.entries_checked, expected_entries, "{scope}");
+        }
+    }
+
+    #[tokio::test]
+    async fn oidc_tokens_share_the_same_guard_policy_and_tenant_extractor() {
+        use axa::oidc::jsonwebtoken::{self, Algorithm, EncodingKey, Header, jwk::JwkSet};
+
+        const EC_DER: &[u8] = &[
+            0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce,
+            0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04,
+            0x6d, 0x30, 0x6b, 0x02, 0x01, 0x01, 0x04, 0x20, 0x9b, 0xab, 0xa9, 0x80, 0xaa, 0x6b,
+            0x11, 0xda, 0x2c, 0xa4, 0xcc, 0x79, 0x15, 0x43, 0x2d, 0x17, 0x6b, 0xf1, 0x76, 0x5b,
+            0x15, 0xdd, 0xc1, 0x46, 0x7e, 0x79, 0xfe, 0x7c, 0xdb, 0xc2, 0xa0, 0xfd, 0xa1, 0x44,
+            0x03, 0x42, 0x00, 0x04, 0x62, 0x7c, 0x1e, 0x0b, 0x2a, 0x00, 0x3c, 0xec, 0xe8, 0x88,
+            0x5f, 0x19, 0x94, 0x6d, 0x98, 0x49, 0xcf, 0xb6, 0x2e, 0x09, 0xc0, 0xa6, 0x19, 0xcf,
+            0xe0, 0xb4, 0x88, 0x53, 0xca, 0x5f, 0x82, 0x64, 0x94, 0x4d, 0xbc, 0x80, 0x3a, 0x2c,
+            0xb6, 0xf7, 0x3d, 0xf2, 0x87, 0x15, 0xb5, 0xc3, 0xb6, 0xbd, 0xdf, 0xa1, 0x53, 0xaa,
+            0x5a, 0xc6, 0xee, 0x9d, 0xc8, 0x1c, 0x31, 0x79, 0xbe, 0xfe, 0xf7, 0x7b,
+        ];
+        let jwks: JwkSet = serde_json::from_value(json!({ "keys": [{
+            "kty": "EC", "crv": "P-256", "kid": "k1", "use": "sig", "alg": "ES256",
+            "x": "YnweCyoAPOzoiF8ZlG2YSc-2LgnAphnP4LSIU8pfgmQ",
+            "y": "lE28gDostvc98ocVtcO2vd-hU6paxu6dyBwxeb7-93s",
+        }] }))
+        .unwrap();
+        let mut oidc_cfg =
+            OidcSettings::new("https://id.example.org/oidc", vec![AUDIENCE.to_string()]).unwrap();
+        oidc_cfg.role_map.insert(
+            "acme-reader".to_string(),
+            BTreeMap::from([("tenant".into(), vec!["acme".into()])]),
+        );
+        let oidc = Arc::new(OidcVerifier::with_keys(oidc_cfg, jwks).unwrap());
+        let pool = unused_pool();
+        pool.close().await;
+        let cfg = config(&Environment::Test).unwrap();
+        let router = app(
+            AppContext::new(Environment::Test, pool, cfg),
+            guard().with_verifier(oidc),
+            TENANT_REQUESTS_PER_MINUTE,
+        )
+        .unwrap();
+
+        let mut header = Header::new(Algorithm::ES256);
+        header.kid = Some("k1".to_string());
+        let jwt = jsonwebtoken::encode(
+            &header,
+            &json!({
+                "sub": "u-oidc", "email": "u@example.org", "email_verified": true,
+                "iss": "https://id.example.org/oidc", "aud": AUDIENCE,
+                "exp": 4_102_444_800_i64, "roles": ["acme-reader"],
+            }),
+            &EncodingKey::from_ec_der(EC_DER),
+        )
+        .unwrap();
+
+        // Reader reaches the closed pool (503) on GET, and is denied (403) on POST by ABAC.
+        let (get_status, _) = send(&router, "GET", "/api/todos", Some(&jwt), None).await;
+        assert_eq!(get_status, StatusCode::SERVICE_UNAVAILABLE);
+        let (post_status, _) = send(
+            &router,
+            "POST",
+            "/api/todos",
+            Some(&jwt),
+            Some(r#"{"title":"Denied"}"#),
+        )
+        .await;
+        assert_eq!(post_status, StatusCode::FORBIDDEN);
     }
 }

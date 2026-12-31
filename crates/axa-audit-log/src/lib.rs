@@ -251,6 +251,23 @@ impl MacKeyRing {
         Ok(Some(ring))
     }
 
+    /// Safe-to-print `(KEY, VALUE)` summary of this key ring for `service check`.
+    ///
+    /// Never reveals key material: reports domain, active key id, redacted active key,
+    /// and the count of retired verification keys.
+    #[must_use]
+    pub fn redacted_settings(&self, prefix: &str) -> Vec<(String, String)> {
+        vec![
+            (format!("{prefix}_AUDIT_MAC_DOMAIN"), self.domain.clone()),
+            (format!("{prefix}_AUDIT_MAC_KEY_ID"), self.active_id.clone()),
+            (format!("{prefix}_AUDIT_MAC_KEY"), "[redacted]".to_string()),
+            (
+                format!("{prefix}_AUDIT_MAC_RETIRED_KEY_COUNT"),
+                self.keys.len().checked_sub(1).unwrap_or(0).to_string(),
+            ),
+        ]
+    }
+
     fn derive_subkey(&self, key_id: &str) -> Option<[u8; 32]> {
         let master = self.keys.get(key_id)?;
         let hk = Hkdf::<Sha256>::new(Some(b"axa-audit-log-hkdf-v1"), &master.0);
@@ -1400,6 +1417,27 @@ mod properties {
                 *byte ^= mask;
             }
             prop_assert_eq!(ring.verify(&mutated, &tag), MacCheck::Mismatch);
+        }
+    }
+
+    #[test]
+    fn mac_key_ring_redacted_settings_hides_secrets_and_counts_retired_keys() {
+        let ring = MacKeyRing::new(
+            "ppm-prod",
+            "k2",
+            b"0123456789abcdef0123456789abcdef_active_k2",
+        )
+        .unwrap()
+        .with_retired("k1", b"fedcba9876543210fedcba9876543210_retired_k1")
+        .unwrap();
+        let summary = ring.redacted_settings("PPM");
+        assert!(summary.contains(&("PPM_AUDIT_MAC_DOMAIN".into(), "ppm-prod".into())));
+        assert!(summary.contains(&("PPM_AUDIT_MAC_KEY_ID".into(), "k2".into())));
+        assert!(summary.contains(&("PPM_AUDIT_MAC_KEY".into(), "[redacted]".into())));
+        assert!(summary.contains(&("PPM_AUDIT_MAC_RETIRED_KEY_COUNT".into(), "1".into())));
+        for (_, value) in &summary {
+            assert!(!value.contains("active_k2"), "{value}");
+            assert!(!value.contains("retired_k1"), "{value}");
         }
     }
 }

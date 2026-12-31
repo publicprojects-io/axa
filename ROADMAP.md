@@ -7,6 +7,25 @@ This document outlines the planned development path for axa. See
 
 ## Current Version: 0.33.0
 
+### Unreleased on `main` (post-0.33.0, semver-compatible)
+- Statement-mode Postgres connection pooler detection (`verify_transaction_locals`)
+  across all four Postgres adapters, run automatically by `row_security` and
+  `row_security_for_role` (`T-222`)
+- Non-blocking pre-decoded OIDC JWKS cache (`OIDC-4`) plus `Cache-Control: max-age`
+  awareness and proactive shutdown-aware `OidcVerifier::spawn_refresh` (`OIDC-5`, `T-226`)
+- Constant-memory keyset pagination, `O(delta)` `AuditLog::verify_since`, atomic
+  advisory-locked `AuditLog::setup`, and same-transaction `AuditLog` + `Outbox` witness
+  checkpoint verification (`ADL-3`–`ADL-5`, `T-223`)
+- Unified `service check` extension reporting (`cli::check_with_extra`,
+  `redacted_settings` on `OidcSettings`, `KeySetSource`, and `MacKeyRing`, `CLI-21`,
+  `T-225`) and live HTTP connection saturation gauges (`server::connection_stats`,
+  `SRV-26`)
+- Full explicit-pool `<D = Db>` support (`T-115`), first-class `axa::Error` subcrate
+  conversions (`ERR-24`), `authentication_verifier` / `jsonwebtoken` re-exports,
+  cross-crate PASETO/OIDC/Keycloak auth parity suite (`KCK-25`), upgraded
+  `examples/multi-tenant` reference stack (`T-224`), and
+  [Architectural review](spec/architecture-review/index.md)
+
 ---
 
 ## Recently Completed

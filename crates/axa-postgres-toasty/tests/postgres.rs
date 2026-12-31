@@ -550,6 +550,9 @@ async fn truncate_empty_advisory_lock_wait_and_driver_delegates() {
     let held = single.transaction().await.unwrap();
     assert!(ping(&single_clone).await.is_err());
     drop(held);
+    axa_postgres_toasty::verify_transaction_locals(&single)
+        .await
+        .unwrap();
 
     // `is_stale_plan` requires SQLSTATE `0A000` and either `RevalidateCachedQuery` or the message.
     let stale_msg_0a000 = toasty::sql::statement(

@@ -154,7 +154,8 @@ axa, with features
 │   └── SQLite:   sqlite-sqlx, sqlite-seaorm, sqlite-diesel
 ├── SQL Server:        mssql, beside any database above, not AppContext::db
 ├── Jobs and events:   queue, outbox, outbox-encryption
-├── Authentication:    paseto, keycloak, api-tokens, session
+├── Audit logging:     audit-log
+├── Authentication:    paseto, paseto-key-fetch, oidc, keycloak, api-tokens, session
 ├── Requests in:       upload, idempotency, versioning, cursor-pagination,
 │                      ratelimit, ratelimit-postgres, ratelimit-redis
 ├── Requests out:      http-client, webhooks, mail
@@ -424,8 +425,10 @@ axa/
 │   ├── axa-mysql-job-queue/    # The same queue on MySQL
 │   ├── axa-sqlite-job-queue/   # The same queue on SQLite
 │   ├── axa-transactional-outbox/ # Outbox implementation
-│   ├── axa-paseto-auth/        # PASETO authentication
-│   ├── axa-keycloak-auth/      # Keycloak authentication
+│   ├── axa-audit-log/          # Hash-chained & MAC-keyed append-only Postgres audit log
+│   ├── axa-paseto-auth/        # PASETO authentication, multi-verifier dispatch, key fetch
+│   ├── axa-oidc-auth/          # OIDC JWT verification with JWKS discovery & refresh
+│   ├── axa-keycloak-auth/      # Keycloak authentication (standalone)
 │   ├── axa-api-tokens/         # Opaque API tokens
 │   ├── axa-web-session/        # Session management
 │   ├── axa-tera-templates/     # Tera template rendering
@@ -463,6 +466,7 @@ axa/
 │
 ├── spec/
 │   ├── index.md                # Single source of truth
+│   ├── architecture-review/    # Workspace architectural assessment and advisory
 │   ├── health/                 # The health probes study
 │   ├── tenancy/                # The multi-tenancy study
 │   ├── post-quantum-cryptography/ # The post-quantum study

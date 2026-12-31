@@ -788,7 +788,7 @@ async fn lose_a_run(app: &Router, started: &Notify) {
 async fn a_cancelled_run_stops_reporting_in_and_its_key_comes_free() {
     let pool = pool().await;
     let (runs, started) = (Runs::default(), Arc::new(Notify::new()));
-    let lease = Duration::from_millis(200);
+    let lease = Duration::from_millis(600);
     let app = first_run_hangs(&runs, &started).layer(from_fn_with_state(
         keys(&pool).rerun_abandoned_after(lease).unwrap(),
         idempotent,
@@ -798,7 +798,7 @@ async fn a_cancelled_run_stops_reporting_in_and_its_key_comes_free() {
     let waiting = send(&app, write("/hangs", "ana", Some("k"), "x")).await;
     assert_eq!(waiting.status(), StatusCode::CONFLICT);
 
-    tokio::time::sleep(lease * 2).await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
     let retry = send(&app, write("/hangs", "ana", Some("k"), "x")).await;
     assert_eq!(retry.status(), StatusCode::OK);
     assert_eq!(runs.count(), 2);

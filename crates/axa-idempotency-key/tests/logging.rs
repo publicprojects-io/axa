@@ -103,7 +103,7 @@ async fn assert_lost_claim_logs(pool: &PgPool, log: &Log) {
                             .execute(&pool)
                             .await
                             .unwrap();
-                        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
                         let during =
                             String::from_utf8(log_for_handler.0.lock().unwrap().clone()).unwrap();
                         assert_eq!(
@@ -111,7 +111,7 @@ async fn assert_lost_claim_logs(pool: &PgPool, log: &Log) {
                             2,
                             "heartbeat must log claim loss while handler runs: {during}"
                         );
-                        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
                         let later =
                             String::from_utf8(log_for_handler.0.lock().unwrap().clone()).unwrap();
                         assert_eq!(
@@ -126,7 +126,7 @@ async fn assert_lost_claim_logs(pool: &PgPool, log: &Log) {
         )
         .layer(from_fn_with_state(
             keys(pool)
-                .rerun_abandoned_after(std::time::Duration::from_millis(200))
+                .rerun_abandoned_after(std::time::Duration::from_millis(600))
                 .unwrap(),
             idempotent,
         ));

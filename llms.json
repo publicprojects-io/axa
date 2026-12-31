@@ -87,6 +87,7 @@
       "help/upgrading-to-0.12/index.md"
     ],
     "comparisons": [
+      "spec/architecture-review/index.md",
       "spec/tenancy/index.md",
       "spec/containerization-with-podman/index.md",
       "spec/post-quantum-cryptography/index.md",

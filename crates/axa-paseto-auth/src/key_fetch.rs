@@ -174,6 +174,38 @@ impl KeySetSource {
         self.allow_empty_keys = allow;
         self
     }
+
+    /// Safe-to-print `(KEY, VALUE)` summary of these settings for `service check`.
+    ///
+    /// Inline key JSON is always replaced with `<redacted>`; the remote URL has already
+    /// been validated free of embedded credentials.
+    #[must_use]
+    pub fn redacted_settings(&self, prefix: &str) -> Vec<(String, String)> {
+        vec![
+            (
+                format!("{prefix}_PASETO_KEYS"),
+                if self.inline_keys_json.is_some() {
+                    "[redacted]".to_string()
+                } else {
+                    "<unset>".to_string()
+                },
+            ),
+            (
+                format!("{prefix}_PASETO_KEYS_URL"),
+                self.keys_url.as_deref().unwrap_or("<unset>").to_string(),
+            ),
+            (format!("{prefix}_TOKEN_ISSUER"), self.issuer.clone()),
+            (format!("{prefix}_TOKEN_AUDIENCE"), self.audience.clone()),
+            (
+                format!("{prefix}_PASETO_KEYS_REFRESH_SECS"),
+                self.refresh_interval.map_or(0, |d| d.as_secs()).to_string(),
+            ),
+            (
+                format!("{prefix}_PASETO_ALLOW_EMPTY_KEYS"),
+                self.allow_empty_keys.to_string(),
+            ),
+        ]
+    }
 }
 
 fn validate_keys_url(raw: &str) -> Result<Url, KeyLoadError> {
@@ -742,5 +774,42 @@ mod tests {
             .unwrap()
             .unwrap();
         server.abort();
+    }
+
+    #[test]
+    fn redacted_settings_hides_inline_key_material_and_reports_urls() {
+        let src = KeySetSource {
+            inline_keys_json: Some(r#"{"keys":[{"kid":"k1","public_key":"secret-blob"}]}"#.into()),
+            keys_url: Some("https://auth.example.org/paseto/keys".into()),
+            issuer: "auth".into(),
+            audience: "svc".into(),
+            refresh_interval: Some(Duration::from_mins(15)),
+            allow_empty_keys: true,
+            request_timeout: Duration::from_secs(5),
+        };
+        let summary = src.redacted_settings("ESM");
+        assert!(summary.contains(&("ESM_PASETO_KEYS".into(), "[redacted]".into())));
+        assert!(summary.contains(&(
+            "ESM_PASETO_KEYS_URL".into(),
+            "https://auth.example.org/paseto/keys".into()
+        )));
+        assert!(summary.contains(&("ESM_TOKEN_ISSUER".into(), "auth".into())));
+        assert!(summary.contains(&("ESM_TOKEN_AUDIENCE".into(), "svc".into())));
+        assert!(summary.contains(&("ESM_PASETO_KEYS_REFRESH_SECS".into(), "900".into())));
+        assert!(summary.contains(&("ESM_PASETO_ALLOW_EMPTY_KEYS".into(), "true".into())));
+        for (_, v) in &summary {
+            assert!(!v.contains("secret-blob"), "leaked inline keys: {v}");
+        }
+
+        let unset = KeySetSource {
+            inline_keys_json: None,
+            keys_url: None,
+            refresh_interval: None,
+            ..src
+        };
+        let unset_summary = unset.redacted_settings("ESM");
+        assert!(unset_summary.contains(&("ESM_PASETO_KEYS".into(), "<unset>".into())));
+        assert!(unset_summary.contains(&("ESM_PASETO_KEYS_URL".into(), "<unset>".into())));
+        assert!(unset_summary.contains(&("ESM_PASETO_KEYS_REFRESH_SECS".into(), "0".into())));
     }
 }

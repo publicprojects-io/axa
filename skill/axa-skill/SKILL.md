@@ -790,6 +790,20 @@ with `axa_test::{boot_test_for, boot_test_with_for, request_for, request_with_fo
   `http` to a remote collector unless `OTLP_ALLOW_INSECURE` is set. A log event inside
   a span travels with that span, so treat the collector as you treat the logs.
 - Use `axa_tracing::Redacted` for a field that must not reach a log.
+- Read `axa::server::connection_stats()` to export live open HTTP connections and
+  `max_connections` saturation waits to Prometheus or OpenTelemetry.
+- Pass subcrate redacted summaries (`OidcSettings::redacted_settings`,
+  `KeySetSource::redacted_settings`, `MacKeyRing::redacted_settings`) into
+  `axa::cli::check_with_extra` so `service check` prints one complete, redacted
+  effective configuration table before deployment.
+- When using `axa::oidc::OidcVerifier`, spawn `verifier.spawn_refresh(interval, shutdown)`
+  so JWKS rotations warm the cache proactively respecting `Cache-Control: max-age`.
+- `axa::paseto` re-exports `authentication_verifier` and `axa::oidc` re-exports
+  `jsonwebtoken`, so services do not need duplicate direct dependencies to build
+  policies, verifiers, or offline test `JwkSet`s.
+- `axa::db::require_row_security` and `require_row_security_for_role` automatically run
+  `verify_transaction_locals` across all four Postgres adapters, failing closed at boot
+  if a connection pooler is configured in statement mode (`pool_mode = statement`).
 
 ## What Axa will not add
 

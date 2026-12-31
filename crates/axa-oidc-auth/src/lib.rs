@@ -16,6 +16,7 @@ use authentication_verifier::Claims;
 use axa_environment::secret_from_lookup;
 use axa_paseto_auth::{TokenVerifier, VerifyFuture, parse_bool};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+pub use jsonwebtoken;
 use jsonwebtoken::{
     Algorithm, DecodingKey, Validation,
     jwk::{AlgorithmParameters, JwkSet},
@@ -37,6 +38,10 @@ pub const DEFAULT_JWKS_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// Default HTTP timeout for discovery and JWKS fetches.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Upper bound applied when honouring a JWKS response's `Cache-Control: max-age`
+/// directive in [`OidcVerifier::spawn_refresh`] (24 hours).
+pub const MAX_CACHE_CONTROL_REFRESH: Duration = Duration::from_hours(24);
 
 /// Clock skew leeway for `exp` and `nbf`, in seconds.
 pub const LEEWAY_SECONDS: u64 = 60;
@@ -240,6 +245,35 @@ impl OidcSettings {
         }
         Self::from_lookup(prefix, |key| values.get(key).cloned())
     }
+
+    /// Safe-to-print `(KEY, VALUE)` summary of these settings for `service check`.
+    ///
+    /// Never includes raw secrets or inline role-map contents; prints the issuer URL
+    /// (already validated free of credentials), audiences, role-claim path, number of
+    /// role-map entries, email-verification flag, and refresh cooldown.
+    #[must_use]
+    pub fn redacted_settings(&self, prefix: &str) -> Vec<(String, String)> {
+        vec![
+            (format!("{prefix}_OIDC_ISSUER"), self.issuer.clone()),
+            (format!("{prefix}_OIDC_AUDIENCES"), self.audiences.join(",")),
+            (
+                format!("{prefix}_OIDC_ROLES_CLAIM"),
+                self.roles_claim.clone(),
+            ),
+            (
+                format!("{prefix}_OIDC_ROLE_MAP_ENTRIES"),
+                self.role_map.len().to_string(),
+            ),
+            (
+                format!("{prefix}_OIDC_REQUIRE_VERIFIED_EMAIL"),
+                self.require_verified_email.to_string(),
+            ),
+            (
+                format!("{prefix}_OIDC_JWKS_REFRESH_COOLDOWN_SECS"),
+                self.jwks_refresh_cooldown.as_secs().to_string(),
+            ),
+        ]
+    }
 }
 
 /// Validate that `raw` is a syntactically valid `https://` URL (or `http://` targeting
@@ -344,10 +378,11 @@ enum PreparedEntry {
 struct PreparedJwks {
     by_kid: BTreeMap<String, PreparedEntry>,
     sole: Option<PreparedEntry>,
+    max_age: Option<Duration>,
 }
 
 impl PreparedJwks {
-    fn from_jwk_set(keys: JwkSet) -> Self {
+    fn from_jwk_set(keys: JwkSet, max_age: Option<Duration>) -> Self {
         let count = keys.keys.len();
         let mut by_kid = BTreeMap::new();
         let mut first_entry = None;
@@ -368,7 +403,11 @@ impl PreparedJwks {
             }
         }
         let sole = (count == 1).then_some(first_entry).flatten();
-        Self { by_kid, sole }
+        Self {
+            by_kid,
+            sole,
+            max_age,
+        }
     }
 
     fn lookup(&self, kid: Option<&str>) -> Option<&PreparedEntry> {
@@ -414,11 +453,37 @@ fn build_http_client(timeout: Duration) -> Result<reqwest::Client, OidcError> {
         .map_err(|error| OidcError::Config(format!("could not build HTTP client: {error}")))
 }
 
+/// Parse a positive `max-age=<seconds>` directive from an HTTP `Cache-Control` header.
+///
+/// Returns `None` when `no-store` or `no-cache` is present, when `max-age` is absent,
+/// zero, or not a valid non-negative integer.
+fn parse_cache_control_max_age(header: &str) -> Option<Duration> {
+    let mut max_age = None;
+    for raw in header.split(',') {
+        let directive = raw.trim();
+        if directive.eq_ignore_ascii_case("no-store") || directive.eq_ignore_ascii_case("no-cache")
+        {
+            return None;
+        }
+        if let Some((name, value)) = directive.split_once('=')
+            && name.trim().eq_ignore_ascii_case("max-age")
+        {
+            let value = value.trim().trim_matches('"');
+            let secs = value.parse::<u64>().ok()?;
+            if secs == 0 {
+                return None;
+            }
+            max_age = Some(Duration::from_secs(secs));
+        }
+    }
+    max_age
+}
+
 async fn fetch_bounded_json<T: serde::de::DeserializeOwned>(
     client: &reqwest::Client,
     url: Url,
     label: &str,
-) -> Result<T, OidcError> {
+) -> Result<(T, Option<Duration>), OidcError> {
     let mut response = client
         .get(url)
         .send()
@@ -430,6 +495,11 @@ async fn fetch_bounded_json<T: serde::de::DeserializeOwned>(
             response.status().as_u16()
         )));
     }
+    let max_age = response
+        .headers()
+        .get(reqwest::header::CACHE_CONTROL)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_cache_control_max_age);
     let mut body = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -447,8 +517,9 @@ async fn fetch_bounded_json<T: serde::de::DeserializeOwned>(
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body)
-        .map_err(|error| OidcError::Discovery(format!("invalid {label} JSON: {error}")))
+    let parsed = serde_json::from_slice(&body)
+        .map_err(|error| OidcError::Discovery(format!("invalid {label} JSON: {error}")))?;
+    Ok((parsed, max_age))
 }
 
 impl OidcVerifier {
@@ -485,8 +556,8 @@ impl OidcVerifier {
         let Some(http) = verifier.http.as_ref() else {
             return Ok(verifier);
         };
-        let keys = verifier.fetch_keys(http).await?;
-        verifier.store_keys(keys);
+        let (keys, max_age) = verifier.fetch_keys(http).await?;
+        verifier.store_keys(keys, max_age);
         *verifier.refresh_lock.lock().await = Some(Instant::now());
         Ok(verifier)
     }
@@ -504,7 +575,7 @@ impl OidcVerifier {
                 "at least one OIDC audience is required".to_string(),
             ));
         }
-        let prepared = Arc::new(PreparedJwks::from_jwk_set(keys));
+        let prepared = Arc::new(PreparedJwks::from_jwk_set(keys, None));
         Ok(Self {
             settings,
             keys: RwLock::new(Some(prepared)),
@@ -519,12 +590,81 @@ impl OidcVerifier {
         &self.settings.issuer
     }
 
+    /// Last observed `Cache-Control: max-age` duration from the provider's JWKS response,
+    /// if the response included a positive `max-age` without `no-store` or `no-cache`.
+    #[must_use]
+    pub fn jwks_max_age(&self) -> Option<Duration> {
+        self.cached_keys().and_then(|keys| keys.max_age)
+    }
+
+    fn next_refresh_delay(&self, default_interval: Duration) -> Duration {
+        match self.jwks_max_age() {
+            Some(max_age) => {
+                let floor = self.settings.jwks_refresh_cooldown.min(default_interval);
+                let ceiling = MAX_CACHE_CONTROL_REFRESH.max(default_interval);
+                max_age.clamp(floor, ceiling)
+            }
+            None => default_interval,
+        }
+    }
+
+    /// Spawn a background task that proactively refreshes the provider's JWKS before
+    /// rotated keys hit the request path, stopping cleanly when `shutdown` signals `true`
+    /// or its sender drops.
+    ///
+    /// When the provider's JWKS response includes a positive `Cache-Control: max-age`,
+    /// the task sleeps for that duration clamped between
+    /// `min(jwks_refresh_cooldown, default_interval)` and
+    /// `max(MAX_CACHE_CONTROL_REFRESH, default_interval)`; otherwise it sleeps for
+    /// `default_interval`. A failed refresh is logged and keeps the last known good keys.
+    ///
+    /// Returns `None` when the verifier has no HTTP client (built with
+    /// [`OidcVerifier::with_keys`]) or when `default_interval` is zero.
+    #[must_use]
+    pub fn spawn_refresh(
+        self: &Arc<Self>,
+        default_interval: Duration,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if self.http.is_none() || default_interval.is_zero() {
+            return None;
+        }
+        let verifier = Arc::clone(self);
+        Some(tokio::spawn(async move {
+            loop {
+                if *shutdown.borrow() {
+                    break;
+                }
+                let delay = verifier.next_refresh_delay(default_interval);
+                tokio::select! {
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    () = tokio::time::sleep(delay) => {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                        if let Err(error) = verifier.ready().await {
+                            tracing::error!(
+                                issuer = %verifier.settings.issuer,
+                                %error,
+                                "oidc_jwks_background_refresh_failed"
+                            );
+                        }
+                    }
+                }
+            }
+        }))
+    }
+
     fn cached_keys(&self) -> Option<Arc<PreparedJwks>> {
         self.keys.read().ok().and_then(|guard| guard.clone())
     }
 
-    fn store_keys(&self, jwk_set: JwkSet) {
-        let prepared = Arc::new(PreparedJwks::from_jwk_set(jwk_set));
+    fn store_keys(&self, jwk_set: JwkSet, max_age: Option<Duration>) {
+        let prepared = Arc::new(PreparedJwks::from_jwk_set(jwk_set, max_age));
         if let Ok(mut guard) = self.keys.write() {
             *guard = Some(prepared);
         }
@@ -540,19 +680,22 @@ impl OidcVerifier {
             return Ok(());
         };
         let mut fetched = self.refresh_lock.lock().await;
-        let keys = self.fetch_keys(http).await?;
-        self.store_keys(keys);
+        let (keys, max_age) = self.fetch_keys(http).await?;
+        self.store_keys(keys, max_age);
         *fetched = Some(Instant::now());
         Ok(())
     }
 
-    async fn fetch_keys(&self, http: &reqwest::Client) -> Result<JwkSet, OidcError> {
+    async fn fetch_keys(
+        &self,
+        http: &reqwest::Client,
+    ) -> Result<(JwkSet, Option<Duration>), OidcError> {
         let discovery_raw = format!(
             "{}/.well-known/openid-configuration",
             self.settings.issuer.trim_end_matches('/')
         );
         let discovery_url = validate_jwks_url(&discovery_raw)?;
-        let doc: DiscoveryDocument =
+        let (doc, _): (DiscoveryDocument, _) =
             fetch_bounded_json(http, discovery_url, "OIDC discovery document").await?;
         if doc.issuer != self.settings.issuer {
             return Err(OidcError::Discovery(
@@ -586,7 +729,7 @@ impl OidcVerifier {
         }
         *last_fetched = Some(Instant::now());
         match self.fetch_keys(http).await {
-            Ok(keys) => self.store_keys(keys),
+            Ok((keys, max_age)) => self.store_keys(keys, max_age),
             Err(error) => {
                 tracing::error!(
                     issuer = %self.settings.issuer,
@@ -1525,6 +1668,149 @@ mod tests {
                 String::from_utf8_lossy(&out_bad.stdout)
             );
         }
+    }
+
+    #[test]
+    fn parse_cache_control_max_age_and_redacted_settings_work() {
+        assert_eq!(
+            parse_cache_control_max_age("public, max-age=120"),
+            Some(Duration::from_mins(2))
+        );
+        assert_eq!(
+            parse_cache_control_max_age("MAX-AGE=\"300\", s-maxage=60"),
+            Some(Duration::from_mins(5))
+        );
+        assert_eq!(parse_cache_control_max_age("no-store, max-age=120"), None);
+        assert_eq!(parse_cache_control_max_age("no-cache, max-age=120"), None);
+        assert_eq!(parse_cache_control_max_age("max-age=0"), None);
+        assert_eq!(parse_cache_control_max_age("max-age=notanumber"), None);
+        assert_eq!(parse_cache_control_max_age("private"), None);
+
+        let cfg = settings();
+        let summary = cfg.redacted_settings("APP");
+        assert!(summary.contains(&("APP_OIDC_ISSUER".to_string(), ISS.to_string())));
+        assert!(summary.contains(&("APP_OIDC_AUDIENCES".to_string(), "svc-a,svc-b".to_string())));
+        assert!(summary.contains(&(
+            "APP_OIDC_ROLES_CLAIM".to_string(),
+            "realm_access.roles".to_string()
+        )));
+        assert!(summary.contains(&("APP_OIDC_ROLE_MAP_ENTRIES".to_string(), "2".to_string())));
+        assert!(summary.contains(&(
+            "APP_OIDC_REQUIRE_VERIFIED_EMAIL".to_string(),
+            "true".to_string()
+        )));
+    }
+
+    async fn spawn_refresh_provider(
+        phase: Arc<AtomicUsize>,
+        jwks_hits: Arc<AtomicUsize>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let issuer = format!("http://{addr}/oidc");
+        let app = Router::new()
+            .route(
+                "/oidc/.well-known/openid-configuration",
+                get({
+                    let issuer = issuer.clone();
+                    move || {
+                        let issuer = issuer.clone();
+                        async move {
+                            Json(json!({ "issuer": issuer, "jwks_uri": format!("{issuer}/jwks") }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/oidc/jwks",
+                get(move || {
+                    let phase = Arc::clone(&phase);
+                    let jwks_hits = Arc::clone(&jwks_hits);
+                    async move {
+                        jwks_hits.fetch_add(1, Ordering::SeqCst);
+                        let mut headers = axum::http::HeaderMap::new();
+                        match phase.load(Ordering::SeqCst) {
+                            0 => {
+                                headers.insert(
+                                    axum::http::header::CACHE_CONTROL,
+                                    axum::http::HeaderValue::from_static("public, max-age=120"),
+                                );
+                                (StatusCode::OK, headers, Json(jwks_value()))
+                            }
+                            1 => {
+                                let mut rotated = jwks_value();
+                                rotated["keys"][0]["kid"] = json!("k2");
+                                (StatusCode::OK, headers, Json(rotated))
+                            }
+                            _ => (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                headers,
+                                Json(json!({"error": "upstream down"})),
+                            ),
+                        }
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (issuer, server)
+    }
+
+    #[tokio::test]
+    async fn spawn_refresh_honours_cache_control_rotates_keys_and_stops_on_shutdown() {
+        let offline = Arc::new(OidcVerifier::with_keys(settings(), jwks()).unwrap());
+        let (_tx0, rx0) = tokio::sync::watch::channel(false);
+        assert!(offline.spawn_refresh(Duration::from_mins(1), rx0).is_none());
+
+        let phase = Arc::new(AtomicUsize::new(0));
+        let jwks_hits = Arc::new(AtomicUsize::new(0));
+        let (issuer, server) =
+            spawn_refresh_provider(Arc::clone(&phase), Arc::clone(&jwks_hits)).await;
+
+        let mut cfg = OidcSettings::new(&issuer, vec!["svc".to_string()]).unwrap();
+        cfg.jwks_refresh_cooldown = Duration::from_millis(10);
+        let verifier = Arc::new(OidcVerifier::discover(cfg).await.unwrap());
+        assert_eq!(verifier.jwks_max_age(), Some(Duration::from_mins(2)));
+        assert_eq!(
+            verifier.next_refresh_delay(Duration::from_mins(5)),
+            Duration::from_mins(2)
+        );
+        let (_txz, rxz) = tokio::sync::watch::channel(false);
+        assert!(verifier.spawn_refresh(Duration::ZERO, rxz).is_none());
+
+        phase.store(1, Ordering::SeqCst);
+        verifier.ready().await.unwrap();
+        assert_eq!(verifier.jwks_max_age(), None);
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = verifier
+            .spawn_refresh(Duration::from_millis(25), shutdown_rx)
+            .expect("live verifier spawns background refresh");
+
+        let hits_before = jwks_hits.load(Ordering::SeqCst);
+        phase.store(2, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(jwks_hits.load(Ordering::SeqCst) > hits_before);
+        let token_k2 = mint(
+            &json!({
+                "sub": "u1",
+                "email": "u1@example.org",
+                "email_verified": true,
+                "iss": issuer,
+                "aud": "svc",
+                "exp": FAR_FUTURE,
+            }),
+            Some("k2"),
+        );
+        assert_eq!(verifier.verify(&token_k2).await.unwrap().sub, "u1");
+
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("background refresh stops on shutdown")
+            .unwrap();
+        server.abort();
     }
 }
 

@@ -448,7 +448,24 @@ pub fn check_with(
     defaults: &Defaults,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<()> {
-    let report = check_report(environment, defaults, lookup)?;
+    check_with_extra(environment, defaults, &[], lookup)
+}
+
+/// [`check_with`], appending additional `(NAME, VALUE)` settings (for example from
+/// `OidcSettings::redacted_settings`, `KeySetSource::redacted_settings`,
+/// `MacKeyRing::redacted_settings`, or the service's own settings). Each extra pair is
+/// also passed through [`redact`] before printing.
+///
+/// # Errors
+///
+/// As [`check`].
+pub fn check_with_extra(
+    environment: &Environment,
+    defaults: &Defaults,
+    extra: &[(String, String)],
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<()> {
+    let report = check_report_with_extra(environment, defaults, extra, lookup)?;
     print!("{report}");
     Ok(())
 }
@@ -597,6 +614,21 @@ pub fn check_report(
     defaults: &Defaults,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<String> {
+    check_report_with_extra(environment, defaults, &[], lookup)
+}
+
+/// [`check_report`], appending `extra` settings (each passed through [`redact`]) so
+/// optional subcrates and service-specific settings appear in the same `check` output.
+///
+/// # Errors
+///
+/// Fails when the configuration is refused.
+pub fn check_report_with_extra(
+    environment: &Environment,
+    defaults: &Defaults,
+    extra: &[(String, String)],
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<String> {
     let config = Config::from_lookup(environment, defaults, &lookup)?;
     let mut lines = vec![format!(
         "APP_ENV={}",
@@ -604,6 +636,11 @@ pub fn check_report(
     )];
     let settings = config.settings().into_iter();
     lines.extend(settings.map(|(name, value)| format!("{name}={value}")));
+    lines.extend(
+        extra
+            .iter()
+            .map(|(name, value)| format!("{name}={}", redact(name, value))),
+    );
     let warnings = config.logger.warnings.iter();
     lines.extend(warnings.map(|warning| format!("warning: {warning}")));
     let adapter = env!("AXA_SELECTED_DB");
@@ -1434,5 +1471,29 @@ mod tests {
         );
         let refused = stop_to_clap(Stop::Refused("not allowed".to_string()));
         assert_eq!(refused.kind(), ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn check_report_with_extra_appends_and_redacts_extension_settings() {
+        let defaults = Defaults {
+            database: "",
+            ..Defaults::default()
+        };
+        let extra = vec![
+            (
+                "APP_OIDC_ISSUER".to_string(),
+                "https://id.example.org".to_string(),
+            ),
+            (
+                "APP_CUSTOM_SECRET".to_string(),
+                "super-sensitive-value".to_string(),
+            ),
+        ];
+        let report =
+            check_report_with_extra(&Environment::Test, &defaults, &extra, |_| None).unwrap();
+        assert!(report.contains("APP_OIDC_ISSUER=https://id.example.org\n"));
+        assert!(report.contains(&format!("APP_CUSTOM_SECRET={}\n", crate::config::REDACTED)));
+        assert!(!report.contains("super-sensitive-value"), "{report}");
+        check_with_extra(&Environment::Test, &defaults, &extra, |_| None).unwrap();
     }
 }

@@ -298,7 +298,7 @@ fn routes_ending_badly(keys: Idempotency, http: &Http, panics: bool) -> Router {
 #[ignore = "needs AXA_TEST_DB_URL"]
 async fn a_panic_is_answered_and_its_key_comes_free_after_the_lease() {
     let pool = pool().await;
-    let lease = Duration::from_millis(200);
+    let lease = Duration::from_millis(600);
     let app = routes_ending_badly(
         keys(&pool).rerun_abandoned_after(lease).unwrap(),
         &http(),
@@ -308,7 +308,7 @@ async fn a_panic_is_answered_and_its_key_comes_free_after_the_lease() {
     let panicked = send(&app, write("ana", None)).await;
     assert_eq!(panicked.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
-    tokio::time::sleep(lease * 2).await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
     let retry = send(&app, write("ana", None)).await;
     assert_eq!(retry.status(), StatusCode::OK);
     assert_eq!(bytes(retry).await, b"ran");
@@ -341,7 +341,7 @@ async fn by_default_a_panic_holds_its_key_and_a_retry_is_told_to_wait() {
 #[ignore = "needs AXA_TEST_DB_URL"]
 async fn a_request_the_stack_cuts_off_frees_its_key_after_the_lease() {
     let pool = pool().await;
-    let lease = Duration::from_millis(200);
+    let lease = Duration::from_millis(600);
     let timed = Http {
         timeout_seconds: 1,
         ..http()
@@ -355,7 +355,7 @@ async fn a_request_the_stack_cuts_off_frees_its_key_after_the_lease() {
     let cut_off = send(&app, write("ana", None)).await;
     assert_eq!(cut_off.status(), StatusCode::GATEWAY_TIMEOUT);
 
-    tokio::time::sleep(lease * 2).await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
     let retry = send(&app, write("ana", None)).await;
     assert_eq!(retry.status(), StatusCode::OK);
 }

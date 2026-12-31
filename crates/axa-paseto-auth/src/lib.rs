@@ -52,6 +52,7 @@
 
 use std::{future::Future, net::IpAddr, pin::Pin, sync::Arc};
 
+pub use authentication_verifier;
 #[cfg(feature = "key-fetch")]
 pub mod key_fetch;
 mod tenant;

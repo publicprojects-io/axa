@@ -1,13 +1,17 @@
 # Multi-tenant
 
-A todo API that many tenants share, on Postgres, with Axa's `postgres-sqlx` and `paseto`
-features. One table holds every tenant's rows, and no tenant can see or change another's.
+A todo API that many tenants share, on Postgres, with Axa's `postgres-sqlx`, `paseto`,
+`oidc`, `audit-log`, and `ratelimit` features. One table holds every tenant's rows,
+writes commit a per-tenant hash-chained audit entry in the same transaction, and no
+tenant can see or change another's.
 
 ## How a tenant is chosen
 
 **From the caller's verified token, and nowhere else.** The auth service puts the
-tenant in the token's `attrs`, as `"tenant": ["acme"]`. Axa's `axa::paseto::Tenant`
-extractor reads it from what the PASETO guard verified and allowed, and a handler that
+tenant in the token's `attrs`, as `"tenant": ["acme"]` (or an optional OIDC provider
+maps a role claim into `tenant` via `MULTI_TENANT_OIDC_*` and
+`Guard::with_verifier`). Axa's `axa::paseto::Tenant`
+extractor reads it from what the guard verified and allowed, and a handler that
 takes `Tenant` cannot run without one.
 
 | The token | The answer |

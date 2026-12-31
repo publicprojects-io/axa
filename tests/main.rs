@@ -4,6 +4,8 @@
 //! child or because `tracing` caches per process whether a log site is on, is a binary
 //! of its own, named in `Cargo.toml` with `autotests = false`.
 
+mod audit_outbox;
+mod auth_parity;
 mod client_address;
 mod conditional;
 mod constraint_errors;
