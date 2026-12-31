@@ -435,6 +435,52 @@ async fn dangerously_recreate_drops_every_table_and_migrates_from_nothing() {
     );
 }
 
+/// MSS-18: an object bound to a table's schema stops `DROP TABLE` until it has gone, and
+/// a constraint stops the `DROP FUNCTION` of what it calls.
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MSSQL_URL and drops every table in it"]
+async fn dangerously_recreate_drops_schema_bound_objects() {
+    let pool = empty().await;
+    migrate(&pool, MIGRATIONS).await.unwrap();
+    for statement in [
+        // A function and views bound to a table, and to each other.
+        "CREATE FUNCTION bound_function () RETURNS TABLE WITH SCHEMABINDING
+             AS RETURN SELECT id FROM dbo.items",
+        "CREATE VIEW bound_inner WITH SCHEMABINDING AS SELECT id FROM dbo.items",
+        "CREATE VIEW bound_outer WITH SCHEMABINDING AS SELECT id FROM dbo.bound_inner",
+        // A row-level security policy, and its predicate.
+        "CREATE FUNCTION bound_predicate (@id BIGINT) RETURNS TABLE WITH SCHEMABINDING
+             AS RETURN SELECT 1 AS allowed WHERE @id IS NOT NULL",
+        "CREATE SECURITY POLICY bound_policy
+             ADD FILTER PREDICATE dbo.bound_predicate(id) ON dbo.items",
+        // Constraints and a computed column that call functions, one of them bound to the
+        // very table the constraint is on.
+        "CREATE FUNCTION bound_check (@n INT) RETURNS INT AS BEGIN RETURN 1 END",
+        "CREATE TABLE bound_checked (n INT CHECK (dbo.bound_check(n) = 1),
+             doubled AS dbo.bound_check(n))",
+        "CREATE TABLE bound_cycle (n INT)",
+        "CREATE FUNCTION bound_cycle_count () RETURNS BIGINT WITH SCHEMABINDING
+             AS BEGIN RETURN (SELECT COUNT_BIG(*) FROM dbo.bound_cycle) END",
+        "ALTER TABLE bound_cycle ADD total AS dbo.bound_cycle_count()",
+        "CREATE VIEW bound_totals WITH SCHEMABINDING AS SELECT total FROM dbo.bound_cycle",
+        "CREATE FUNCTION bound_count () RETURNS BIGINT WITH SCHEMABINDING
+             AS BEGIN RETURN (SELECT COUNT_BIG(*) FROM dbo.notes) END",
+        "ALTER TABLE notes ADD CONSTRAINT bound_limit CHECK (dbo.bound_count() < 100)",
+    ] {
+        exec(&pool, statement).await.unwrap();
+    }
+    dangerously_recreate(&pool, MIGRATIONS).await.unwrap();
+    assert_eq!(
+        scalar(
+            &pool,
+            "SELECT CAST(COUNT(*) AS BIGINT) FROM sys.objects WHERE name LIKE 'bound[_]%'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(count(&pool, "items").await, 0);
+}
+
 #[tokio::test]
 #[ignore = "needs AXA_TEST_MSSQL_URL"]
 async fn every_connection_starts_with_the_session_settings_and_truncate_keeps_them() {

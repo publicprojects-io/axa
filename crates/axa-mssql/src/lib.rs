@@ -882,19 +882,23 @@ fn reseed(table: &str) -> String {
     )
 }
 
-/// Delete every row of `tables`, in one transaction, in whatever order the foreign
-/// keys between them allow: each round deletes what it can, and what a foreign key
-/// stopped waits for the next round.
-async fn delete_all(client: &mut Client, tables: &[String]) -> Result<(), Error> {
-    let mut left: Vec<&String> = tables.iter().collect();
+/// Run `statements` in rounds: each round runs what it can, and what failed with one of
+/// the `blocked` error numbers waits for the next. Fails on any other error, or once a
+/// round runs nothing.
+async fn run_in_rounds(
+    client: &mut Client,
+    statements: &[String],
+    blocked: &[u32],
+) -> Result<(), Error> {
+    let mut left: Vec<&String> = statements.iter().collect();
     while !left.is_empty() {
         let mut stopped = Vec::new();
         let mut last = None;
-        for table in left.iter().copied() {
-            match run(client, &format!("DELETE FROM {table}")).await {
+        for statement in left.iter().copied() {
+            match run(client, statement).await {
                 Ok(()) => {}
-                Err(error) if error.code() == Some(CONSTRAINT_CONFLICT) => {
-                    stopped.push(table);
+                Err(error) if error.code().is_some_and(|code| blocked.contains(&code)) => {
+                    stopped.push(statement);
                     last = Some(error);
                 }
                 Err(error) => return Err(error.into()),
@@ -903,11 +907,22 @@ async fn delete_all(client: &mut Client, tables: &[String]) -> Result<(), Error>
         if stopped.len() == left.len()
             && let Some(error) = last
         {
-            // Nothing could go: a row outside these tables refers to one in them.
             return Err(error.into());
         }
         left = stopped;
     }
+    Ok(())
+}
+
+/// Delete every row of `tables`, in one transaction, in whatever order the foreign
+/// keys between them allow. A row outside these tables that refers to one in them stops
+/// it.
+async fn delete_all(client: &mut Client, tables: &[String]) -> Result<(), Error> {
+    let deletes: Vec<String> = tables
+        .iter()
+        .map(|table| format!("DELETE FROM {table}"))
+        .collect();
+    run_in_rounds(client, &deletes, &[CONSTRAINT_CONFLICT]).await?;
     for table in tables {
         run(client, &reseed(table)).await?;
     }
@@ -942,38 +957,96 @@ pub async fn truncate<S: AsRef<str>>(pool: &Pool, tables: &[S]) -> Result<(), Er
     .await
 }
 
-/// Drop everything in the default schema that migrations make: system-versioned
-/// tables first made plain, then foreign keys, views, procedures, tables, functions,
-/// sequences, synonyms, and types, in that order, as one batch the server builds
-/// from its own catalog using `STRING_AGG` (avoiding undefined `SELECT @sql += ... ORDER BY`).
-const DROP_ALL: &str = "DECLARE @sql NVARCHAR(MAX) = N'';
+/// The first step of dropping the default schema: make system-versioned tables plain,
+/// then drop what ties other objects to the tables, which are the foreign keys between
+/// them, the security policies on them, and their check and default constraints, which
+/// may call functions.
+const UNTIE: &str = "DECLARE @sql NVARCHAR(MAX) = N'';
 SELECT @sql += COALESCE(STRING_AGG(CAST(
     N'ALTER TABLE ' + QUOTENAME(SCHEMA_NAME(schema_id)) + N'.' + QUOTENAME(name)
     + N' SET (SYSTEM_VERSIONING = OFF);' AS NVARCHAR(MAX)), N''), N'')
     FROM sys.tables WHERE schema_id = SCHEMA_ID() AND temporal_type = 2;
 SELECT @sql += COALESCE(STRING_AGG(CAST(
     N'ALTER TABLE ' + QUOTENAME(SCHEMA_NAME(t.schema_id)) + N'.' + QUOTENAME(t.name)
-    + N' DROP CONSTRAINT ' + QUOTENAME(f.name) + N';' AS NVARCHAR(MAX)), N''), N'')
-    FROM sys.foreign_keys AS f JOIN sys.tables AS t ON f.parent_object_id = t.object_id
-    WHERE t.schema_id = SCHEMA_ID();
+    + N' DROP CONSTRAINT ' + QUOTENAME(c.name) + N';' AS NVARCHAR(MAX)), N''), N'')
+    FROM sys.objects AS c JOIN sys.tables AS t ON c.parent_object_id = t.object_id
+    WHERE t.schema_id = SCHEMA_ID() AND c.type = 'F';
 SELECT @sql += COALESCE(STRING_AGG(CAST(
-    N'DROP ' + kind + N' ' + QUOTENAME(SCHEMA_NAME(schema_id)) + N'.' + QUOTENAME(name) + N';'
-    AS NVARCHAR(MAX)), N'') WITHIN GROUP (ORDER BY step), N'')
-FROM (
-    SELECT schema_id, name, is_ms_shipped,
-        CASE type WHEN 'V' THEN N'VIEW' WHEN 'P' THEN N'PROCEDURE' WHEN 'U' THEN N'TABLE'
-            WHEN 'FN' THEN N'FUNCTION' WHEN 'IF' THEN N'FUNCTION' WHEN 'TF' THEN N'FUNCTION'
-            WHEN 'SO' THEN N'SEQUENCE' WHEN 'SN' THEN N'SYNONYM' END AS kind,
-        CASE type WHEN 'V' THEN 1 WHEN 'P' THEN 2 WHEN 'U' THEN 3 WHEN 'SO' THEN 5 WHEN 'SN' THEN 6
-            ELSE 4 END AS step
-    FROM sys.objects WHERE type IN ('V', 'P', 'U', 'FN', 'IF', 'TF', 'SO', 'SN')
-) AS found
-WHERE schema_id = SCHEMA_ID() AND is_ms_shipped = 0;
+    N'DROP SECURITY POLICY ' + QUOTENAME(SCHEMA_NAME(p.schema_id)) + N'.' + QUOTENAME(p.name)
+    + N';' AS NVARCHAR(MAX)), N''), N'')
+    FROM sys.security_policies AS p
+    WHERE p.schema_id = SCHEMA_ID() OR EXISTS (
+        SELECT 1 FROM sys.security_predicates AS s
+        JOIN sys.objects AS o ON o.object_id = s.target_object_id
+        WHERE s.object_id = p.object_id AND o.schema_id = SCHEMA_ID());
+SELECT @sql += COALESCE(STRING_AGG(CAST(
+    N'ALTER TABLE ' + QUOTENAME(SCHEMA_NAME(t.schema_id)) + N'.' + QUOTENAME(t.name)
+    + N' DROP CONSTRAINT ' + QUOTENAME(c.name) + N';' AS NVARCHAR(MAX)), N''), N'')
+    FROM sys.objects AS c JOIN sys.tables AS t ON c.parent_object_id = t.object_id
+    WHERE t.schema_id = SCHEMA_ID() AND c.type IN ('C', 'D');
+EXEC sp_executesql @sql";
+
+/// One statement for each thing then to drop in the default schema: views, procedures,
+/// computed columns that call a function reading a table (which may be their own, so
+/// that neither could go first), tables, functions, sequences, and synonyms, in the
+/// order to try them.
+const DROPS: &str = "SELECT statement FROM (
+    SELECT CAST(N'DROP ' + kind + N' ' + QUOTENAME(SCHEMA_NAME(schema_id)) + N'.'
+        + QUOTENAME(name) AS NVARCHAR(MAX)) AS statement, step
+    FROM (
+        SELECT schema_id, name,
+            CASE type WHEN 'V' THEN N'VIEW' WHEN 'P' THEN N'PROCEDURE' WHEN 'U' THEN N'TABLE'
+                WHEN 'FN' THEN N'FUNCTION' WHEN 'IF' THEN N'FUNCTION' WHEN 'TF' THEN N'FUNCTION'
+                WHEN 'SO' THEN N'SEQUENCE' WHEN 'SN' THEN N'SYNONYM' END AS kind,
+            CASE type WHEN 'V' THEN 1 WHEN 'P' THEN 2 WHEN 'U' THEN 4 WHEN 'SO' THEN 6
+                WHEN 'SN' THEN 7 ELSE 5 END AS step
+        FROM sys.objects
+        WHERE type IN ('V', 'P', 'U', 'FN', 'IF', 'TF', 'SO', 'SN')
+            AND schema_id = SCHEMA_ID() AND is_ms_shipped = 0
+    ) AS found
+    UNION ALL
+    SELECT DISTINCT CAST(N'ALTER TABLE ' + QUOTENAME(SCHEMA_NAME(t.schema_id)) + N'.'
+        + QUOTENAME(t.name) + N' DROP COLUMN ' + QUOTENAME(c.name) AS NVARCHAR(MAX)), 3
+    FROM sys.computed_columns AS c
+    JOIN sys.tables AS t ON t.object_id = c.object_id
+    JOIN sys.sql_expression_dependencies AS d
+        ON d.referencing_id = c.object_id AND d.referencing_minor_id = c.column_id
+    WHERE t.schema_id = SCHEMA_ID() AND OBJECTPROPERTYEX(d.referenced_id, 'UserDataAccess') = 1
+) AS drops
+ORDER BY step";
+
+/// The user-defined types of the default schema, which go once nothing uses them.
+const DROP_TYPES: &str = "DECLARE @sql NVARCHAR(MAX) = N'';
 SELECT @sql += COALESCE(STRING_AGG(CAST(
     N'DROP TYPE ' + QUOTENAME(SCHEMA_NAME(schema_id)) + N'.' + QUOTENAME(name) + N';'
     AS NVARCHAR(MAX)), N''), N'')
     FROM sys.types WHERE is_user_defined = 1 AND schema_id = SCHEMA_ID();
 EXEC sp_executesql @sql";
+
+/// SQL Server's error numbers for a drop that another object still depends on.
+const STILL_DEPENDED_ON: &[u32] = &[3729, 4922, 5074];
+
+/// Drop everything migrations make in the default schema. An object bound to another's
+/// schema holds it until it has gone itself, so the drops go in rounds.
+async fn drop_all(client: &mut Client) -> Result<(), Error> {
+    run(client, UNTIE).await?;
+    let rows = client
+        .simple_query(DROPS)
+        .await?
+        .into_first_result()
+        .await?;
+    let drops = rows
+        .iter()
+        .map(|row| {
+            row.try_get::<&str, _>(0)?
+                .map(str::to_string)
+                .ok_or_else(|| Error::Migration("a drop with no statement".to_string()))
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    run_in_rounds(client, &drops, STILL_DEPENDED_ON).await?;
+    run(client, DROP_TYPES).await?;
+    Ok(())
+}
 
 /// Drop everything migrations make in the default schema, then migrate from
 /// nothing. This gives each test an empty schema, whatever it touched.
@@ -981,9 +1054,11 @@ EXEC sp_executesql @sql";
 /// **This destroys all data.** It exists for tests, and a service must never
 /// reach it outside the `test` environment.
 ///
-/// Tables, views, procedures, functions, sequences, synonyms, and types go, with the
-/// foreign keys between the tables dropped first, so their order does not matter.
-/// Objects in another schema are left alone.
+/// Tables, views, procedures, functions, sequences, synonyms, and types go. The foreign
+/// keys between the tables, the security policies on them, and their check and default
+/// constraints go first, and an object another one is bound to goes after it, so their
+/// order does not matter. Objects in another schema are left alone, but for a security
+/// policy on one of these tables.
 ///
 /// # Errors
 ///
@@ -992,7 +1067,7 @@ pub async fn dangerously_recreate(pool: &Pool, migrations: &[Migration]) -> Resu
     check_migrations(migrations)?;
     {
         let mut connection = pool.get().await?;
-        run(&mut connection, DROP_ALL).await?;
+        drop_all(&mut connection).await?;
     }
     migrate(pool, migrations).await?;
     Ok(())
