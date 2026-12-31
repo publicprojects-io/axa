@@ -9,7 +9,7 @@
 //! curl localhost:1241/api/todos -H "authorization: Bearer $TOKEN"
 //! ```
 
-use std::{num::NonZeroU32, path::Path as FilePath, sync::Arc};
+use std::{num::NonZeroU32, path::Path as FilePath, sync::Arc, time::Duration};
 
 use axa::{
     Environment, Error, Result,
@@ -35,6 +35,7 @@ use axa::{
 use axum::extract::Request;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::sync::watch;
 
 /// How many reads, and how many writes, one tenant may make in a minute, from all its
 /// callers together, so that one tenant's burst never uses up another's.
@@ -42,6 +43,10 @@ const TENANT_REQUESTS_PER_MINUTE: NonZeroU32 = NonZeroU32::new(600).unwrap();
 
 /// The longest title, which the table's check also holds to.
 const MAX_TITLE_CHARS: usize = 200;
+
+/// How often the OIDC provider's keys are fetched again, unless its JWKS response gives a
+/// `max-age`.
+const OIDC_KEY_REFRESH: Duration = Duration::from_mins(5);
 
 /// A transaction in which row-level security sees only `tenant`'s rows. Axa sets
 /// `app.tenant` bound, for the transaction only, so a pooled connection never carries
@@ -279,11 +284,25 @@ fn app(ctx: AppContext, guard: Guard, limit: NonZeroU32) -> Result<axum::Router>
     middleware::apply(router, &http)
 }
 
+/// A verifier for the OIDC provider that `settings` names, whose keys are fetched again
+/// every `refresh` until `stopped` says to stop, or its sender is dropped.
+async fn oidc_verifier(
+    settings: OidcSettings,
+    refresh: Duration,
+    stopped: watch::Receiver<bool>,
+) -> Result<Arc<OidcVerifier>> {
+    let oidc = Arc::new(OidcVerifier::discover(settings).await?);
+    // `verify` fetches only for a `kid` it does not hold, so without this a key the
+    // provider withdraws would stay trusted. The task is left to run on its own.
+    drop(oidc.spawn_refresh(refresh, stopped));
+    Ok(oidc)
+}
+
 /// A guard that verifies PASETO tokens against `PASETO_KEYS_FILE` (for `PASETO_ISSUER`
 /// and `PASETO_AUDIENCE`) and, when `MULTI_TENANT_OIDC_ISSUER` is configured, also
 /// verifies OIDC JWT bearer tokens under the same default ABAC policy and `Tenant`
-/// extractor.
-async fn guard_from_env() -> Result<Guard> {
+/// extractor. The OIDC provider's keys are fetched again until `stopped` says to stop.
+async fn guard_from_env(stopped: watch::Receiver<bool>) -> Result<Guard> {
     let variable =
         |name: &str| std::env::var(name).map_err(|_| Error::string(&format!("{name} must be set")));
     let keys = std::fs::read_to_string(variable("PASETO_KEYS_FILE")?)?;
@@ -300,7 +319,7 @@ async fn guard_from_env() -> Result<Guard> {
         Arc::new(ReloadablePolicy::new(Policy::default_policy())),
     );
     if let Some(oidc_settings) = OidcSettings::from_env("MULTI_TENANT")? {
-        let oidc = Arc::new(OidcVerifier::discover(oidc_settings).await?);
+        let oidc = oidc_verifier(oidc_settings, OIDC_KEY_REFRESH, stopped).await?;
         guard = guard.with_verifier(oidc);
     }
     Ok(guard)
@@ -332,7 +351,9 @@ async fn run() -> Result<()> {
     let environment = Environment::from_env();
     let config = config(&environment)?;
     logger::init("multi_tenant", &config.logger);
-    let guard = guard_from_env().await?;
+    // Held until the server returns: dropping it ends the refresh of the OIDC keys.
+    let (_stop_refresh, refresh_stopped) = watch::channel(false);
+    let guard = guard_from_env(refresh_stopped).await?;
 
     let pool = axa::db::connect(&config.database).await?;
     if config.database.auto_migrate {
@@ -353,9 +374,12 @@ async fn run() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, sync::Mutex};
 
-    use axa::paseto::authentication_verifier::Claims;
+    use axa::{
+        oidc::jsonwebtoken::{self, Algorithm, EncodingKey, Header, jwk::JwkSet},
+        paseto::authentication_verifier::Claims,
+    };
 
     use super::*;
     use axa_test::paseto::TestKeys;
@@ -733,28 +757,48 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn oidc_tokens_share_the_same_guard_policy_and_tenant_extractor() {
-        use axa::oidc::jsonwebtoken::{self, Algorithm, EncodingKey, Header, jwk::JwkSet};
+    /// A throwaway P-256 key, standing in for an OIDC provider's.
+    const EC_DER: &[u8] = &[
+        0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d,
+        0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x6d, 0x30,
+        0x6b, 0x02, 0x01, 0x01, 0x04, 0x20, 0x9b, 0xab, 0xa9, 0x80, 0xaa, 0x6b, 0x11, 0xda, 0x2c,
+        0xa4, 0xcc, 0x79, 0x15, 0x43, 0x2d, 0x17, 0x6b, 0xf1, 0x76, 0x5b, 0x15, 0xdd, 0xc1, 0x46,
+        0x7e, 0x79, 0xfe, 0x7c, 0xdb, 0xc2, 0xa0, 0xfd, 0xa1, 0x44, 0x03, 0x42, 0x00, 0x04, 0x62,
+        0x7c, 0x1e, 0x0b, 0x2a, 0x00, 0x3c, 0xec, 0xe8, 0x88, 0x5f, 0x19, 0x94, 0x6d, 0x98, 0x49,
+        0xcf, 0xb6, 0x2e, 0x09, 0xc0, 0xa6, 0x19, 0xcf, 0xe0, 0xb4, 0x88, 0x53, 0xca, 0x5f, 0x82,
+        0x64, 0x94, 0x4d, 0xbc, 0x80, 0x3a, 0x2c, 0xb6, 0xf7, 0x3d, 0xf2, 0x87, 0x15, 0xb5, 0xc3,
+        0xb6, 0xbd, 0xdf, 0xa1, 0x53, 0xaa, 0x5a, 0xc6, 0xee, 0x9d, 0xc8, 0x1c, 0x31, 0x79, 0xbe,
+        0xfe, 0xf7, 0x7b,
+    ];
 
-        const EC_DER: &[u8] = &[
-            0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce,
-            0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04,
-            0x6d, 0x30, 0x6b, 0x02, 0x01, 0x01, 0x04, 0x20, 0x9b, 0xab, 0xa9, 0x80, 0xaa, 0x6b,
-            0x11, 0xda, 0x2c, 0xa4, 0xcc, 0x79, 0x15, 0x43, 0x2d, 0x17, 0x6b, 0xf1, 0x76, 0x5b,
-            0x15, 0xdd, 0xc1, 0x46, 0x7e, 0x79, 0xfe, 0x7c, 0xdb, 0xc2, 0xa0, 0xfd, 0xa1, 0x44,
-            0x03, 0x42, 0x00, 0x04, 0x62, 0x7c, 0x1e, 0x0b, 0x2a, 0x00, 0x3c, 0xec, 0xe8, 0x88,
-            0x5f, 0x19, 0x94, 0x6d, 0x98, 0x49, 0xcf, 0xb6, 0x2e, 0x09, 0xc0, 0xa6, 0x19, 0xcf,
-            0xe0, 0xb4, 0x88, 0x53, 0xca, 0x5f, 0x82, 0x64, 0x94, 0x4d, 0xbc, 0x80, 0x3a, 0x2c,
-            0xb6, 0xf7, 0x3d, 0xf2, 0x87, 0x15, 0xb5, 0xc3, 0xb6, 0xbd, 0xdf, 0xa1, 0x53, 0xaa,
-            0x5a, 0xc6, 0xee, 0x9d, 0xc8, 0x1c, 0x31, 0x79, 0xbe, 0xfe, 0xf7, 0x7b,
-        ];
-        let jwks: JwkSet = serde_json::from_value(json!({ "keys": [{
-            "kty": "EC", "crv": "P-256", "kid": "k1", "use": "sig", "alg": "ES256",
+    /// The public half of [`EC_DER`], as a provider publishes it, under `kid`.
+    fn oidc_key_set(kid: &str) -> Value {
+        json!({ "keys": [{
+            "kty": "EC", "crv": "P-256", "kid": kid, "use": "sig", "alg": "ES256",
             "x": "YnweCyoAPOzoiF8ZlG2YSc-2LgnAphnP4LSIU8pfgmQ",
             "y": "lE28gDostvc98ocVtcO2vd-hU6paxu6dyBwxeb7-93s",
-        }] }))
-        .unwrap();
+        }] })
+    }
+
+    /// An access token from `issuer` with the role `acme-reader`, signed as `k1`.
+    fn oidc_token(issuer: &str) -> String {
+        let mut header = Header::new(Algorithm::ES256);
+        header.kid = Some("k1".to_string());
+        jsonwebtoken::encode(
+            &header,
+            &json!({
+                "sub": "u-oidc", "email": "u@example.org", "email_verified": true,
+                "iss": issuer, "aud": AUDIENCE,
+                "exp": 4_102_444_800_i64, "roles": ["acme-reader"],
+            }),
+            &EncodingKey::from_ec_der(EC_DER),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn oidc_tokens_share_the_same_guard_policy_and_tenant_extractor() {
+        let jwks: JwkSet = serde_json::from_value(oidc_key_set("k1")).unwrap();
         let mut oidc_cfg =
             OidcSettings::new("https://id.example.org/oidc", vec![AUDIENCE.to_string()]).unwrap();
         oidc_cfg.role_map.insert(
@@ -772,18 +816,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut header = Header::new(Algorithm::ES256);
-        header.kid = Some("k1".to_string());
-        let jwt = jsonwebtoken::encode(
-            &header,
-            &json!({
-                "sub": "u-oidc", "email": "u@example.org", "email_verified": true,
-                "iss": "https://id.example.org/oidc", "aud": AUDIENCE,
-                "exp": 4_102_444_800_i64, "roles": ["acme-reader"],
-            }),
-            &EncodingKey::from_ec_der(EC_DER),
-        )
-        .unwrap();
+        let jwt = oidc_token("https://id.example.org/oidc");
 
         // Reader reaches the closed pool (503) on GET, and is denied (403) on POST by ABAC.
         let (get_status, _) = send(&router, "GET", "/api/todos", Some(&jwt), None).await;
@@ -797,5 +830,47 @@ mod tests {
         )
         .await;
         assert_eq!(post_status, StatusCode::FORBIDDEN);
+    }
+    #[tokio::test]
+    async fn a_key_the_oidc_provider_withdraws_stops_being_accepted() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let discovery = json!({ "issuer": issuer, "jwks_uri": format!("{issuer}/jwks") });
+        let published = Arc::new(Mutex::new(oidc_key_set("k1")));
+        let provider = axum::Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                axum::routing::get(move || std::future::ready(axum::Json(discovery))),
+            )
+            .route(
+                "/jwks",
+                axum::routing::get({
+                    let published = Arc::clone(&published);
+                    move || {
+                        let keys = published.lock().unwrap().clone();
+                        std::future::ready(axum::Json(keys))
+                    }
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, provider).await });
+
+        let settings = OidcSettings::new(&issuer, vec![AUDIENCE.to_string()]).unwrap();
+        let (_stop, stopped) = watch::channel(false);
+        let oidc = oidc_verifier(settings, Duration::from_millis(50), stopped)
+            .await
+            .unwrap();
+        let jwt = oidc_token(&issuer);
+        oidc.verify(&jwt).await.unwrap();
+
+        // The provider withdraws `k1`. No request names a key the verifier lacks, so only
+        // fetching again can find that out.
+        *published.lock().unwrap() = oidc_key_set("k2");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while oidc.verify(&jwt).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the withdrawn key was still accepted after 10 seconds");
     }
 }

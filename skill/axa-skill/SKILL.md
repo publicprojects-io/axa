@@ -802,7 +802,10 @@ with `axa_test::{boot_test_for, boot_test_with_for, request_for, request_with_fo
   `axa::cli::check_with_extra` so `service check` prints one complete, redacted
   effective configuration table before deployment.
 - When using `axa::oidc::OidcVerifier`, spawn `verifier.spawn_refresh(interval, shutdown)`
-  so JWKS rotations warm the cache proactively respecting `Cache-Control: max-age`.
+  so JWKS rotations warm the cache proactively respecting `Cache-Control: max-age`. Spawn
+  it: verification alone fetches again only for a `kid` it does not hold, so a key the
+  provider withdraws stays trusted until the next fetch. A longer `max-age`, up to 24
+  hours, delays that fetch past `interval`.
 - `axa::paseto` re-exports `authentication_verifier` and `axa::oidc` re-exports
   `jsonwebtoken`, so services do not need duplicate direct dependencies to build
   policies, verifiers, or offline test `JwkSet`s.

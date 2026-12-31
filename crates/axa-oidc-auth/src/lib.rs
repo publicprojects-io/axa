@@ -585,6 +585,10 @@ impl OidcVerifier {
     /// Build a verifier and eagerly fetch the provider's discovery document and JWKS,
     /// failing closed at boot if the provider is unreachable or misconfigured.
     ///
+    /// [`OidcVerifier::verify`] fetches again only for a `kid` it does not hold. A key the
+    /// provider withdraws therefore stays trusted until the keys are next fetched, so call
+    /// [`OidcVerifier::spawn_refresh`] on the verifier this returns.
+    ///
     /// # Errors
     ///
     /// Returns [`OidcError::Config`] or [`OidcError::Discovery`].

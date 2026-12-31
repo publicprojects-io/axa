@@ -10,7 +10,9 @@ tenant can see or change another's.
 **From the caller's verified token, and nowhere else.** The auth service puts the
 tenant in the token's `attrs`, as `"tenant": ["acme"]` (or an optional OIDC provider
 maps a role claim into `tenant` via `MULTI_TENANT_OIDC_*` and
-`Guard::with_verifier`). Axa's `axa::paseto::Tenant`
+`Guard::with_verifier`, with the provider's keys fetched again in the background, every
+five minutes or as its `max-age` says, so that a key it withdraws stops being accepted).
+Axa's `axa::paseto::Tenant`
 extractor reads it from what the guard verified and allowed, and a handler that
 takes `Tenant` cannot run without one.
 

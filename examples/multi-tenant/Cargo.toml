@@ -10,11 +10,12 @@ axa = { path = "../..", features = ["postgres-sqlx", "paseto", "oidc", "audit-lo
 axum = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 
 [dev-dependencies]
 # Signs PASETO tokens under a throwaway key, as the auth service would.
 axa-test = { path = "../../crates/axa-test", features = ["paseto"] }
+tokio = { version = "1", features = ["net", "time"] }
 tower = { version = "0.5", features = ["util"] }
 
 [lints.rust]
