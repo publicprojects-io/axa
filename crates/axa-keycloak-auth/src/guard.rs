@@ -236,7 +236,34 @@ pub fn parse_bool(value: &str) -> Option<bool> {
     }
 }
 
+/// `path` with each `%XX` escape decoded, as a router hands it to a handler. A `%` that
+/// does not start an escape stays as it is.
+fn percent_decoded(path: &str) -> Vec<u8> {
+    let mut rest = path.as_bytes();
+    let mut out = Vec::with_capacity(rest.len());
+    while let Some((&byte, tail)) = rest.split_first() {
+        let escaped = match tail {
+            [high, low, after @ ..]
+                if byte == b'%' && high.is_ascii_hexdigit() && low.is_ascii_hexdigit() =>
+            {
+                std::str::from_utf8(&[*high, *low])
+                    .ok()
+                    .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+                    .map(|decoded| (decoded, after))
+            }
+            _ => None,
+        };
+        let (next, remainder) = escaped.unwrap_or((byte, tail));
+        out.push(next);
+        rest = remainder;
+    }
+    out
+}
+
 /// The ABAC action a request performs.
+///
+/// A `POST` is destructive when its path ends in a destructive suffix, either as it is
+/// written or with its percent-encoding undone. Trailing slashes are left out of both.
 #[must_use]
 pub fn derive_action(method: &Method, path: &str, config: &GuardConfig) -> Action {
     // SEC-G6: normalise a trailing slash before the suffix check, so that
@@ -246,13 +273,19 @@ pub fn derive_action(method: &Method, path: &str, config: &GuardConfig) -> Actio
     match *method {
         Method::GET | Method::HEAD | Method::OPTIONS => Action::Read,
         Method::DELETE => Action::Delete,
-        Method::POST
-            if config
-                .destructive_post_suffixes
-                .iter()
-                .any(|suffix| path.ends_with(suffix.as_str())) =>
-        {
-            Action::Destructive
+        Method::POST => {
+            let mut decoded = percent_decoded(path);
+            while decoded.last() == Some(&b'/') {
+                decoded.pop();
+            }
+            let destructive = config.destructive_post_suffixes.iter().any(|suffix| {
+                path.ends_with(suffix.as_str()) || decoded.ends_with(suffix.as_bytes())
+            });
+            if destructive {
+                Action::Destructive
+            } else {
+                Action::Write
+            }
         }
         _ => Action::Write,
     }
@@ -714,6 +747,37 @@ mod tests {
             assert_eq!(
                 derive_action(&Method::POST, path, &config),
                 Action::Destructive,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn percent_encoding_cannot_downgrade_a_destructive_post() {
+        let config = config();
+        for path in [
+            "/api/places/%6Derge",
+            "/api/places/merg%65",
+            "/api/places/%6d%65%72%67%65",
+            "/api/places%2Fmerge",
+            "/api/places/merge%2F",
+            "/api/%ff/merg%65",
+        ] {
+            assert_eq!(
+                derive_action(&Method::POST, path, &config),
+                Action::Destructive,
+                "{path}"
+            );
+        }
+        // Not an escape, so it reaches a handler as it is written.
+        for path in [
+            "/api/places/merg%6",
+            "/api/places/merg%+5",
+            "/api/places/%zz",
+        ] {
+            assert_eq!(
+                derive_action(&Method::POST, path, &config),
+                Action::Write,
                 "{path}"
             );
         }
