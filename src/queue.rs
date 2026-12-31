@@ -524,8 +524,9 @@ impl Queue {
         Ok(self.engine.ping().await?)
     }
 
-    /// Recover jobs abandoned by a worker that died: queue again those with
-    /// attempts left and fail the rest, returning how many were queued again.
+    /// Recover jobs abandoned by a worker that died, returning how many were queued
+    /// again. A job queued as [`NewJob::safe_to_repeat`] is queued again if it has
+    /// attempts left, and fails otherwise. Any other is marked `needs_review`.
     ///
     /// # Errors
     ///
