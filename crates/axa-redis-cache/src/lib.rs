@@ -107,16 +107,17 @@ fn without_credentials(url: &str) -> String {
         None => (String::new(), url),
     };
     let (head, query) = match rest.split_once('?') {
-        // An `@` past the `?` is in a pair's value only if a name comes before it. If not,
-        // the password held a `?`.
+        // An `@` past the `?` is in a pair's value only if a name comes before it, and
+        // what comes before the `?` can be an address. If not, the password held a `?`.
         Some((head, query))
-            if query
-                .split('&')
-                .filter(|pair| pair.contains('@'))
-                .all(|pair| {
-                    pair.split_once('=')
-                        .is_some_and(|(name, _)| !name.contains('@'))
-                }) =>
+            if (!query.contains('@') || is_address_with_path(head))
+                && query
+                    .split('&')
+                    .filter(|pair| pair.contains('@'))
+                    .all(|pair| {
+                        pair.split_once('=')
+                            .is_some_and(|(name, _)| !name.contains('@'))
+                    }) =>
         {
             (head, Some(query))
         }
@@ -137,6 +138,24 @@ fn without_credentials(url: &str) -> String {
         })
         .collect();
     format!("{scheme}{head}?{}", pairs.join("&"))
+}
+
+/// Whether `head`, which comes before a `?`, is a path to a socket, or a host, with a
+/// port if it names one, and then a path, and so not the start of a password.
+fn is_address_with_path(head: &str) -> bool {
+    let Some((authority, _)) = head.split_once('/') else {
+        return false;
+    };
+    if authority.is_empty() || authority.ends_with("unix:") {
+        return true;
+    }
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    host.ends_with(']')
+        || host.rsplit_once(':').is_none_or(|(name, port)| {
+            !name.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+        })
 }
 
 /// Whether the part of a query called `name` may hold a secret. One percent-encoded is
@@ -1054,6 +1073,13 @@ mod tests {
             ("redis://:hunter2?x@cache", "redis://REDACTED@cache"),
             ("redis://:hunter2#x@cache", "redis://REDACTED@cache"),
             (":hunter2@cache:6379", "REDACTED@cache:6379"),
+            // A password holding a `?` before what reads as a query's pair.
+            ("redis://:hunter2?a=hunter2@cache", "redis://REDACTED@cache"),
+            (
+                "redis://app:hunter2?a=hunter2@cache:6379/0",
+                "redis://REDACTED@cache:6379/0",
+            ),
+            (":hunter2?a=hunter2@cache", "REDACTED@cache"),
         ] {
             let config = CacheConfig::new(url, "svc", LIVE);
             let text = format!("{config:?}");

@@ -127,8 +127,9 @@ pub enum Error {
     Exporter(#[from] opentelemetry_otlp::ExporterBuildError),
 }
 
-/// What to export, and where.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What to export, and where. Its `Debug` text shows the endpoint as
+/// [`Config::redacted_settings`] does.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     /// The `service.name` of everything exported.
     pub service_name: String,
@@ -138,6 +139,17 @@ pub struct Config {
     pub endpoint: Option<String>,
     /// Allow plain `http` to a host other than this one.
     pub allow_insecure: bool,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("service_name", &self.service_name)
+            .field("service_version", &self.service_version)
+            .field("endpoint", &self.endpoint.as_deref().map(redact_endpoint))
+            .field("allow_insecure", &self.allow_insecure)
+            .finish()
+    }
 }
 
 impl Config {
@@ -734,6 +746,21 @@ mod tests {
                 "{endpoint}"
             );
         }
+    }
+
+    #[test]
+    fn a_configs_debug_text_shows_no_secret_from_the_endpoint() {
+        let mut config = Config::new("orders", "1");
+        config.endpoint = Some("https://user:XQ1@otel.example.org?api_key=XQ2".to_string());
+        let text = format!("{config:?}");
+        assert!(!text.contains("XQ"), "{text}");
+        assert!(
+            text.contains("https://[redacted]@otel.example.org?api_key=[redacted]"),
+            "{text}"
+        );
+        assert!(text.contains("orders"), "{text}");
+        config.endpoint = None;
+        assert!(format!("{config:?}").contains("endpoint: None"));
     }
 
     #[test]
