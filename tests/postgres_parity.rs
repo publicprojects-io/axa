@@ -1,5 +1,5 @@
 //! Compile-time and behavioral parity matrix across all four Postgres adapters
-//! (`T-230`, `DB-12`) plus Prometheus connection and pool collector wiring (`T-233`, `PRM-6`).
+//! (`T-230`, `DB-12`) plus Prometheus connection and pool collector wiring (`T-233`, `PRM-4`).
 
 #![allow(
     clippy::unwrap_used,
