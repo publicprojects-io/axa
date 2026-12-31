@@ -2934,7 +2934,11 @@ impl Queue {
         for name in names {
             query = query.bind(name);
         }
-        let Some(row) = query.fetch_optional(&self.pool).await? else {
+        // The claim and its check are one transaction, so a claim that cannot be
+        // checked, or committed, leaves the job queued.
+        let mut transaction = self.begin().await?;
+        let Some(row) = query.fetch_optional(&mut *transaction).await? else {
+            transaction.commit().await?;
             return Ok(None);
         };
         let id: Uuid = row.try_get("id")?;
@@ -2944,12 +2948,15 @@ impl Queue {
         if sqlx::query(CLAIMED_CHECK)
             .bind(id)
             .bind(attempts)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *transaction)
             .await?
             .is_none()
         {
             return Err(sqlx::Error::RowNotFound.into());
         }
+        transaction.commit().await?;
+        // Read after the commit: a row that cannot be read must not stay at the head
+        // of the queue, holding up every job behind it.
         Ok(Some(Claimed {
             id,
             name: row.try_get("name")?,

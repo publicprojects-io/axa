@@ -2763,11 +2763,15 @@ impl Queue {
     }
 
     async fn claim(&self, names: &[String]) -> Result<Option<Claimed>> {
+        // The claim and its check are one transaction, so a claim that cannot be
+        // checked, or committed, leaves the job queued.
+        let mut transaction = self.pool.begin().await?;
         let Some(row) = sqlx::query(CLAIM)
             .bind(names)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *transaction)
             .await?
         else {
+            transaction.commit().await?;
             return Ok(None);
         };
         // A BEFORE trigger can return the old row unchanged, and an AFTER
@@ -2777,15 +2781,22 @@ impl Queue {
         }
         let id: Uuid = row.try_get("id")?;
         let attempts: i32 = row.try_get("attempts")?;
+        // A deferred trigger would otherwise run at the commit, after the check.
+        sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+            .execute(&mut *transaction)
+            .await?;
         if sqlx::query(CLAIMED_CHECK)
             .bind(id)
             .bind(attempts)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *transaction)
             .await?
             .is_none()
         {
             return Err(sqlx::Error::RowNotFound.into());
         }
+        transaction.commit().await?;
+        // Read after the commit: a row that cannot be read must not stay at the head
+        // of the queue, holding up every job behind it.
         Ok(Some(Claimed {
             id,
             name: row.try_get("name")?,

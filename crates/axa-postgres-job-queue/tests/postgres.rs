@@ -20,7 +20,7 @@ use std::{
     collections::HashSet,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -3141,6 +3141,103 @@ async fn a_claim_that_did_not_start_never_runs_the_handler() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let job = queue.job(id).await.unwrap().unwrap();
     assert_eq!((job.state, job.attempts), (JobState::Completed, 1_i32));
+}
+
+// A claim whose check cannot be made is no claim.
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_claim_leaves_no_job_running_when_the_pool_gives_no_second_connection() {
+    let first = fresh(quick()).await;
+    let id = first
+        .enqueue("Once", serde_json::Value::Null)
+        .await
+        .unwrap();
+    // One connection, closed as it is given back, and none opened after it until the
+    // handler runs.
+    let armed = Arc::new(AtomicBool::new(false));
+    let refusing = Arc::new(AtomicBool::new(false));
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_millis(500))
+        .after_release({
+            let (armed, refusing) = (armed.clone(), refusing.clone());
+            move |_, _| {
+                let release = armed.swap(false, Ordering::SeqCst);
+                if release {
+                    refusing.store(true, Ordering::SeqCst);
+                }
+                Box::pin(async move { Ok(!release) })
+            }
+        })
+        .after_connect({
+            let refusing = refusing.clone();
+            move |_, _| {
+                let refused = refusing.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    if refused {
+                        Err(sqlx::Error::PoolTimedOut)
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+        })
+        .connect(&uri())
+        .await
+        .unwrap();
+    let mut queue = Queue::from_pool(pool, quick()).unwrap();
+    let ran = Arc::new(AtomicUsize::new(0));
+    queue.handle("Once", {
+        let (ran, refusing) = (ran.clone(), refusing.clone());
+        move |_| {
+            ran.fetch_add(1, Ordering::SeqCst);
+            refusing.store(false, Ordering::SeqCst);
+            async { Ok::<(), String>(()) }
+        }
+    });
+    armed.store(true, Ordering::SeqCst);
+    assert_one_run(&queue).await;
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    assert_eq!(state(&first, id).await, JobState::Completed);
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_claim_a_deferred_trigger_reverts_never_runs_the_handler() {
+    let mut queue = fresh(quick()).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    queue.handle("Once", move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        async { Ok::<(), String>(()) }
+    });
+    let id = queue
+        .enqueue("Once", serde_json::Value::Null)
+        .await
+        .unwrap();
+    for sql in [
+        "CREATE OR REPLACE FUNCTION revert_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 UPDATE axa_queue SET status = 'queued' WHERE id = NEW.id;
+                 RETURN NULL;
+             END $$",
+        "CREATE CONSTRAINT TRIGGER revert_claim AFTER UPDATE ON axa_queue
+             DEFERRABLE INITIALLY DEFERRED
+             FOR EACH ROW WHEN (NEW.status = 'running') EXECUTE FUNCTION revert_claim()",
+    ] {
+        sqlx::query(sql).execute(queue.pool()).await.unwrap();
+    }
+    let result = queue.run_one().await;
+    for sql in [
+        "DROP TRIGGER revert_claim ON axa_queue",
+        "DROP FUNCTION revert_claim()",
+    ] {
+        sqlx::query(sql).execute(queue.pool()).await.unwrap();
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(state(&queue, id).await, JobState::Queued);
 }
 
 // WRK-47: what a run came to is not lost to a database error that passes.
