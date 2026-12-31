@@ -454,7 +454,7 @@ pub fn check_with(
 /// [`check_with`], appending additional `(NAME, VALUE)` settings (for example from
 /// `OidcSettings::redacted_settings`, `KeySetSource::redacted_settings`,
 /// `MacKeyRing::redacted_settings`, or the service's own settings). Each extra pair is
-/// also passed through [`redact`] before printing.
+/// also passed through [`redact`] before printing, as [`check_report_with_extra`] says.
 ///
 /// # Errors
 ///
@@ -602,6 +602,30 @@ fn unsupported_pool_settings(adapter: &str) -> &'static [&'static str] {
     }
 }
 
+/// The ends of the names that the crates' `redacted_settings` give to rows that hold no
+/// secret, though `TOKEN` or `KEY` in them makes them look as if they might.
+const PUBLIC_SUMMARY_ROWS: [&str; 7] = [
+    "_AUDIT_MAC_KEY_ID",
+    "_AUDIT_MAC_RETIRED_KEY_COUNT",
+    "_PASETO_ALLOW_EMPTY_KEYS",
+    "_PASETO_KEYS_REFRESH_SECS",
+    "_PASETO_KEYS_URL",
+    "_TOKEN_AUDIENCE",
+    "_TOKEN_ISSUER",
+];
+
+/// The value of one of `check`'s extra rows as it is safe to print. A row the crates'
+/// summaries leave public is masked by what its value holds, not by its name.
+fn shown_extra(name: &str, value: &str) -> String {
+    if value == "<unset>" {
+        value.to_string()
+    } else if PUBLIC_SUMMARY_ROWS.iter().any(|row| name.ends_with(row)) {
+        redact("", value)
+    } else {
+        redact(name, value)
+    }
+}
+
 /// The text the `check` command prints, reading settings through `lookup`.
 /// Each line is one setting. Anything secret-shaped is replaced by
 /// [`crate::config::REDACTED`].
@@ -619,6 +643,13 @@ pub fn check_report(
 
 /// [`check_report`], appending `extra` settings (each passed through [`redact`]) so
 /// optional subcrates and service-specific settings appear in the same `check` output.
+///
+/// A secret-shaped name hides its value, except for `<unset>`, and for the public rows
+/// of the crates' summaries: names ending `_TOKEN_ISSUER`, `_TOKEN_AUDIENCE`,
+/// `_PASETO_KEYS_URL`, `_PASETO_KEYS_REFRESH_SECS`, `_PASETO_ALLOW_EMPTY_KEYS`,
+/// `_AUDIT_MAC_KEY_ID`, and `_AUDIT_MAC_RETIRED_KEY_COUNT`. Those are still passed
+/// through [`redact`] by value, so a password or secret pair in one is hidden. Give a
+/// setting of the service's own that is secret a name with none of those endings.
 ///
 /// # Errors
 ///
@@ -639,7 +670,7 @@ pub fn check_report_with_extra(
     lines.extend(
         extra
             .iter()
-            .map(|(name, value)| format!("{name}={}", redact(name, value))),
+            .map(|(name, value)| format!("{name}={}", shown_extra(name, value))),
     );
     let warnings = config.logger.warnings.iter();
     lines.extend(warnings.map(|warning| format!("warning: {warning}")));
@@ -1481,6 +1512,46 @@ mod tests {
         })
         .unwrap();
         assert!(!report.contains("XQ"), "{report}");
+    }
+
+    #[cfg(all(feature = "paseto-key-fetch", feature = "audit-log"))]
+    #[test]
+    fn check_shows_what_a_crates_summary_left_public() {
+        let url = "https://keys.example.org/v1/keys";
+        let source =
+            crate::paseto::key_fetch::KeySetSource::from_lookup("ESM", "auth", "esm", |name| {
+                (name == "ESM_PASETO_KEYS_URL").then(|| url.to_string())
+            })
+            .unwrap();
+        let ring = crate::audit_log::MacKeyRing::new(
+            "esm",
+            "k7",
+            "0123456789abcdef0123456789abcdef_live_k7",
+        )
+        .unwrap();
+        let mut extra = source.redacted_settings("ESM");
+        extra.extend(ring.redacted_settings("ESM"));
+        let report =
+            check_report_with_extra(&Environment::Test, &Defaults::default(), &extra, |_| None)
+                .unwrap();
+        for (name, value) in &extra {
+            let row = format!("{name}={value}\n");
+            assert!(report.contains(&row), "{row} in {report}");
+        }
+        assert!(report.contains("ESM_TOKEN_ISSUER=auth\n"), "{report}");
+    }
+
+    #[test]
+    fn check_masks_a_public_summary_row_by_its_value() {
+        let extra = [(
+            "ESM_PASETO_KEYS_URL".to_string(),
+            "https://me:XQ1@keys.example.org/k?token=XQ2".to_string(),
+        )];
+        let report =
+            check_report_with_extra(&Environment::Test, &Defaults::default(), &extra, |_| None)
+                .unwrap();
+        assert!(!report.contains("XQ"), "{report}");
+        assert!(report.contains("@keys.example.org/k?token="), "{report}");
     }
 
     #[test]

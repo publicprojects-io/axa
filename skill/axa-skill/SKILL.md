@@ -809,7 +809,9 @@ with `axa_test::{boot_test_for, boot_test_with_for, request_for, request_with_fo
   `KeySetSource`, `MacKeyRing`, `axa::mail::Mailer`, `axa::opentelemetry::Config`,
   `axa::redis::CacheConfig`, and `axa::storage::Storage`) into
   `axa::cli::check_with_extra` so `service check` prints one complete, redacted
-  effective configuration table before deployment.
+  effective configuration table before deployment. A secret-shaped name hides its row,
+  apart from the summaries' public ones (token issuer and audience, key URL, key id and
+  counts), so do not end a secret setting of your own with one of those names.
 - When using `axa::oidc::OidcVerifier`, spawn `verifier.spawn_refresh(interval, shutdown)`
   so JWKS rotations warm the cache proactively respecting `Cache-Control: max-age`. Spawn
   it: verification alone fetches again only for a `kid` it does not hold, so a key the
