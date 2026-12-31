@@ -689,6 +689,11 @@ optionally HKDF/HMAC-SHA256-keyed) audit rows inside the caller's Postgres trans
   together. `AuditError` converts into `axa::Error` via `?`, preserving `503` with
   `Retry-After` on database outages (as do `SecretError`, `OidcError`, and
   `KeyLoadError`).
+- With a ring attached, a report is `verified` only if every row carries a MAC the ring
+  checks. For a log that has rows from before its first key, attach
+  `.with_macs_required_from(seq)`, the first signed sequence number of the scope being
+  verified, taken from a record kept outside Postgres. Keep retired keys in the ring, or
+  the rows they signed stop verifying.
 - Publish periodic `ChainHead` checkpoints to an external witness (for example via
   `axa::outbox`). Verify an entire scope in constant memory with
   `audit_log.verify_scope(&mut conn, scope, Some(&checkpoint)).await?`, or verify only

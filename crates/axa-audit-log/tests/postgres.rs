@@ -8,6 +8,7 @@
 use axa_audit_log::{AuditError, AuditLog, ChainHead, MacKeyRing, NewEntry};
 use axa_postgres_sqlx::{Pool, PoolConfig, connect};
 use serde_json::json;
+use sqlx::AssertSqlSafe;
 
 const KEY_1: &[u8] = b"0123456789abcdef0123456789abcdef_live_k1";
 const KEY_2: &[u8] = b"fedcba9876543210fedcba9876543210_live_k2";
@@ -155,6 +156,49 @@ async fn audit_log_chains_enforces_append_only_rotates_mac_and_catches_tampering
     }
 }
 
+/// Row 1 of `s1` predates the key and row 2 is signed.
+async fn assert_unsigned_rows_need_a_start(
+    conn: &mut sqlx::PgConnection,
+    plain_log: &AuditLog,
+    keyed_log: &AuditLog,
+    head1: &ChainHead,
+) {
+    // So the log verifies once it is told where MACs begin.
+    let rep_unsigned = keyed_log.verify_scope(conn, "s1", None).await.unwrap();
+    assert!(!rep_unsigned.verified);
+    for (from, verified) in [(1_i64, false), (2_i64, true), (3_i64, true)] {
+        let report = keyed_log
+            .clone()
+            .with_macs_required_from(from)
+            .verify_scope(conn, "s1", None)
+            .await
+            .unwrap();
+        assert_eq!(report.verified, verified, "{from}: {report:?}");
+    }
+    let since = keyed_log
+        .clone()
+        .with_macs_required_from(2)
+        .verify_since(conn, head1, None)
+        .await
+        .unwrap();
+    assert!(since.verified, "{since:?}");
+    assert!(
+        !keyed_log
+            .verify_since(conn, head1, None)
+            .await
+            .unwrap()
+            .verified
+    );
+    // With no ring, a required MAC cannot be checked.
+    let unringed = plain_log
+        .clone()
+        .with_macs_required_from(2)
+        .verify_scope(conn, "s1", None)
+        .await
+        .unwrap();
+    assert!(!unringed.verified, "{unringed:?}");
+}
+
 #[tokio::test]
 #[ignore = "needs AXA_TEST_DB_URL"]
 async fn audit_log_handles_custom_schema_blank_inputs_mac_states_and_chain_gaps() {
@@ -242,11 +286,13 @@ async fn audit_log_handles_custom_schema_blank_inputs_mac_states_and_chain_gaps(
         .verify_scope(&mut conn, "s1", None)
         .await
         .unwrap();
-    assert!(rep_unknown.verified);
+    assert!(!rep_unknown.verified);
     assert_eq!(
         (rep_unknown.mac_absent, rep_unknown.mac_unverifiable),
         (1, 1)
     );
+
+    assert_unsigned_rows_need_a_start(&mut conn, &plain_log, &keyed_log, &head1).await;
 
     sqlx::query("ALTER TABLE axa_audit_s.events DISABLE TRIGGER events_no_mutate")
         .execute(&pool)
@@ -406,6 +452,75 @@ async fn verify_since_streams_across_pages_detects_anchor_tampering_and_concurre
         .await
         .unwrap();
     sqlx::query("DROP FUNCTION IF EXISTS axa_test_audit_inc_append_only()")
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+/// A keyed log of three rows in its own table, with the append-only guard off so that a
+/// test can edit rows as a database administrator could.
+async fn keyed_log_of_three(pool: &Pool, table: &str) -> (AuditLog, ChainHead) {
+    sqlx::query(AssertSqlSafe(format!(
+        "DROP TABLE IF EXISTS {table} CASCADE"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
+    let log = AuditLog::new()
+        .in_table(table)
+        .unwrap()
+        .with_mac_keys(MacKeyRing::new("mac-svc", "k1", KEY_1).unwrap());
+    log.setup(pool).await.unwrap();
+    let detail = json!({"step": 1_i64});
+    let mut head = None;
+    for idx in 1_i64..=3_i64 {
+        let entry = mk_entry("u1", "ev", "s/1", &detail, idx);
+        head = Some(append_committed(pool, &log, &entry).await.unwrap());
+    }
+    (log, head.unwrap())
+}
+
+#[tokio::test]
+#[ignore = "needs AXA_TEST_DB_URL"]
+async fn a_keyed_log_does_not_verify_a_row_without_a_checkable_mac() {
+    let uri = std::env::var("AXA_TEST_DB_URL").expect("AXA_TEST_DB_URL");
+    let pool = connect(&PoolConfig::new(uri)).await.unwrap();
+    let table = "axa_test_audit_mac";
+    let (log, witnessed) = keyed_log_of_three(&pool, table).await;
+    let mut conn = pool.acquire().await.unwrap();
+
+    // A writer with no key appends a row whose chain hash is correct.
+    let keyless = AuditLog::new().in_table(table).unwrap();
+    let detail = json!({});
+    let forged = mk_entry("u1", "refund", "s/1", &detail, 4);
+    append_committed(&pool, &keyless, &forged).await.unwrap();
+    for report in [
+        log.verify_scope(&mut conn, "acme", Some(&witnessed))
+            .await
+            .unwrap(),
+        log.verify_since(&mut conn, &witnessed, None).await.unwrap(),
+    ] {
+        assert_eq!(report.mac_absent, 1, "{report:?}");
+        assert!(!report.verified, "{report:?}");
+    }
+
+    // Tags that are removed, or that name a scheme or key the ring does not hold.
+    sqlx::query(AssertSqlSafe(format!(
+        "ALTER TABLE {table} DISABLE TRIGGER USER"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    for tag in ["NULL", "'d9.k1:00'", "'d1.k9:00'", "'not-a-tag'"] {
+        sqlx::query(AssertSqlSafe(format!("UPDATE {table} SET mac = {tag}")))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let report = log.verify_scope(&mut conn, "acme", None).await.unwrap();
+        assert!(!report.verified, "{tag}: {report:?}");
+    }
+
+    sqlx::query(AssertSqlSafe(format!("DROP TABLE {table} CASCADE")))
         .execute(&pool)
         .await
         .unwrap();

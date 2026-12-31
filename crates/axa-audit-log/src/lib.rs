@@ -5,6 +5,10 @@
 //! and `DELETE` (P-7), and each row chains its SHA-256 digest (and optional keyed
 //! HKDF-SHA256 / HMAC-SHA256 tag) to the previous entry's hash.
 //!
+//! With a key ring, a report is `verified` only if every row carries a MAC that the
+//! ring checks. For a log whose first rows predate the key, say where the MACs begin
+//! with [`AuditLog::with_macs_required_from`].
+//!
 //! To detect tail truncation or full-table replacement by a database administrator,
 //! publish periodic [`ChainHead`] checkpoints to an external append-only store and pass
 //! them to [`AuditLog::verify_scope`].
@@ -398,8 +402,10 @@ pub struct VerificationReport {
     pub mac_mismatches: Vec<i64>,
     /// Whether the supplied external witness checkpoint (if any) matched the stored chain.
     pub checkpoint_matched: bool,
-    /// `true` iff no chain breaks, no hash mismatches, no MAC mismatches, and any
-    /// supplied checkpoint matched.
+    /// `true` iff no chain breaks, no hash mismatches, no MAC mismatches, any supplied
+    /// checkpoint matched, and every row that requires a MAC had a valid one. With a
+    /// key ring every row requires one, unless
+    /// [`AuditLog::with_macs_required_from`] says where they begin.
     pub verified: bool,
     /// Explicit statement of the verification boundary ([`VERIFICATION_CAVEAT`]).
     pub caveat: String,
@@ -561,6 +567,7 @@ pub struct AuditLog {
     schema: Option<String>,
     table: String,
     mac_keys: Option<MacKeyRing>,
+    macs_required_from: Option<i64>,
 }
 
 impl AuditLog {
@@ -573,6 +580,7 @@ impl AuditLog {
             schema: None,
             table: DEFAULT_TABLE.to_string(),
             mac_keys: None,
+            macs_required_from: None,
         }
     }
 
@@ -614,6 +622,37 @@ impl AuditLog {
     pub fn with_mac_keys(mut self, keys: MacKeyRing) -> Self {
         self.mac_keys = Some(keys);
         self
+    }
+
+    /// Require a valid MAC only from sequence number `seq` on, for a log whose earlier
+    /// rows were written before it had a key.
+    ///
+    /// Without this, a log with a key ring requires one on every row. A row before
+    /// `seq` may have no MAC, or one the ring cannot check. A MAC that does not match a
+    /// key the ring holds fails wherever it is. The number counts within a scope, so a
+    /// service whose scopes began signing at different points verifies each with its own
+    /// clone of the log. Take it from a record kept outside the database: a `seq` past
+    /// the end of a scope asks for no MAC at all. Without a key ring, no row from
+    /// `seq` on can be checked, so none verifies.
+    #[must_use]
+    pub fn with_macs_required_from(mut self, seq: i64) -> Self {
+        self.macs_required_from = Some(seq);
+        self
+    }
+
+    fn accumulator(
+        &self,
+        scope: &str,
+        expected_seq: i64,
+        expected_prev: &str,
+        checkpoint_matched: bool,
+    ) -> VerifyAccumulator {
+        let mut acc =
+            VerifyAccumulator::new(scope, expected_seq, expected_prev, checkpoint_matched);
+        acc.macs_required_from = self
+            .macs_required_from
+            .or_else(|| self.mac_keys.as_ref().map(|_| 1));
+        acc
     }
 
     fn qualified_table(&self) -> Result<String, AuditError> {
@@ -832,7 +871,7 @@ impl AuditLog {
         if scope.is_empty() {
             return Err(AuditError::Invalid("scope must not be empty".to_string()));
         }
-        let mut acc = VerifyAccumulator::new(scope, 1_i64, GENESIS_HASH, checkpoint.is_none());
+        let mut acc = self.accumulator(scope, 1_i64, GENESIS_HASH, checkpoint.is_none());
         self.stream_after(conn, scope, 0_i64, VERIFY_PAGE_SIZE, checkpoint, &mut acc)
             .await?;
         Ok(acc.finish())
@@ -888,7 +927,7 @@ impl AuditLog {
             .fetch_optional(&mut *conn)
             .await?
         else {
-            let mut missing = VerifyAccumulator::new(scope, anchor.seq, "", false);
+            let mut missing = self.accumulator(scope, anchor.seq, "", false);
             missing.chain_breaks.push(anchor.seq);
             return Ok(missing.finish());
         };
@@ -897,12 +936,12 @@ impl AuditLog {
         if (anchor.seq == 1 && anchor_prev != GENESIS_HASH)
             || (anchor.seq > 1 && anchor_prev.trim().is_empty())
         {
-            let mut bad_prev = VerifyAccumulator::new(scope, anchor.seq, GENESIS_HASH, false);
+            let mut bad_prev = self.accumulator(scope, anchor.seq, GENESIS_HASH, false);
             bad_prev.check_row(&anchor_row, self.mac_keys.as_ref(), checkpoint)?;
             return Ok(bad_prev.finish());
         }
 
-        let mut acc = VerifyAccumulator::new(scope, anchor.seq, &anchor_prev, checkpoint.is_none());
+        let mut acc = self.accumulator(scope, anchor.seq, &anchor_prev, checkpoint.is_none());
         acc.check_row(&anchor_row, self.mac_keys.as_ref(), checkpoint)?;
         if let Some(head) = &acc.head {
             if head.hash != expected_hash && !acc.hash_mismatches.contains(&anchor.seq) {
@@ -974,6 +1013,8 @@ struct VerifyAccumulator {
     mac_absent: u64,
     mac_unverifiable: u64,
     mac_mismatches: Vec<i64>,
+    macs_required_from: Option<i64>,
+    required_mac_unproven: bool,
     head: Option<ChainHead>,
     checkpoint_matched: bool,
 }
@@ -991,6 +1032,8 @@ impl VerifyAccumulator {
             mac_absent: 0_u64,
             mac_unverifiable: 0_u64,
             mac_mismatches: Vec::new(),
+            macs_required_from: None,
+            required_mac_unproven: false,
             head: None,
             checkpoint_matched,
         }
@@ -1031,6 +1074,7 @@ impl VerifyAccumulator {
             self.hash_mismatches.push(seq);
         }
 
+        let valid_before = self.mac_valid;
         match (&stored_mac, mac_keys) {
             (None, _) => self.mac_absent = self.mac_absent.checked_add(1).unwrap_or(u64::MAX),
             (Some(_), None) => {
@@ -1046,6 +1090,11 @@ impl VerifyAccumulator {
                         self.mac_unverifiable.checked_add(1).unwrap_or(u64::MAX);
                 }
             },
+        }
+
+        if self.mac_valid == valid_before && self.macs_required_from.is_some_and(|from| seq >= from)
+        {
+            self.required_mac_unproven = true;
         }
 
         if let Some(cp) = checkpoint
@@ -1072,6 +1121,7 @@ impl VerifyAccumulator {
         let verified = self.chain_breaks.is_empty()
             && self.hash_mismatches.is_empty()
             && self.mac_mismatches.is_empty()
+            && !self.required_mac_unproven
             && self.checkpoint_matched;
         VerificationReport {
             scope: self.scope,
