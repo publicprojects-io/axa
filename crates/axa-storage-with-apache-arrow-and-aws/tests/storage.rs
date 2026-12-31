@@ -131,6 +131,36 @@ async fn the_local_store_refuses_symlinks_inside_its_directory() {
     assert!(!outside_dir.join("new.txt").exists());
 }
 
+/// STO-3: a key that names only a directory, or runs through an object, names no
+/// object, in the local store as in memory.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_key_that_names_no_object_is_missing_in_every_store() {
+    let dir = tempfile::tempdir().unwrap();
+    for storage in [Storage::memory(), Storage::local(dir.path()).unwrap()] {
+        let object = Key::new("a/b").unwrap();
+        storage
+            .put(&object, Bytes::from_static(b"x"))
+            .await
+            .unwrap();
+        for missing in ["a", "a/b/c", "a/b/c/d"] {
+            let key = Key::new(missing).unwrap();
+            assert_eq!(storage.head(&key).await.unwrap(), None, "head {missing}");
+            assert_eq!(
+                storage.get_limited(&key, 100).await.unwrap(),
+                None,
+                "get_limited {missing}"
+            );
+            storage.delete(&key).await.expect(missing);
+        }
+        assert_eq!(
+            storage.head(&object).await.unwrap().unwrap().size,
+            1,
+            "and the object beside them stays"
+        );
+    }
+}
+
 /// STO-4: a directory that another writer swaps for a symlink, again and again, while
 /// the store works in it, never leads a read or a write outside.
 #[cfg(unix)]
@@ -249,10 +279,8 @@ async fn the_local_store_keeps_object_stores_names_and_reads_only_files() {
         storage.put(&directory, Bytes::from_static(b"x")).await,
         Err(Error::Store(_))
     ));
-    assert!(matches!(
-        storage.delete(&directory).await,
-        Err(Error::Store(_))
-    ));
+    // There is no object there to delete, and the directory stays.
+    storage.delete(&directory).await.unwrap();
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 
     // Nor is anything under a file.
@@ -261,11 +289,13 @@ async fn the_local_store_keeps_object_stores_names_and_reads_only_files() {
         .await
         .unwrap();
     let under = Key::new("file/x").unwrap();
+    assert_eq!(storage.get_limited(&under, 10).await.unwrap(), None);
+    assert_eq!(storage.head(&under).await.unwrap(), None);
+    storage.delete(&under).await.unwrap();
     assert!(matches!(
-        storage.get_limited(&under, 10).await,
+        storage.put(&under, Bytes::from_static(b"x")).await,
         Err(Error::Store(_))
     ));
-    assert!(matches!(storage.head(&under).await, Err(Error::Store(_))));
 
     // A socket is not a file.
     let _socket = std::os::unix::net::UnixListener::bind(dir.path().join("socket")).unwrap();

@@ -32,8 +32,17 @@ pub(crate) fn failed(source: impl Into<Box<dyn std::error::Error + Send + Sync>>
 }
 
 fn is_symlink(dir: &OwnedFd, name: &str) -> bool {
+    is_of_type(dir, name, FileType::Symlink)
+}
+
+fn is_directory(dir: &OwnedFd, name: &str) -> bool {
+    is_of_type(dir, name, FileType::Directory)
+}
+
+/// Whether `name` in `dir` is now of `file_type`, without following it.
+fn is_of_type(dir: &OwnedFd, name: &str, file_type: FileType) -> bool {
     rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
-        .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Symlink)
+        .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == file_type)
 }
 
 /// Why `name` in `dir` could not be opened. The open has already refused it, so looking
@@ -94,6 +103,8 @@ impl Root {
             at = match rustix::fs::openat(&at, name.as_str(), DIRECTORY, Mode::empty()) {
                 Ok(next) => next,
                 Err(Errno::NOENT) if !create => return Ok(None),
+                // An object stands where a directory would, so the key names none.
+                Err(Errno::NOTDIR) if !create && !is_symlink(&at, name) => return Ok(None),
                 Err(error) => return Err(refused(&at, name, error)),
             };
         }
@@ -220,6 +231,9 @@ impl Root {
             }
             match rustix::fs::unlinkat(&dir, name, AtFlags::empty()) {
                 Ok(()) | Err(Errno::NOENT) => Ok(()),
+                // A directory is not an object, so there is none to remove. Unlinking one
+                // is `EISDIR` on Linux and `EPERM` on macOS.
+                Err(Errno::ISDIR | Errno::PERM) if is_directory(&dir, name) => Ok(()),
                 Err(error) => Err(failed(error)),
             }
         })
