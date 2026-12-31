@@ -1474,6 +1474,16 @@ mod tests {
     }
 
     #[test]
+    fn check_shows_no_part_of_a_password_in_a_query() {
+        let url = "postgres://db/app?user=me&password=XQ1,XQ2&sslmode=require";
+        let report = check_report(&Environment::Development, &Defaults::default(), |name| {
+            (name == "DB_URL").then(|| url.to_string())
+        })
+        .unwrap();
+        assert!(!report.contains("XQ"), "{report}");
+    }
+
+    #[test]
     fn check_report_with_extra_appends_and_redacts_extension_settings() {
         let defaults = Defaults {
             database: "",

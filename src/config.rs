@@ -339,7 +339,8 @@ fn secret_shaped(name: &str) -> bool {
 /// Where the `@` that ends a URL's user and password is, in what follows `://`. It
 /// takes the last `@`, because a password may hold `/`, `?`, `#`, or `@` unescaped. An
 /// `@` in the value of a query's pair, as in `h/db?email=a@example.com`, is not one,
-/// but only where what comes before the query can be a host and a path.
+/// but only where what comes before the query can be a host and a path. After an
+/// earlier `@` that takes a path, as a bare word there may be the rest of a password.
 fn userinfo_end(rest: &str) -> Option<usize> {
     let last = rest.rfind('@')?;
     let (head, tail) = rest.split_at(rest.find(['?', '#']).unwrap_or(rest.len()));
@@ -359,7 +360,10 @@ fn userinfo_end(rest: &str) -> Option<usize> {
                 pair.split_once('=')
                     .is_some_and(|(name, _)| !name.contains('@'))
             });
-    if in_values && (head.contains('@') || is_host) {
+    let has_path_after_userinfo = head
+        .rsplit_once('@')
+        .is_some_and(|(_, host)| host.contains('/'));
+    if in_values && (has_path_after_userinfo || (!head.contains('@') && is_host)) {
         head.rfind('@')
     } else {
         Some(last)
@@ -382,12 +386,122 @@ fn redact_userinfo(value: &str) -> String {
     }
 }
 
-/// Hide the value of any secret-shaped `key=value` pair, as in a URL's query,
-/// a keyword connection string, or a semicolon-delimited ADO.NET connection string.
+/// Where a value of a `key=value` pair ends, which depends on how the pairs are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// A URL's query, where `&` ends a value.
+    Url,
+    /// `key=value;key=value`, where `;` ends a value.
+    Semicolon,
+    /// `key=value key=value`, where whitespace ends a value.
+    Keyword,
+    /// A `;` that may be a separator or part of a value.
+    Unsure,
+}
+
+/// The [`Form`] of `value`, decided for the whole of it before any pair is read.
+fn form_of(value: &str) -> Form {
+    let url = value.trim_start().split_once("://").filter(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-' | ':'))
+    });
+    // A URL with `;` properties, as a JDBC one, has a `;` before any query.
+    let properties = url.is_some_and(|(_, rest)| {
+        rest.find(';')
+            .is_some_and(|at| rest.find('?').is_none_or(|query| at < query))
+    });
+    if url.is_some() && !properties {
+        Form::Url
+    } else if !value.contains(';') {
+        Form::Keyword
+    } else if value
+        .split(';')
+        .skip(usize::from(properties))
+        .all(is_property)
+    {
+        Form::Semicolon
+    } else {
+        Form::Unsure
+    }
+}
+
+/// Whether `segment`, between two `;`, can only be one property of a `;`-delimited string,
+/// and not part of a value of a keyword string.
+fn is_property(segment: &str) -> bool {
+    if segment.trim().is_empty() {
+        return true;
+    }
+    let Some((key, value)) = segment.split_once('=') else {
+        return false;
+    };
+    let mut words = key.split_ascii_whitespace();
+    let after_another = words.next().and_then(|_| words.next_back());
+    let keyword = after_another.is_some_and(|word| {
+        [
+            "application_name",
+            "connect_timeout",
+            "dbname",
+            "host",
+            "hostaddr",
+            "port",
+            "sslmode",
+            "sslrootcert",
+        ]
+        .contains(&word)
+    });
+    !keyword
+        && !value
+            .split_ascii_whitespace()
+            .skip(1)
+            .any(|word| word.contains('='))
+}
+
+/// How much of `rest`, which starts at a secret value, to hide. Where it cannot be told
+/// that the value has ended, that is all of it.
+fn secret_len(form: Form, rest: &str) -> usize {
+    let all = rest.len();
+    let (end, more_of_it) = match form {
+        Form::Unsure => return all,
+        Form::Semicolon => return rest.find(';').unwrap_or(all),
+        Form::Url => {
+            let Some((value, after)) = rest.split_once('&') else {
+                return all;
+            };
+            let next = after.split('&').find(|pair| !pair.is_empty());
+            (value.len(), next.is_some_and(|pair| !pair.contains('=')))
+        }
+        Form::Keyword => {
+            let Some(end) = rest.find(|c: char| c.is_ascii_whitespace()) else {
+                return all;
+            };
+            let next = rest.split_at(end).1.trim_ascii_start();
+            let after_key =
+                next.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+            let is_pair =
+                after_key.len() < next.len() && after_key.trim_ascii_start().starts_with('=');
+            (end, !next.is_empty() && !is_pair)
+        }
+    };
+    if more_of_it { all } else { end }
+}
+
+/// Write a secret value, which starts `rest` after any blanks, as [`REDACTED`], and give
+/// what follows it.
+fn redact_value<'a>(form: Form, rest: &'a str, out: &mut String) -> &'a str {
+    let value = rest.trim_start_matches([' ', '\t']);
+    out.push_str(rest.split_at(rest.len().saturating_sub(value.len())).0);
+    out.push_str(REDACTED);
+    value.split_at(secret_len(form, value)).1
+}
+
 fn redact_pairs(value: &str) -> String {
-    let semicolon_delimited = value.contains(';');
+    let form = form_of(value);
     let mut out = String::new();
     let mut rest = value;
+    // Keys are looked for between any of the separators, and a secret value then ends
+    // only where its form says.
     while !rest.is_empty() {
         let sep_len = rest
             .find(|c: char| !c.is_ascii_whitespace() && !matches!(c, '?' | '&' | ';' | ','))
@@ -406,17 +520,13 @@ fn redact_pairs(value: &str) -> String {
             if secret_shaped(key) {
                 out.push_str(key);
                 out.push('=');
-                out.push_str(REDACTED);
-                if semicolon_delimited {
-                    let extra_end = after_tok.find(['?', '&', ';']).unwrap_or(after_tok.len());
-                    let (_, tail) = after_tok.split_at(extra_end);
-                    rest = tail;
-                    continue;
-                }
+                let (_, after_eq) = rest.split_at(key.len());
+                let after_eq = after_eq.strip_prefix('=').unwrap_or(after_eq);
+                rest = redact_value(form, after_eq, &mut out);
             } else {
                 out.push_str(token);
+                rest = after_tok;
             }
-            rest = after_tok;
             continue;
         }
         let ws_len = after_tok
@@ -424,27 +534,14 @@ fn redact_pairs(value: &str) -> String {
             .unwrap_or(after_tok.len());
         let (ws, after_ws) = after_tok.split_at(ws_len);
         if let Some(after_eq) = after_ws.strip_prefix('=') {
-            let rhs_ws_len = after_eq
-                .find(|c: char| c != ' ' && c != '\t')
-                .unwrap_or(after_eq.len());
-            let (rhs_ws, rhs) = after_eq.split_at(rhs_ws_len);
-            let val_end = rhs
-                .find(|c: char| {
-                    (!semicolon_delimited && c.is_ascii_whitespace())
-                        || matches!(c, '?' | '&' | ';' | ',')
-                })
-                .unwrap_or(rhs.len());
-            let (val, tail) = rhs.split_at(val_end);
             out.push_str(token);
             out.push_str(ws);
             out.push('=');
-            out.push_str(rhs_ws);
-            if secret_shaped(token) {
-                out.push_str(REDACTED);
+            rest = if secret_shaped(token) {
+                redact_value(form, after_eq, &mut out)
             } else {
-                out.push_str(val);
-            }
-            rest = tail;
+                after_eq
+            };
         } else {
             out.push_str(token);
             rest = after_tok;
@@ -2666,6 +2763,10 @@ mod tests {
             ("postgres://me:12?w@h/db", "postgres://me:[redacted]@h/db"),
             ("postgres://me:p@w?x@h/db", "postgres://me:[redacted]@h/db"),
             ("postgres://me:p?w=1@h/db", "postgres://me:[redacted]@h/db"),
+            (
+                "postgres://me:p@w?x=1@h/db",
+                "postgres://me:[redacted]@h/db",
+            ),
             ("redis://to?ken@h", "redis://[redacted]@h"),
             // An address in a query is not one.
             (
@@ -2717,6 +2818,77 @@ mod tests {
         ];
         for (value, want) in cases {
             assert_eq!(redact("DB_URL", value), want);
+        }
+    }
+
+    #[test]
+    fn redact_hides_a_whole_secret_value_in_each_form() {
+        let cases = [
+            // Semicolon-delimited: only `;` ends a value.
+            (
+                "server=tcp:db,1433;user=sa;password=XQ1?XQ2;database=app",
+                "server=tcp:db,1433;user=sa;password=[redacted];database=app",
+            ),
+            (
+                "server=db;password=XQ1&XQ2;database=app",
+                "server=db;password=[redacted];database=app",
+            ),
+            (
+                "server=db;password = XQ1,XQ2;database=app",
+                "server=db;password = [redacted];database=app",
+            ),
+            (
+                "jdbc:sqlserver://db:1433;password=XQ1&XQ2;encrypt=true",
+                "jdbc:sqlserver://db:1433;password=[redacted];encrypt=true",
+            ),
+            // Keyword: only whitespace ends a value.
+            (
+                "host=db password=XQ1,XQ2 dbname=app",
+                "host=db password=[redacted] dbname=app",
+            ),
+            (
+                "host=db password=XQ1&XQ2?XQ3 dbname=app",
+                "host=db password=[redacted] dbname=app",
+            ),
+            // A URL's query: only `&` ends a value.
+            (
+                "postgres://db/app?user=me&password=XQ1,XQ2&sslmode=require",
+                "postgres://db/app?user=me&password=[redacted]&sslmode=require",
+            ),
+            (
+                "postgres://db/app?password=XQ1;XQ2",
+                "postgres://db/app?password=[redacted]",
+            ),
+            (
+                "postgres://db/app?password=XQ1#XQ2?XQ3",
+                "postgres://db/app?password=[redacted]",
+            ),
+            // Where it cannot be told where a value ends, the rest is hidden.
+            (
+                "postgres://db/app?password=XQ1&XQ2&sslmode=require",
+                "postgres://db/app?password=[redacted]",
+            ),
+            (
+                "host=db password=XQ1 XQ2 dbname=app",
+                "host=db password=[redacted]",
+            ),
+            (
+                "host=db password=XQ1;XQ2 dbname=app",
+                "host=db password=[redacted]",
+            ),
+            ("password=XQ1;XQ2 dbname=app", "password=[redacted]"),
+            ("password=XQ1;XQ2=XQ3 dbname=app", "password=[redacted]"),
+            (
+                "server=db;password=XQ1;XQ2;database=app",
+                "server=db;password=[redacted]",
+            ),
+            (
+                "host=db password= XQ1 dbname=app",
+                "host=db password= [redacted] dbname=app",
+            ),
+        ];
+        for (value, want) in cases {
+            assert_eq!(redact("UPSTREAM", value), want, "{value}");
         }
     }
 
@@ -3026,6 +3198,30 @@ mod properties {
             let braced = format!("Server={host};Pwd={{{secret}}};Database=app");
             let braced_out = redact("DB_URL", &braced);
             prop_assert!(!braced_out.contains(&secret), "{}", braced_out);
+        }
+
+        /// A secret may hold any character that does not end a value in its form.
+        #[test]
+        fn redact_hides_secrets_holding_the_other_forms_delimiters(
+            semicolon in "[,&?#%=a-z]{0,6}",
+            keyword in "[;,&?#%a-z]{0,6}",
+            query in "[;,?#%a-z]{0,6}",
+        ) {
+            for (value, secret) in [
+                (
+                    format!("server=db;password=XQ{semicolon}QX;database=app"),
+                    &semicolon,
+                ),
+                (format!("host=db password=XQ{keyword}QX dbname=app"), &keyword),
+                (format!("password=XQ{keyword}QX dbname=app"), &keyword),
+                (format!("postgres://db/app?password=XQ{query}QX&a=b"), &query),
+            ] {
+                let shown = redact("UPSTREAM", &value);
+                prop_assert!(
+                    !shown.contains("XQ") && !shown.contains("QX"),
+                    "{value} {secret} -> {shown}"
+                );
+            }
         }
 
         #[test]
