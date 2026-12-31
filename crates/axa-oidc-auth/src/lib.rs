@@ -976,6 +976,9 @@ mod tests {
         0xb6, 0xbd, 0xdf, 0xa1, 0x53, 0xaa, 0x5a, 0xc6, 0xee, 0x9d, 0xc8, 0x1c, 0x31, 0x79, 0xbe,
         0xfe, 0xf7, 0x7b,
     ];
+    /// The public half of another P-256 key, whose private half no test holds.
+    const OTHER_X: &str = "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4";
+    const OTHER_Y: &str = "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM";
     const ISS: &str = "https://id.example.org/federation";
     const FAR_FUTURE: i64 = 4_102_444_800;
 
@@ -1203,6 +1206,42 @@ mod tests {
         assert!(
             time_claims_are_numbers(&json!({"exp": 1_i64, "nbf": 0_i64, "iat": 0_i64})).is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn each_of_signature_issuer_expiry_and_not_before_refuses_a_token_alone() {
+        let verifier = OidcVerifier::with_keys(settings(), jwks()).unwrap();
+        let good = json!({
+            "iss": ISS,
+            "sub": "u1",
+            "aud": "svc-a",
+            "exp": FAR_FUTURE,
+            "email_verified": true,
+        });
+        let token = mint(&good, Some("k1"));
+        verifier.verify(&token).await.unwrap();
+
+        // The same token, where the set holds another key under `k1`.
+        let mut other = jwks_value();
+        other["keys"][0]["x"] = json!(OTHER_X);
+        other["keys"][0]["y"] = json!(OTHER_Y);
+        let other = serde_json::from_value(other).unwrap();
+        let other = OidcVerifier::with_keys(settings(), other).unwrap();
+        let refused = other.verify(&token).await.unwrap_err().to_string();
+        assert!(refused.contains("InvalidSignature"), "{refused}");
+
+        // One claim wrong at a time, so that no other check can refuse in its place.
+        for (claim, value, reason) in [
+            ("iss", json!("https://other.example.org"), "InvalidIssuer"),
+            ("exp", json!(1_i64), "ExpiredSignature"),
+            ("nbf", json!(FAR_FUTURE), "ImmatureSignature"),
+        ] {
+            let mut claims = good.clone();
+            claims[claim] = value;
+            let token = mint(&claims, Some("k1"));
+            let refused = verifier.verify(&token).await.unwrap_err().to_string();
+            assert!(refused.contains(reason), "{claim}: {refused}");
+        }
     }
 
     #[tokio::test]
