@@ -652,6 +652,8 @@ const REVIEW_PENDING: &str = "SELECT 1 FROM axa_queue
           SELECT 1 FROM axa_job_acts
           WHERE job_id = ? AND act IN ('released', 'retried') AND attempts >= ?
       )";
+/// The job's row, locked before a run given up on writes to it.
+const JOB_LOCK: &str = "SELECT 1 FROM axa_queue WHERE id = ? FOR UPDATE";
 /// The job a person acts on, locked until their transaction ends.
 const ACT_LOCK: &str = "SELECT name, attempts, status, tenant, unique_key FROM axa_queue
     WHERE id = ? FOR UPDATE";
@@ -2941,7 +2943,7 @@ impl Queue {
                 Ok(()) => return,
                 Err(error) => {
                     tracing::error!(id = %claim.id, %error, "could not mark a lost job for review");
-                    if matches!(error, sqlx::Error::PoolClosed) {
+                    if matches!(error, Error::Database(sqlx::Error::PoolClosed)) {
                         return;
                     }
                     tokio::time::sleep(every).await;
@@ -2950,24 +2952,35 @@ impl Queue {
         }
     }
 
-    /// One try at [`Queue::mark_lost`].
-    async fn write_lost(&self, claim: &Claimed, text: &str) -> Result<(), sqlx::Error> {
+    /// One try at [`Queue::mark_lost`]. The row is locked first, by a statement of its own,
+    /// at `READ COMMITTED`, so that `MARK_LOST` reads the acts as they are once a person's
+    /// retry has committed. Alone, it would wait on the row and then look for the act in
+    /// what it saw before.
+    async fn write_lost(&self, claim: &Claimed, text: &str) -> Result<()> {
+        let mut transaction = self.begin().await?;
+        sqlx::query(JOB_LOCK)
+            .bind(claim.id)
+            .execute(&mut *transaction)
+            .await?;
         sqlx::query(MARK_LOST)
             .bind(text)
             .bind(claim.id)
             .bind(claim.id)
             .bind(claim.attempts)
-            .execute(&self.pool)
+            .execute(&mut *transaction)
             .await?;
-        if sqlx::query(REVIEW_PENDING)
+        let pending = sqlx::query(REVIEW_PENDING)
             .bind(claim.id)
             .bind(claim.id)
             .bind(claim.attempts)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *transaction)
             .await?
-            .is_some()
-        {
-            return Err(sqlx::Error::RowNotFound);
+            .is_some();
+        // Kept even when the mark was skipped, with whatever the service's own
+        // triggers wrote beside it.
+        transaction.commit().await?;
+        if pending {
+            return Err(sqlx::Error::RowNotFound.into());
         }
         Ok(())
     }
@@ -3387,6 +3400,70 @@ mod tests {
     }
 
     use super::*;
+
+    /// WRK-9 and MYQ-5: the mark waits for a person's retry, and then leaves it alone,
+    /// on a caller's pool at either isolation level. Here the mark is made while the
+    /// retry is not yet committed, which a heartbeat that waits for the same row does
+    /// not bring about.
+    #[tokio::test]
+    #[ignore = "needs AXA_TEST_MYSQL_URL"]
+    async fn a_mark_lost_made_during_a_retry_leaves_it_alone_at_either_isolation_level() {
+        let uri = std::env::var("AXA_TEST_MYSQL_URL").expect("AXA_TEST_MYSQL_URL");
+        let admin = sqlx::MySqlPool::connect(&uri).await.unwrap();
+        for level in ["REPEATABLE READ", "READ COMMITTED"] {
+            sqlx::query("DROP TABLE IF EXISTS axa_job_acts, axa_queue, axa_schedule")
+                .execute(&admin)
+                .await
+                .unwrap();
+            drop(Queue::connect(&uri, QueueOptions::default()).await.unwrap());
+            let set = format!("SET SESSION TRANSACTION ISOLATION LEVEL {level}");
+            let pool = MySqlPoolOptions::new()
+                .after_connect(move |connection, _| {
+                    let set = set.clone();
+                    Box::pin(async move {
+                        sqlx::raw_sql(AssertSqlSafe(set))
+                            .execute(connection)
+                            .await?;
+                        Ok(())
+                    })
+                })
+                .connect(&uri)
+                .await
+                .unwrap();
+            let queue = Arc::new(Queue::from_pool(pool, QueueOptions::default()).unwrap());
+            let id = queue.enqueue("J", serde_json::Value::Null).await.unwrap();
+            sqlx::query("UPDATE axa_queue SET status = 'failed', attempts = 1 WHERE id = ?")
+                .bind(id)
+                .execute(&admin)
+                .await
+                .unwrap();
+            let mut transaction = queue.pool().begin().await.unwrap();
+            assert!(
+                retry(&mut transaction, id, "ops:alice", "test_retry")
+                    .await
+                    .unwrap()
+            );
+            let claim = Claimed {
+                id,
+                name: "J".to_string(),
+                args: serde_json::Value::Null,
+                attempts: 1,
+                limit: 1,
+                timeout: None,
+                tenant: None,
+            };
+            let marking = tokio::spawn({
+                let queue = queue.clone();
+                async move { queue.mark_lost(&claim, "gone").await }
+            });
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert!(!marking.is_finished(), "{level}: the mark did not wait");
+            transaction.commit().await.unwrap();
+            marking.await.unwrap();
+            let state = queue.job(id).await.unwrap().unwrap().state;
+            assert_eq!(state, JobState::Queued, "{level}");
+        }
+    }
 
     #[test]
     fn the_time_to_give_up_is_two_heartbeats_before_the_stale_time() {
