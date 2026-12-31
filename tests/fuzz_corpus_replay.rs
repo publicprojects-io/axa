@@ -16,21 +16,30 @@ use std::{
 };
 
 fn corpus_files(target: &str) -> Vec<PathBuf> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("fuzz/corpus")
-        .join(target);
-    let mut files: Vec<PathBuf> = fs::read_dir(&dir)
-        .expect("fuzz corpus dir must exist")
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let seeds_dir = root.join("fuzz/seeds").join(target);
+    let mut files: Vec<PathBuf> = fs::read_dir(&seeds_dir)
+        .expect("committed fuzz seeds dir must exist")
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.is_file())
         .collect();
-    files.sort();
     assert!(
         !files.is_empty(),
-        "fuzz corpus {} must hold at least one seed",
-        dir.display()
+        "committed fuzz seeds dir {} must hold at least one seed",
+        seeds_dir.display()
     );
+    // Also replay any local libFuzzer corpus generated via `make fuzz` when present.
+    let local_corpus = root.join("fuzz/corpus").join(target);
+    if let Ok(entries) = fs::read_dir(&local_corpus) {
+        files.extend(
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.is_file()),
+        );
+    }
+    files.sort();
     files
 }
 
