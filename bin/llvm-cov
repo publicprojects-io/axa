@@ -1,7 +1,7 @@
 #!/bin/sh
 # Test coverage with cargo-llvm-cov (`cargo install cargo-llvm-cov`): `make coverage`.
 #
-# Runs two sections and merges what they cover into one report across all 40 workspace
+# Runs two sections and merges what they cover into one report across all 42 workspace
 # packages in docs/coverage (html/, llvm-cov.json, run.txt, lcov.info), and prints the summary.
 # Extra arguments (or arguments after `--`) go to the tests, so with AXA_TEST_DB_URL and
 # the others set, `bin/llvm-cov --include-ignored --test-threads=1` adds the database tests.

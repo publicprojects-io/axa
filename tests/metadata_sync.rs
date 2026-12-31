@@ -12,6 +12,42 @@ fn repo_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
 
+/// What CONTRIBUTING.md and `bin/llvm-cov` count is what there is.
+#[test]
+fn contributing_names_every_fuzz_target_and_counts_the_packages() {
+    let root = repo_root();
+    let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
+    let contributing = read("CONTRIBUTING.md");
+    let targets: BTreeSet<String> = std::fs::read_dir(root.join("fuzz/fuzz_targets"))
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            name.strip_suffix(".rs").map(str::to_string)
+        })
+        .collect();
+    let count = format!("each of the {} targets", targets.len());
+    assert!(contributing.contains(&count), "CONTRIBUTING.md: {count}");
+    for target in &targets {
+        assert!(
+            contributing.contains(&format!("`{target}`")),
+            "CONTRIBUTING.md does not name the fuzz target {target}"
+        );
+    }
+    // `axa`, and each crate under `crates/`.
+    let subcrates = std::fs::read_dir(root.join("crates"))
+        .unwrap()
+        .filter(|entry| entry.as_ref().unwrap().path().join("Cargo.toml").is_file())
+        .count();
+    let packages = subcrates.checked_add(1).unwrap();
+    for (path, words) in [
+        ("CONTRIBUTING.md", "workspace\n  packages"),
+        ("bin/llvm-cov", "workspace\n# packages"),
+    ] {
+        let phrase = format!("all {packages} {words}");
+        assert!(read(path).contains(&phrase), "{path}: {phrase:?}");
+    }
+}
+
 /// Extract the `package.name` and `package.version` from a Cargo manifest string using
 /// simple line parsing so this integration test adds zero dependencies.
 fn manifest_name_version(toml: &str) -> (String, String) {

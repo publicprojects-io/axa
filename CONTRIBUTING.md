@@ -139,15 +139,15 @@ AXA_TEST_S3_URL=http://axatest:axatestsecret@localhost:9000/axa-test \
   `axa-mysql-sqlx`, `axa-openapi-docs`, `axa-paseto-auth`, `axa-postgres-sqlx`,
   `axa-storage-with-apache-arrow-and-aws`, `axa-webhooks`). They run with `cargo test`,
   as any other test.
-- **Fuzzing**: `make fuzz` runs each of the 12 targets in [`fuzz/`](fuzz/) for 60
+- **Fuzzing**: `make fuzz` runs each of the 14 targets in [`fuzz/`](fuzz/) for 60
   seconds, on nightly, with `cargo install cargo-fuzz` first. `FUZZ_SECONDS=600 make fuzz`
-  runs longer. The targets read untrusted input: `client_address`, `config_settings`,
-  `cursor_page`, `db_url_privacy`, `file_name`, `if_match`, `mail_address`,
-  `openapi_refs`, `operator_auth`, `paseto_guard_path`, `storage_key`, and
-  `webhook_verify`. A crash leaves its input in `fuzz/artifacts/`; turn it into a test
+  runs longer. The targets read untrusted input: `audit_canonical`, `client_address`,
+  `config_settings`, `cursor_page`, `db_url_privacy`, `file_name`, `if_match`,
+  `mail_address`, `oidc_token`, `openapi_refs`, `operator_auth`, `paseto_guard_path`,
+  `storage_key`, and `webhook_verify`. A crash leaves its input in `fuzz/artifacts/`; turn it into a test
   before fixing it.
 - **Coverage**: `make coverage` runs `cargo llvm-cov` through [`bin/llvm-cov`](bin/llvm-cov), with
-  `cargo install cargo-llvm-cov` first; it measures both `-p axa` and all 40 workspace
+  `cargo install cargo-llvm-cov` first; it measures both `-p axa` and all 42 workspace
   packages in [`docs/coverage/llvm-cov.json`](docs/coverage/llvm-cov.json) (HTML and
   `lcov.info` stay untracked locally). Its two sections, every feature and then `axa`
   with no database, are merged into one report. It covers the tests that need no
