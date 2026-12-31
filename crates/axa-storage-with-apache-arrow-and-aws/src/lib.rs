@@ -281,7 +281,7 @@ impl fmt::Debug for Storage {
 }
 
 impl Storage {
-    /// Storage backend kind (`"s3"`, `"file"`, or `"memory"`), with no credentials.
+    /// Storage backend kind (`"s3"`, `"local"`, or `"memory"`), with no credentials.
     #[must_use]
     pub const fn backend_kind(&self) -> &'static str {
         self.kind

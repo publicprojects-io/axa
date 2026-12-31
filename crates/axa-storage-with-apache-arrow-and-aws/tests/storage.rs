@@ -61,7 +61,9 @@ async fn round_trip(storage: &Storage) {
 
 #[tokio::test]
 async fn the_memory_store_reads_and_writes() {
-    round_trip(&Storage::from_url("memory:", false).unwrap()).await;
+    let storage = Storage::from_url("memory:", false).unwrap();
+    assert_eq!(storage.backend_kind(), "memory");
+    round_trip(&storage).await;
 }
 
 #[cfg(unix)]
@@ -71,6 +73,7 @@ async fn the_local_store_reads_and_writes_inside_its_directory() {
     let inside = dir.path().join("files");
     std::fs::create_dir(&inside).unwrap();
     let storage = Storage::from_url(&format!("file://{}", inside.display()), true).unwrap();
+    assert_eq!(storage.backend_kind(), "local");
     round_trip(&storage).await;
     storage
         .put(&Key::new("a/b.txt").unwrap(), Bytes::from_static(b"x"))
