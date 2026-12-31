@@ -245,6 +245,55 @@ async fn services_booting_together_all_migrate() {
     assert!(table_exists(&pool, "notes").await);
 }
 
+/// DB-11: waiting for another replica's migration is not a statement that the
+/// statement timeout may end.
+#[tokio::test]
+#[ignore = "needs AXA_TEST_MYSQL_URL"]
+async fn a_statement_timeout_does_not_end_the_wait_to_migrate() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("axa-mysql-sqlx-slow");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("0001_slow.up.sql"),
+        "DO SLEEP(3);\nCREATE TABLE slow (x INT);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("0001_slow.down.sql"),
+        "DO SLEEP(3);\nDROP TABLE slow;\n",
+    )
+    .unwrap();
+    let slow = Migrator::new(dir.as_path()).await.unwrap();
+    let writer = pool().await;
+    dangerously_recreate(&writer, &migrator().await)
+        .await
+        .unwrap();
+    sqlx::query("DROP TABLE items, notes, _sqlx_migrations")
+        .execute(&writer)
+        .await
+        .unwrap();
+
+    let mut config = PoolConfig::new(uri());
+    config.statement_timeout_ms = 500;
+    let (first, second) = (
+        connect(&config).await.unwrap(),
+        connect(&config).await.unwrap(),
+    );
+    let (one, two) = tokio::join!(migrate(&first, &slow), migrate(&second, &slow));
+    one.unwrap();
+    two.unwrap();
+    let (one, two) = tokio::join!(revert(&first, &slow, 1), revert(&second, &slow, 1));
+    one.unwrap();
+    two.unwrap();
+    assert!(!table_exists(&writer, "slow").await);
+    // The pool's own connections keep the timeout.
+    let timeout: u64 = sqlx::query("SELECT @@SESSION.max_execution_time AS timeout")
+        .fetch_one(&first)
+        .await
+        .unwrap()
+        .get("timeout");
+    assert_eq!(timeout, 500);
+}
+
 #[tokio::test]
 #[ignore = "needs AXA_TEST_MYSQL_URL"]
 async fn status_on_a_fresh_database_shows_nothing_applied() {

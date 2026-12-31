@@ -321,7 +321,8 @@ async fn without_foreign_key_checks(
 }
 
 /// Apply pending migrations. Sqlx holds a `GET_LOCK` lock while it does, so
-/// services booting together take turns.
+/// services booting together take turns. The connection it migrates on has no
+/// statement timeout, which would end the wait for that lock.
 ///
 /// `MySQL` commits each DDL statement as it runs, so a migration that fails
 /// partway leaves the statements before the failure applied, and the next call
@@ -352,6 +353,12 @@ impl<'a> sqlx::Acquire<'a> for MigrationPool<'_> {
         Box::pin(async move {
             let mut connection = connection.await?;
             connection.close_on_drop();
+            // DB-11: sqlx waits its turn in a `SELECT GET_LOCK`, which a statement
+            // timeout would end. The connection closes afterwards, never to serve
+            // the pool again without one.
+            sqlx::raw_sql("SET SESSION max_execution_time = 0")
+                .execute(&mut *connection)
+                .await?;
             Ok(connection)
         })
     }
