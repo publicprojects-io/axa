@@ -219,21 +219,7 @@ async fn server_and_db_prometheus_collectors_render_live_gauges() {
     let registry = axa::prometheus::Registry::new();
     let _conn = axa::server::register_prometheus_metrics(&registry).unwrap();
 
-    #[cfg(all(
-        feature = "postgres-sqlx",
-        not(any(
-            feature = "postgres-seaorm",
-            feature = "postgres-diesel",
-            feature = "postgres-toasty",
-            feature = "mysql-sqlx",
-            feature = "mysql-seaorm",
-            feature = "mysql-diesel",
-            feature = "mysql-toasty",
-            feature = "sqlite-sqlx",
-            feature = "sqlite-seaorm",
-            feature = "sqlite-diesel",
-        ))
-    ))]
+    #[cfg(axa_db = "postgres_sqlx")]
     {
         let pool = axa::postgres_sqlx::sqlx::postgres::PgPoolOptions::new()
             .max_connections(7)
@@ -255,21 +241,7 @@ async fn server_and_db_prometheus_collectors_render_live_gauges() {
         text.contains("axa_http_connection_limit_waits_total "),
         "{text}"
     );
-    #[cfg(all(
-        feature = "postgres-sqlx",
-        not(any(
-            feature = "postgres-seaorm",
-            feature = "postgres-diesel",
-            feature = "postgres-toasty",
-            feature = "mysql-sqlx",
-            feature = "mysql-seaorm",
-            feature = "mysql-diesel",
-            feature = "mysql-toasty",
-            feature = "sqlite-sqlx",
-            feature = "sqlite-seaorm",
-            feature = "sqlite-diesel",
-        ))
-    ))]
+    #[cfg(axa_db = "postgres_sqlx")]
     for line in [
         r#"axa_db_pool_max_connections{pool="primary"} 7"#,
         r#"axa_db_pool_max_connections{pool="replica"} 3"#,
