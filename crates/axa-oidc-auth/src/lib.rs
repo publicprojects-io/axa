@@ -380,6 +380,8 @@ struct PreparedJwks {
     by_kid: BTreeMap<String, PreparedEntry>,
     sole: Option<PreparedEntry>,
     max_age: Option<Duration>,
+    /// Whether any key of the set can verify a signature.
+    usable: bool,
 }
 
 impl PreparedJwks {
@@ -387,6 +389,7 @@ impl PreparedJwks {
         let count = keys.keys.len();
         let mut by_kid = BTreeMap::new();
         let mut first_entry = None;
+        let mut usable = false;
         for jwk in keys.keys {
             let entry = if matches!(jwk.algorithm, AlgorithmParameters::OctetKey(_)) {
                 PreparedEntry::Symmetric
@@ -396,6 +399,7 @@ impl PreparedJwks {
                     Err(error) => PreparedEntry::Unusable(format!("unusable JWK: {error}")),
                 }
             };
+            usable |= matches!(entry, PreparedEntry::Valid(_));
             if first_entry.is_none() {
                 first_entry = Some(entry.clone());
             }
@@ -408,6 +412,7 @@ impl PreparedJwks {
             by_kid,
             sole,
             max_age,
+            usable,
         }
     }
 
@@ -547,16 +552,24 @@ async fn fetch_keys(
     fetch_bounded_json(http, jwks_url, "OIDC JWKS").await
 }
 
-/// Replace the cached keys with those of `jwk_set`.
+/// Replace the cached keys with those of `jwk_set`. A set with no usable key is refused and
+/// leaves them as they are, so that a provider answering with an empty set for a moment
+/// does not turn every token away.
 fn store_keys(
     slot: &RwLock<Option<Arc<PreparedJwks>>>,
     jwk_set: JwkSet,
     max_age: Option<Duration>,
-) {
-    let prepared = Arc::new(PreparedJwks::from_jwk_set(jwk_set, max_age));
-    if let Ok(mut guard) = slot.write() {
-        *guard = Some(prepared);
+) -> Result<(), OidcError> {
+    let prepared = PreparedJwks::from_jwk_set(jwk_set, max_age);
+    if !prepared.usable {
+        return Err(OidcError::Discovery(
+            "OIDC JWKS holds no usable key".to_string(),
+        ));
     }
+    if let Ok(mut guard) = slot.write() {
+        *guard = Some(Arc::new(prepared));
+    }
+    Ok(())
 }
 
 impl OidcVerifier {
@@ -591,14 +604,15 @@ impl OidcVerifier {
     ///
     /// # Errors
     ///
-    /// Returns [`OidcError::Config`] or [`OidcError::Discovery`].
+    /// Returns [`OidcError::Config`] or [`OidcError::Discovery`], the latter also for a key
+    /// set with no usable key.
     pub async fn discover(settings: OidcSettings) -> Result<Self, OidcError> {
         let verifier = Self::new(settings)?;
         let Some(http) = verifier.http.as_ref() else {
             return Ok(verifier);
         };
         let (keys, max_age) = fetch_keys(http, &verifier.settings.issuer).await?;
-        store_keys(&verifier.keys, keys, max_age);
+        store_keys(&verifier.keys, keys, max_age)?;
         *verifier.refresh_lock.lock().await = Some(Instant::now());
         Ok(verifier)
     }
@@ -708,14 +722,15 @@ impl OidcVerifier {
     ///
     /// # Errors
     ///
-    /// Returns [`OidcError::Discovery`] when discovery or JWKS fetch fails.
+    /// Returns [`OidcError::Discovery`] when discovery or JWKS fetch fails, or the key set
+    /// holds no usable key. The keys already held stay in use.
     pub async fn ready(&self) -> Result<(), OidcError> {
         let Some(http) = self.http.as_ref() else {
             return Ok(());
         };
         let mut fetched = self.refresh_lock.lock().await;
         let (keys, max_age) = fetch_keys(http, &self.settings.issuer).await?;
-        store_keys(&self.keys, keys, max_age);
+        store_keys(&self.keys, keys, max_age)?;
         *fetched = Some(Instant::now());
         Ok(())
     }
@@ -750,11 +765,10 @@ impl OidcVerifier {
         let slot = Arc::clone(&self.keys);
         let fetch = async move {
             let _held = last_fetched;
-            match fetch_keys(&http, &issuer).await {
-                Ok((keys, max_age)) => store_keys(&slot, keys, max_age),
-                Err(error) => {
-                    tracing::error!(%issuer, %error, "oidc_jwks_refresh_failed");
-                }
+            let fetched = fetch_keys(&http, &issuer).await;
+            if let Err(error) = fetched.and_then(|(keys, max_age)| store_keys(&slot, keys, max_age))
+            {
+                tracing::error!(%issuer, %error, "oidc_jwks_refresh_failed");
             }
         };
         if let Err(error) = tokio::spawn(fetch.in_current_span()).await {
@@ -1242,6 +1256,58 @@ mod tests {
             let refused = verifier.verify(&token).await.unwrap_err().to_string();
             assert!(refused.contains(reason), "{claim}: {refused}");
         }
+    }
+
+    /// A provider on loopback whose key set is whatever `published` holds.
+    async fn published_provider(
+        published: Arc<std::sync::Mutex<Value>>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let discovery = json!({ "issuer": issuer, "jwks_uri": format!("{issuer}/jwks") });
+        let app = Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                get(move || std::future::ready(Json(discovery))),
+            )
+            .route(
+                "/jwks",
+                get(move || std::future::ready(Json(published.lock().unwrap().clone()))),
+            );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (issuer, server)
+    }
+
+    #[tokio::test]
+    async fn a_key_set_with_no_usable_key_leaves_the_last_good_keys() {
+        let published = Arc::new(std::sync::Mutex::new(jwks_value()));
+        let (issuer, server) = published_provider(Arc::clone(&published)).await;
+        let cfg = OidcSettings::new(&issuer, vec!["svc".to_string()]).unwrap();
+        let verifier = OidcVerifier::discover(cfg.clone()).await.unwrap();
+        let claims = json!({"iss": issuer, "sub": "u1", "aud": "svc", "email_verified": true, "exp": FAR_FUTURE});
+        let good = mint(&claims, Some("k1"));
+
+        for useless in [
+            json!({ "keys": [] }),
+            json!({ "keys": [{ "kty": "oct", "kid": "k1", "k": "c2VjcmV0" }] }),
+        ] {
+            *published.lock().unwrap() = useless.clone();
+            assert!(verifier.ready().await.is_err(), "{useless}");
+            verifier.verify(&good).await.expect("kept after ready");
+
+            // The refetch a request starts keeps them too.
+            *verifier.refresh_lock.lock().await = None;
+            assert!(verifier.verify(&mint(&claims, Some("k2"))).await.is_err());
+            verifier.verify(&good).await.expect("kept after a refetch");
+
+            assert!(
+                OidcVerifier::discover(cfg.clone()).await.is_err(),
+                "{useless}"
+            );
+        }
+        server.abort();
     }
 
     #[tokio::test]
