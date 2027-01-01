@@ -1,6 +1,12 @@
 //! SRV-26: what `connection_stats` counts. A process of its own, as the gauge is the
 //! process's, and another test's server would add to it.
 
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "RCA-SCOPE-4: tests may unwrap, expect and index"
+)]
+
 use std::{net::SocketAddr, time::Duration};
 
 use axa::server;

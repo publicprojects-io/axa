@@ -2943,7 +2943,7 @@ impl Queue {
                 Ok(()) => return,
                 Err(error) => {
                     tracing::error!(id = %claim.id, %error, "could not mark a lost job for review");
-                    if matches!(error, Error::Database(sqlx::Error::PoolClosed)) {
+                    if matches!(error, sqlx::Error::PoolClosed) {
                         return;
                     }
                     tokio::time::sleep(every).await;
@@ -2956,8 +2956,12 @@ impl Queue {
     /// at `READ COMMITTED`, so that `MARK_LOST` reads the acts as they are once a person's
     /// retry has committed. Alone, it would wait on the row and then look for the act in
     /// what it saw before.
-    async fn write_lost(&self, claim: &Claimed, text: &str) -> Result<()> {
-        let mut transaction = self.begin().await?;
+    async fn write_lost(&self, claim: &Claimed, text: &str) -> Result<(), sqlx::Error> {
+        let begun = self.begin().await;
+        let mut transaction = begun.map_err(|error| match error {
+            Error::Database(error) => error,
+            other => sqlx::Error::Protocol(other.to_string()),
+        })?;
         sqlx::query(JOB_LOCK)
             .bind(claim.id)
             .execute(&mut *transaction)
@@ -2980,7 +2984,7 @@ impl Queue {
         // triggers wrote beside it.
         transaction.commit().await?;
         if pending {
-            return Err(sqlx::Error::RowNotFound.into());
+            return Err(sqlx::Error::RowNotFound);
         }
         Ok(())
     }

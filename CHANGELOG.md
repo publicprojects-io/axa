@@ -5,7 +5,31 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+
+Upgrade each of these crates that you use.
+
+- `axa-web-session`: a sign-out or a second sign-in on one replica now holds
+  against a write already on its way, and a request that changed nothing no
+  longer writes over a newer copy of its session (`SES-19`). Each ended session
+  identifier leaves a marker row, which `SessionStore::count` includes.
+- `axa-oidc-auth`: a key refetch finishes even when the request that started it
+  is dropped. `examples/multi-tenant` now keeps fetching the provider's keys.
+- `axa-paseto-auth` and `axa-keycloak-auth`: a `POST` is destructive when its
+  path ends in a destructive suffix as written or percent-decoded.
+- `axa-audit-log`: with a key ring, every row needs a MAC that the ring can
+  check, so a row signed with a key you have dropped no longer verifies. For a
+  log that began before its key, say where MACs begin with
+  `AuditLog::with_macs_required_from`. `setup` now also refuses `TRUNCATE` and
+  keeps the guards on in replica mode, which needs ownership of the table.
+- `axa`, `axa-opentelemetry`, and `axa-redis-cache`: redaction and `Debug`
+  output hide more. Where a secret's end cannot be told, the rest of the string
+  is hidden, and endpoint query values are never shown.
+
 ### Added
+
+- `axa::worker`: `Queue::limit_for`, `every_for`, and `cron_for`, for a worker
+  over an explicit `AppContext<D>` (`TSK-5`).
 
 - `axa-postgres-sqlx`, `axa-postgres-seaorm`, `axa-postgres-diesel`,
   `axa-postgres-toasty`, and `axa::db`: `verify_transaction_locals` probes a
@@ -33,7 +57,8 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (`ConnectionSnapshot`, `PoolSnapshot`) sampled live on every scrape, wired
   with `axa::server::register_prometheus_metrics` and
   `axa::db::{pool_snapshot, register_prometheus_metrics}` without wrapping pool
-  handles (`PRM-4`, `T-233`).
+  handles. `axa::db::register_prometheus_metrics` takes a pool name, so several
+  pools can be registered (`PRM-4`, `T-233`).
 - `axa-mail`, `axa-opentelemetry`, `axa-redis-cache`, and
   `axa-storage-with-apache-arrow-and-aws`: `redacted_settings` helpers (plus
   `Mailer::transport_kind` and `Storage::backend_kind`) so every external-I/O
@@ -67,6 +92,23 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `axa::server`: shutdown now waits for upgraded connections, such as
+  WebSockets, up to `SHUTDOWN_TIMEOUT_SECONDS`, and `serve_until` waits as long
+  as the socket is open. A handler that ignores `Shutdown` delays the stop.
+  `connection_stats().open` counts upgraded connections too.
+- Postgres and SQLite queues claim a job in a transaction, which adds round
+  trips to each poll.
+- `axa-postgres-sqlx`, `axa-postgres-seaorm`, `axa-postgres-diesel`, and
+  `axa-postgres-toasty`: from Postgres 16, `row_security_for_role` also needs
+  the right to `SET ROLE`, so a grant `WITH SET FALSE` fails at boot.
+- `axa-oidc-auth`: `discover` and `ready` fail on a key set with no usable key.
+- `axa-storage-with-apache-arrow-and-aws`: on the local store, a key that names
+  no object is missing, as in the memory store: `head` and `get` return
+  `None`, and `delete` succeeds.
+- `axa-mssql`: `dangerously_recreate` also drops schema-bound objects, security
+  policies, and constraints that depend on the tables, including a security
+  policy in another schema that targets one of them.
+
 - `axa-oidc-auth`: pre-decode JWKS entries into `PreparedJwks` behind a
   non-blocking `RwLock` separated from the coalesced `refresh_lock` mutex so
   outbound unknown-`kid` JWKS refetches never stall concurrent verification of
@@ -83,6 +125,19 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A trailing-slash redirect under `Router::nest` keeps the prefix (`RTE-9`).
+- An `Accept-Encoding` that the compression layer can meet no longer gets a
+  `406` (`MID-32`).
+- `axa-mysql-sqlx`: `DB_STATEMENT_TIMEOUT_MS` no longer ends a replica's wait to
+  migrate (`DB-11`).
+- Postgres and SQLite queues leave a job queued when its claim cannot be
+  checked (`WRK-52`, `SQJ-5`).
+- `axa-mysql-job-queue`: marking a lost run for review no longer overrides a
+  retry that committed while it waited, on a `READ COMMITTED` pool (`WRK-9`,
+  `MYQ-5`).
+- `axa-oidc-auth`: a token with no `kid` that the cached key refuses triggers a
+  rate-limited refetch.
+- `axa::cli`: `service check` shows the public rows of crate summaries (`CLI-21`).
 - `axa-paseto-auth`: with `key-fetch`, reject key-set JSON payloads that yield
   zero usable verification keys when `allow_empty_keys` is `false` (preserving
   inline boot fallback and preventing background refresh from wiping live keys)

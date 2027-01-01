@@ -1,5 +1,8 @@
 #![allow(
     clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used,
     reason = "RCA-SCOPE-4: tests may unwrap, expect and index"
 )]
 //! Keeps `llms.json`, `llms.txt`, `Cargo.toml`, and `src/lib.rs` in agreement without
