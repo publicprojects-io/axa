@@ -13,7 +13,7 @@ at the version this crate uses:
 
 ```toml
 [dependencies]
-axa = { version = "0.33", features = ["maud"] }
+axa = { version = "0.34", features = ["maud"] }
 maud = "0.28"
 ```
 

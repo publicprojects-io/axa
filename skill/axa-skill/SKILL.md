@@ -17,7 +17,7 @@ to read the whole path from `main.rs` down. Reach for plain Axum whenever Axa ha
 opinion, because everything Axa returns is plain Axum.
 
 Check the version in the project's `Cargo.toml` before relying on a detail here. This
-skill describes 0.33, and says so where an earlier version differs.
+skill describes 0.34, and says so where an earlier version differs.
 
 ## Where the truth lives
 
@@ -29,6 +29,7 @@ Read these rather than guessing at an API:
 | Everything Axa provides, with examples | [README](https://github.com/publicprojects-io/axa/blob/main/README.md) |
 | Exact behaviour, and the test proving it | [Specification](https://github.com/publicprojects-io/axa/blob/main/spec/index.md) |
 | What changed between versions | [Changelog](https://github.com/publicprojects-io/axa/blob/main/CHANGELOG.md) |
+| Security fixes and behaviour changes in 0.34 | [Upgrading to 0.34](../../help/upgrading-to-0.34/index.md) |
 | SQL Server and service changes for 0.32 | [Upgrading to 0.32](../../help/upgrading-to-0.32/index.md) |
 | Queue and outbox migration for 0.31 | [Upgrading to 0.31](../../help/upgrading-to-0.31/index.md) |
 | Upgrading to 0.30 | [Upgrade guide](https://github.com/publicprojects-io/axa/blob/main/help/upgrading-to-0.30/index.md) |
@@ -43,12 +44,12 @@ Read these rather than guessing at an API:
 
 ```toml
 [dependencies]
-axa = { version = "0.33", features = ["postgres-sqlx", "queue"] }
+axa = { version = "0.34", features = ["postgres-sqlx", "queue"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [dev-dependencies]
-axa-test = "0.24"
+axa-test = "0.25"
 ```
 
 Turn on only the features a service uses, since each one adds to what an auditor must

@@ -5,9 +5,15 @@ This document outlines the planned development path for axa. See
 
 ---
 
-## Current Version: 0.33.0
+## Current Version: 0.34.0
 
-### Unreleased on `main` (post-0.33.0, semver-compatible)
+---
+
+## Recently Completed
+
+### Version 0.34.0
+- Fixes for the 31 December 2026 audit, security fixes among them
+  ([Upgrading to Axa 0.34](help/upgrading-to-0.34/index.md))
 - Statement-mode Postgres connection pooler detection (`verify_transaction_locals`)
   across all four Postgres adapters, run automatically by `row_security` and
   `row_security_for_role` (`T-222`)
@@ -28,10 +34,6 @@ This document outlines the planned development path for axa. See
   cross-crate PASETO/OIDC/Keycloak auth parity suite (`KCK-25`), upgraded
   `examples/multi-tenant` reference stack (`T-224`), and
   [Architectural review](spec/architecture-review/index.md)
-
----
-
-## Recently Completed
 
 ### Version 0.33.0
 - OIDC JWT access-token verification (`axa-oidc-auth`, feature `oidc`), multi-verifier

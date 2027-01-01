@@ -5,6 +5,20 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.34.0] - 2027-01-01
+
+This release covers `axa` 0.34.0, `axa-test` 0.25.0, and updates to
+`axa-audit-log` 0.1.1, `axa-environment` 0.2.4, `axa-keycloak-auth` 0.5.9,
+`axa-mail` 0.1.10, `axa-mssql` 0.3.1, `axa-mysql-job-queue` 0.6.7,
+`axa-mysql-sqlx` 0.2.4, `axa-oidc-auth` 0.1.1, `axa-opentelemetry` 0.1.6,
+`axa-paseto-auth` 0.8.3, `axa-postgres-diesel` 0.4.7,
+`axa-postgres-job-queue` 0.8.4, `axa-postgres-seaorm` 0.5.2,
+`axa-postgres-sqlx` 0.2.7, `axa-postgres-toasty` 0.4.4,
+`axa-prometheus-metrics` 0.1.6, `axa-redis-cache` 0.3.8,
+`axa-sqlite-job-queue` 0.4.5, `axa-storage-with-apache-arrow-and-aws` 0.1.7,
+and `axa-web-session` 0.4.4. It holds security fixes. To upgrade a service,
+read [Upgrading to Axa 0.34](help/upgrading-to-0.34/index.md).
+
 ### Security
 
 Upgrade each of these crates that you use.
@@ -30,7 +44,6 @@ Upgrade each of these crates that you use.
 
 - `axa::worker`: `Queue::limit_for`, `every_for`, and `cron_for`, for a worker
   over an explicit `AppContext<D>` (`TSK-5`).
-
 - `axa-postgres-sqlx`, `axa-postgres-seaorm`, `axa-postgres-diesel`,
   `axa-postgres-toasty`, and `axa::db`: `verify_transaction_locals` probes a
   `BEGIN ... ROLLBACK` transaction with an atomic canary (`axa.tx_canary`) to
@@ -108,7 +121,6 @@ Upgrade each of these crates that you use.
 - `axa-mssql`: `dangerously_recreate` also drops schema-bound objects, security
   policies, and constraints that depend on the tables, including a security
   policy in another schema that targets one of them.
-
 - `axa-oidc-auth`: pre-decode JWKS entries into `PreparedJwks` behind a
   non-blocking `RwLock` separated from the coalesced `refresh_lock` mutex so
   outbound unknown-`kid` JWKS refetches never stall concurrent verification of
