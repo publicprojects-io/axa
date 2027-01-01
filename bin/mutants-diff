@@ -9,7 +9,7 @@
 # would all seem missed, so they are left out with a warning. To test one, name it, set
 # its AXA_TEST_*_URL, and run its ignored tests too:
 #
-#   bin/mutants-diff origin/main -- -p axa-mysql-job-queue -j 1 -- -- --include-ignored --test-threads=1
+#   bin/mutants-diff origin/main -- -p axa-mysql-job-queue -j 1 -- --run-ignored all --test-threads=1
 #
 # With MUTANTS_MAX set, a diff of more mutants than that is skipped with a warning.
 #

@@ -174,6 +174,9 @@ AXA_TEST_S3_URL=http://axatest:axatestsecret@localhost:9000/axa-test \
   benchmarks all measured, so a failed or empty run exits nonzero and keeps the last one.
 - **Mutation testing**: `make mutants CRATE=axa-webhooks` runs `cargo mutants` on one
   crate with the lean `mutants` profile. A missed mutant is a change no test notices.
+  `.cargo/mutants.toml` runs the tests with cargo-nextest (`cargo install cargo-nextest`),
+  which kills a test that hangs and ignores `SIGTERM`. It runs no doctests and leaves out
+  `cli_exit`, so check a missed mutant against those with `--test-tool cargo`.
   `make mutants-diff`, or `bin/mutants-diff BASE`, mutates only the lines changed since
   `BASE`, `origin/main` by default, uncommitted ones included, and CI runs it on every
   pull request. It leaves out the examples, the template, `fuzz`, and `benchmarks`, which

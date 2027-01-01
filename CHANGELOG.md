@@ -5,6 +5,12 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Mutation tests (`make mutants`, `bin/mutants-diff`, and CI) run with cargo-nextest, so a
+  mutant that makes a test hang no longer leaves that test running for ever. Install
+  `cargo-nextest` to run them.
+
 ## [0.34.0] - 2027-01-01
 
 This release covers `axa` 0.34.0, `axa-test` 0.25.0, and updates to
