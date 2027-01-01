@@ -796,7 +796,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
-          tool: cargo-mutants
+          tool: cargo-mutants,cargo-nextest
       # The branch's own lines only, in every crate but those whose tests need a database
       # or Redis server, which are left out with a warning.
       # A branch of more than about 100 mutants does not finish in the hour, so it is

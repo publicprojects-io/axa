@@ -1,0 +1,7 @@
+# cargo-mutants reads this for every run: `make mutants`, `bin/mutants-diff`, CI, and by hand.
+
+# A mutant can make a test hang. cargo-mutants then sends `SIGTERM`, which a test process that has
+# waited for `server::shutdown_signal` ignores, so it ran on for ever. cargo-nextest kills it.
+# It runs no doctests, and `.config/nextest.toml` leaves out `cli_exit`. Check a mutant reported as
+# missed against those too, with `--test-tool cargo`.
+test_tool = "nextest"
