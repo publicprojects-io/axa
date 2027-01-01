@@ -491,7 +491,9 @@ fn secret_len(form: Form, rest: &str) -> usize {
 /// what follows it.
 fn redact_value<'a>(form: Form, rest: &'a str, out: &mut String) -> &'a str {
     let value = rest.trim_start_matches([' ', '\t']);
-    out.push_str(rest.split_at(rest.len().saturating_sub(value.len())).0);
+    if let Some(blanks) = rest.strip_suffix(value) {
+        out.push_str(blanks);
+    }
     out.push_str(REDACTED);
     value.split_at(secret_len(form, value)).1
 }
