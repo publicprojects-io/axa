@@ -79,7 +79,8 @@ and new dependencies (none required unless noted).
 
 From `docs/audits/2026-12-31.md`, on branch `audit-2026-12-31`. Findings 01 to 20,
 U1 to U4, and SEC-17 to SEC-26 are fixed: SEC-17 in `axa-web-session` 0.4.3,
-the rest in 0.34.0. One claim is still wider than the code: MSS-18 says that
+the rest in 0.34.0. Found afterwards and fixed in 0.34.1: `OidcVerifier` took ID and
+logout tokens as access tokens (`OIDC-9`). One claim is still wider than the code: MSS-18 says that
 whatever refers to a table does not stop `dangerously_recreate`, but a foreign
 key from another schema does.
 

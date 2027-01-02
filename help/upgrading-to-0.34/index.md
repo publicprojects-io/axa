@@ -7,6 +7,23 @@ upgrading from before 0.32 should first follow the guides up to
 
 No code needs to change to compile. Check the behaviour below before you deploy.
 
+## ID and logout tokens (0.34.1)
+
+This applies to services that use OIDC. Until `axa-oidc-auth` 0.1.2, which `axa` 0.34.1
+requires, `OidcVerifier` accepted an ID token as an access token when a configured
+audience was the id of the client that signs users in, and a back-channel logout token
+too when verified email was not required.
+
+- Set `{PREFIX}_OIDC_AUDIENCES` to a name only your API has, and have the provider add
+  it to access tokens only. In Keycloak, give the login client an audience mapper for
+  it, with "Add to access token" on and "Add to ID token" off. Not every provider marks
+  its ID tokens, so the fix does not replace this.
+- A client that sends an ID token as its credential now gets `401`. Change it to send
+  the access token. With Keycloak's defaults, an access token does not name the login
+  client in `aud`, so such a setup needs the audience mapper first.
+- Amazon Cognito access tokens normally carry no `aud`, which `OidcVerifier` requires.
+  A service that accepted Cognito ID tokens needs access tokens that carry one.
+
 ## Audit log
 
 - With a MAC key ring, every row needs a MAC that the ring can check. Keep in the

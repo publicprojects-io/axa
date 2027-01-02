@@ -5,6 +5,12 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.34.1] - 2027-01-02
+
+This release covers `axa` 0.34.1 and `axa-oidc-auth` 0.1.2. It holds a security fix
+for services that use OIDC (the `oidc` feature). To upgrade, run `cargo update` and
+read [Upgrading to Axa 0.34](help/upgrading-to-0.34/index.md#id-and-logout-tokens-0341).
+
 ### Security
 
 - `axa-oidc-auth`: `OidcVerifier` accepted an ID token as an access token when a

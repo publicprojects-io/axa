@@ -5,11 +5,15 @@ This document outlines the planned development path for axa. See
 
 ---
 
-## Current Version: 0.34.0
+## Current Version: 0.34.1
 
 ---
 
 ## Recently Completed
+
+### Version 0.34.1
+- `OidcVerifier` refuses a token that says it is not an access token, such as an ID or
+  logout token (`OIDC-9`)
 
 ### Version 0.34.0
 - Fixes for the 31 December 2026 audit, security fixes among them

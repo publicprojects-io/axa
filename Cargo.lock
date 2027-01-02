@@ -576,7 +576,7 @@ dependencies = [
 
 [[package]]
 name = "axa"
-version = "0.34.0"
+version = "0.34.1"
 dependencies = [
  "async-trait",
  "axa-accepts-version-negotiation",
@@ -855,7 +855,7 @@ dependencies = [
 
 [[package]]
 name = "axa-oidc-auth"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "authentication-verifier",
  "axa-environment",
