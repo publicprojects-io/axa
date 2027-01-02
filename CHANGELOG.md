@@ -5,6 +5,18 @@ is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+
+- `axa-oidc-auth`: `OidcVerifier` accepted an ID token as an access token when a
+  configured audience was the id of the client that signs users in, and a back-channel
+  logout token too when verified email was not required (`OIDC-9`). It now refuses a
+  token that says it is an ID, refresh, offline, or logout token. Set
+  `{PREFIX}_OIDC_AUDIENCES` to a name only your API has, added to access tokens only:
+  not every provider marks its ID tokens.
+- A service whose clients send ID tokens now answers them `401`. That includes Amazon
+  Cognito ID tokens (`token_use` of `id`), though Cognito access tokens normally carry no
+  `aud`, which `OidcVerifier` requires.
+
 ## [0.34.0] - 2027-01-01
 
 This release covers `axa` 0.34.0, `axa-test` 0.25.0, and updates to

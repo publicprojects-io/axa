@@ -62,6 +62,13 @@ const ALGORITHMS: &[Algorithm] = &[
     Algorithm::EdDSA,
 ];
 
+/// Values of a `typ` claim with which a provider, such as Keycloak, marks a token that is
+/// not an access token.
+const OTHER_TOKEN_TYPES: &[&str] = &["ID", "Refresh", "Offline", "Logout"];
+
+/// The member of an `events` claim that marks an OIDC back-channel logout token.
+const LOGOUT_EVENT: &str = "http://schemas.openid.net/event/backchannel-logout";
+
 /// Errors produced when configuring, discovering, or verifying with [`OidcVerifier`].
 #[derive(Debug, Error)]
 pub enum OidcError {
@@ -81,7 +88,9 @@ pub enum OidcError {
 pub struct OidcSettings {
     /// Expected `iss` claim and discovery base URL (`https://...`, or `http://` on loopback).
     pub issuer: String,
-    /// Accepted `aud` values (must be non-empty).
+    /// Accepted `aud` values (must be non-empty). Name the API, never a client that signs
+    /// users in: an ID token is addressed to that client, and not every provider marks
+    /// one so that [`OidcVerifier::verify`] can refuse it.
     pub audiences: Vec<String>,
     /// Dotted claim path carrying caller roles (defaults to `"roles"`).
     pub roles_claim: String,
@@ -145,7 +154,8 @@ impl OidcSettings {
     ///
     /// Variables read:
     /// - `{prefix}_OIDC_ISSUER`
-    /// - `{prefix}_OIDC_AUDIENCES` (comma-separated, required when issuer is set)
+    /// - `{prefix}_OIDC_AUDIENCES` (comma-separated, required when issuer is set; see
+    ///   [`OidcSettings::audiences`])
     /// - `{prefix}_OIDC_ROLES_CLAIM` (optional, default `"roles"`)
     /// - `{prefix}_OIDC_ROLE_MAP` or `{prefix}_OIDC_ROLE_MAP_FILE` (optional JSON)
     /// - `{prefix}_OIDC_REQUIRE_VERIFIED_EMAIL` (optional bool, default `true`)
@@ -785,6 +795,12 @@ impl OidcVerifier {
     /// Cryptographically verify a JWT bearer token and map its claims into
     /// [`authentication_verifier::Claims`].
     ///
+    /// A token that says it is not an access token is refused: a `typ` claim of `ID`,
+    /// `Refresh`, `Offline`, or `Logout`, a `token_use` of `id`, a `c_hash`, a back-channel
+    /// logout event, or a `typ` header of `logout+jwt` or `secevent+jwt`. Many providers
+    /// mark an ID token in none of these ways, so only the audience keeps those out: see
+    /// [`OidcSettings::audiences`].
+    ///
     /// The keys are fetched again, at most once in each `jwks_refresh_cooldown`, for a
     /// `kid` the cache does not hold, or for a token with no `kid` that the one cached key
     /// refuses.
@@ -793,7 +809,7 @@ impl OidcVerifier {
     ///
     /// Returns [`OidcError::Token`] for any malformed, unsupported-algorithm,
     /// unsigned, wrong-key, wrong-issuer/audience, expired/not-yet-valid, or
-    /// unverified-email token.
+    /// unverified-email token, and for one that says it is not an access token.
     pub async fn verify(&self, token: &str) -> Result<Claims, OidcError> {
         let header = jsonwebtoken::decode_header(token)
             .map_err(|error| OidcError::Token(format!("malformed token: {error}")))?;
@@ -827,6 +843,7 @@ impl OidcVerifier {
         }
         let claims = outcome.map_err(|refused| refused.error)?;
         time_claims_are_numbers(&claims)?;
+        may_be_an_access_token(header.typ.as_deref(), &claims)?;
         claims_from(&claims, &self.settings)
     }
 
@@ -898,6 +915,34 @@ fn time_claims_are_numbers(claims: &Value) -> Result<(), OidcError> {
         {
             return Err(OidcError::Token(format!("claim '{name}' is not a number")));
         }
+    }
+    Ok(())
+}
+
+/// Refuse a token that says it is of another kind. The same keys sign an ID token and a
+/// logout token for the same issuer, and their audience may be an accepted one.
+///
+/// An `at_hash` is no such sign: released versions of Dex put one in their access tokens.
+fn may_be_an_access_token(header_type: Option<&str>, claims: &Value) -> Result<(), OidcError> {
+    let claim = |name: &str| claims.get(name).and_then(Value::as_str);
+    // A media type, so its case is free and "application/" may be left out (RFC 7515).
+    let by_header = header_type.is_some_and(|written| {
+        let lower = written.to_ascii_lowercase();
+        let short = lower.strip_prefix("application/").unwrap_or(&lower);
+        matches!(short, "logout+jwt" | "secevent+jwt")
+    });
+    let by_type = claim("typ").is_some_and(|kind| {
+        OTHER_TOKEN_TYPES
+            .iter()
+            .any(|other| kind.eq_ignore_ascii_case(other))
+    });
+    let by_use = claim("token_use").is_some_and(|usage| usage.eq_ignore_ascii_case("id"));
+    let by_code_hash = claims.get("c_hash").is_some();
+    let by_event = claims
+        .get("events")
+        .is_some_and(|events| events.get(LOGOUT_EVENT).is_some());
+    if by_header || by_type || by_use || by_code_hash || by_event {
+        return Err(OidcError::Token("not an access token".to_string()));
     }
     Ok(())
 }
@@ -1068,6 +1113,76 @@ mod tests {
         header.kid = kid.map(str::to_string);
         let key = EncodingKey::from_ec_der(TEST_EC_PKCS8_DER);
         jsonwebtoken::encode(&header, claims, &key).unwrap()
+    }
+
+    fn mint_typed(claims: &Value, typ: Option<&str>) -> String {
+        let mut header = Header::new(Algorithm::ES256);
+        header.kid = Some("k1".to_string());
+        header.typ = typ.map(str::to_string);
+        let key = EncodingKey::from_ec_der(TEST_EC_PKCS8_DER);
+        jsonwebtoken::encode(&header, claims, &key).unwrap()
+    }
+
+    /// An access token with no sign of any other kind, and `name` set to `value`.
+    fn with_claim(name: &str, value: Value) -> Value {
+        let mut claims = json!({
+            "sub": "u1", "iss": ISS, "aud": "svc-a", "email_verified": true, "exp": FAR_FUTURE,
+        });
+        claims[name] = value;
+        claims
+    }
+
+    #[tokio::test]
+    async fn a_token_that_says_it_is_another_kind_is_refused() {
+        let verifier = OidcVerifier::with_keys(settings(), jwks()).unwrap();
+        let logout = "http://schemas.openid.net/event/backchannel-logout";
+
+        // Each mark refuses a token on its own: signature, issuer, audience, and times are good.
+        for (name, value) in [
+            ("typ", json!("ID")),
+            ("typ", json!("id")),
+            ("typ", json!("Refresh")),
+            ("typ", json!("Offline")),
+            ("typ", json!("Logout")),
+            ("token_use", json!("id")),
+            ("c_hash", json!("LDktKdoQak3Pk0cnXxCltA")),
+            ("events", json!({ logout: {} })),
+        ] {
+            let token = mint_typed(&with_claim(name, value.clone()), Some("JWT"));
+            let refused = verifier.verify(&token).await.unwrap_err().to_string();
+            assert!(
+                refused.contains("not an access token"),
+                "{name} {value}: {refused}"
+            );
+        }
+        for typ in [
+            "logout+jwt",
+            "LOGOUT+JWT",
+            "application/logout+jwt",
+            "secevent+jwt",
+        ] {
+            let token = mint_typed(&with_claim("jti", json!("t1")), Some(typ));
+            let refused = verifier.verify(&token).await.unwrap_err().to_string();
+            assert!(refused.contains("not an access token"), "{typ}: {refused}");
+        }
+
+        // What an access token may carry. Released Dex puts at_hash in its access tokens,
+        // and older Keycloak puts nonce in its own.
+        for (name, value) in [
+            ("typ", json!("Bearer")),
+            ("typ", json!("at+jwt")),
+            ("token_use", json!("access")),
+            ("at_hash", json!("LDktKdoQak3Pk0cnXxCltA")),
+            ("nonce", json!("n-0S6_WzA2Mj")),
+            ("events", json!({ "https://example.org/events/other": {} })),
+        ] {
+            let token = mint_typed(&with_claim(name, value.clone()), Some("JWT"));
+            assert!(verifier.verify(&token).await.is_ok(), "{name} {value}");
+        }
+        for typ in [None, Some("JWT"), Some("at+jwt")] {
+            let token = mint_typed(&with_claim("jti", json!("t1")), typ);
+            assert!(verifier.verify(&token).await.is_ok(), "{typ:?}");
+        }
     }
 
     #[test]

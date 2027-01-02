@@ -662,7 +662,10 @@ To accept both PASETO service tokens and OIDC JWT access tokens under one policy
 obligations, and `Tenant` extractor, enable `paseto` and `oidc`, load optional OIDC
 settings with `axa::oidc::OidcSettings::from_env("APP")?`, build
 `OidcVerifier::discover(settings).await?`, and register it on `axa::paseto::Guard` with
-`guard.with_verifier(oidc_verifier)`. Once a registered verifier's `matches` returns
+`guard.with_verifier(oidc_verifier)`. Set `APP_OIDC_AUDIENCES` to a name for the API that
+the provider adds to access tokens only, never the id of a client that signs users in:
+`verify` refuses a token that says it is an ID, refresh, or logout token, but not every
+provider marks its ID tokens. Once a registered verifier's `matches` returns
 `true` (by unverified JWT `iss` routing), any verification failure returns `401`
 immediately with zero fallthrough. Decoded JWKS keys stay behind a non-blocking `RwLock`
 while unknown-`kid` refetches coalesce behind a cooldown-gated refresh lock, as does the
